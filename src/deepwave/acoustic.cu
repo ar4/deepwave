@@ -2612,14 +2612,19 @@ extern "C"
   }
 
   // The final reverse step gathers pressure-adjoint contributions into guard
-  // cells. No next time step remains to fold them into the returned physical
-  // pressure gradient.
+  // cells, and can write non-zero adjoints at free-surface pressure nodes.
+  // Fold guard cells and apply free-surface zeroing before returning the
+  // initial physical pressure gradient.
   if (has_per) {
     LAUNCH_ADJ_FOLD_P_BC(p);
     CHECK_KERNEL_ERROR
   }
   if (has_frx) {
     LAUNCH_ADJ_FOLD_P_BC_FRX(p);
+    CHECK_KERNEL_ERROR
+  }
+  if (has_fr) {
+    LAUNCH_FILL_P_BC_FR(p);
     CHECK_KERNEL_ERROR
   }
 

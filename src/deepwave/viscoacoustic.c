@@ -1793,7 +1793,8 @@ DW_TARGET_CLONES int FUNC(backward)(
     }
 
     /* The final reverse step can leave pressure and memory adjoints in guard
-     * cells. Fold them into the initial physical fields before returning. */
+     * cells or at free-surface nodes. Fold them and apply free-surface
+     * zeroing before returning the initial physical fields. */
     if (has_per) {
       ADJ_FOLD_P_BC(p_shot);
 #ifdef DW_GSLS
@@ -1815,6 +1816,17 @@ DW_TARGET_CLONES int FUNC(backward)(
       }
 #else
       ADJ_FOLD_P_BC_FRX(rmem_shot);
+#endif
+    }
+    if (has_fr) {
+      FILL_P_BC_FR(p_shot);
+#ifdef DW_GSLS
+      {
+        int64_t l;
+        for (l = 0; l < n_mech; ++l) FILL_P_BC_FR(rmem_shot + l * r_lstride);
+      }
+#else
+      FILL_P_BC_FR(rmem_shot);
 #endif
     }
 

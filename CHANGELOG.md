@@ -27,9 +27,13 @@ changes to gradients or boundary conditions.
 ### Fixed
 
 - Correct compiled gradients for initial wavefields at supported non-PML
-  boundaries. The native backward now folds final guard-cell adjoints into
-  the initial physical wavefields, including elastic stresses and attenuation
-  memory fields.
+  boundaries. The native backward now folds final guard-cell adjoints and
+  applies free-surface zeroing to the initial physical wavefields, including
+  elastic stresses and attenuation memory fields.
+- Fix scattered-only `elastic_born` compiled backward dispatch so callers
+  differentiating only initial fields, sources, or a subset of scattering-model
+  families no longer fail when unused background snapshot groups were not
+  recorded.
 - Change multidimensional OpenMP CPU loops to distribute outer rows and leave
   the contiguous innermost loop to compiler vectorisation.
 

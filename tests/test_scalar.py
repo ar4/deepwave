@@ -1363,14 +1363,18 @@ def test_negative_vel(
             prop_kwargs=prop_kwargs,
         )
         # torch.compile can reassociate float32 operations for negative dt.
-        # Compare the maximum error against the signal peak, since a relative
-        # per-sample tolerance is unstable near zero-valued wavefield samples.
+        # Compare the maximum error against the signal peak in that case,
+        # since a relative per-sample tolerance is unstable near zero-valued
+        # wavefield samples.
         for expected, actual in zip(
             (out_positive[0], out_positive[-1]), (out[0], out[-1])
         ):
-            error = (expected - actual).abs().max().item()
-            tolerance = 2e-3 * expected.abs().max().item()
-            assert error <= tolerance
+            if python == "torch_compile" and expected.dtype == torch.float32:
+                error = (expected - actual).abs().max().item()
+                tolerance = 2e-3 * expected.abs().max().item()
+                assert error <= tolerance
+            else:
+                assert torch.allclose(expected, actual)
 
         # With zero velocity the source is multiplied by v**2 = 0.
         out = propagator(

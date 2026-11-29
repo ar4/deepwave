@@ -1486,10 +1486,12 @@ DW_TARGET_CLONES int FUNC(backward)(
     }
 
     /* The final reverse step gathers pressure-adjoint contributions into
-     * guard cells. No next time step remains to fold them into the returned
-     * physical pressure gradient. */
+     * guard cells, and can write non-zero adjoints at free-surface pressure
+     * nodes. Fold guard cells and apply free-surface zeroing before returning
+     * the initial physical pressure gradient. */
     if (has_per) ADJ_FOLD_P_BC(p_shot);
     if (has_frx) ADJ_FOLD_P_BC_FRX(p_shot);
+    if (has_fr) FILL_P_BC_FR(p_shot);
 
   storage_cleanup:
     CLOSE_FILE(k_grad)

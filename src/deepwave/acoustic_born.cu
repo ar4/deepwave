@@ -3168,13 +3168,18 @@ extern "C"
   }
 
   // The final scattered reverse step can leave pressure-adjoint values in
-  // guard cells. Fold them into the initial scattered pressure gradient.
+  // guard cells or at free-surface nodes. Fold them and apply free-surface
+  // zeroing before returning the initial scattered pressure gradient.
   if (has_per) {
     LAUNCH_ADJ_FOLD_P_BC(psc);
     CHECK_KERNEL_ERROR
   }
   if (has_frx) {
     LAUNCH_ADJ_FOLD_P_BC_FRX(psc);
+    CHECK_KERNEL_ERROR
+  }
+  if (has_fr) {
+    LAUNCH_FILL_P_BC_FR(psc);
     CHECK_KERNEL_ERROR
   }
 
@@ -4070,7 +4075,8 @@ extern "C"
   }
 
   // The final coupled reverse step can leave both pressure adjoints in guard
-  // cells. Fold them into their initial physical gradients.
+  // cells or at free-surface nodes. Fold them and apply free-surface zeroing
+  // before returning their initial physical gradients.
   if (has_per) {
     LAUNCH_ADJ_FOLD_P_BC(p);
     CHECK_KERNEL_ERROR
@@ -4081,6 +4087,12 @@ extern "C"
     LAUNCH_ADJ_FOLD_P_BC_FRX(p);
     CHECK_KERNEL_ERROR
     LAUNCH_ADJ_FOLD_P_BC_FRX(psc);
+    CHECK_KERNEL_ERROR
+  }
+  if (has_fr) {
+    LAUNCH_FILL_P_BC_FR(p);
+    CHECK_KERNEL_ERROR
+    LAUNCH_FILL_P_BC_FR(psc);
     CHECK_KERNEL_ERROR
   }
 

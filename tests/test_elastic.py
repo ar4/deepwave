@@ -3673,7 +3673,7 @@ def test_elastic_compiled_forward_final_state_matches_eager(
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
 def test_elastic_compiled_initial_stress_gradient_at_rigid_boundary(
-    ndim: int, accuracy: int
+    ndim: int, accuracy: int, numerics_device: str
 ) -> None:
     """Initial normal-stress gradients match eager autograd at rigid faces.
 
@@ -3683,9 +3683,10 @@ def test_elastic_compiled_initial_stress_gradient_at_rigid_boundary(
     spatial accuracy in 1-D, 2-D and 3-D against eager autograd. High-index
     rigid faces are intentionally unsupported for accuracy 4 and above.
     """
+    device = torch.device(numerics_device)
     shape = (24,) * ndim
-    m = torch.ones(shape, dtype=torch.double)
-    stress = torch.zeros(1, *shape, dtype=torch.double)
+    m = torch.ones(shape, dtype=torch.double, device=device)
+    stress = torch.zeros(1, *shape, dtype=torch.double, device=device)
     boundary = ["rigid", "pml"] + ["pml", "pml"] * (ndim - 1)
     center = [12] * ndim
     first = [0, *center[1:]]
@@ -3693,7 +3694,9 @@ def test_elastic_compiled_initial_stress_gradient_at_rigid_boundary(
     stress[(0, *first)] = 0.3
     stress[(0, *second)] = 0.1
     stress.requires_grad_()
-    locations = torch.tensor([[[axis, *center[1:]] for axis in (1, 2, 3)]])
+    locations = torch.tensor(
+        [[[axis, *center[1:]] for axis in (1, 2, 3)]], device=device
+    )
 
     def loss(value: torch.Tensor, backend: str) -> torch.Tensor:
         common = {

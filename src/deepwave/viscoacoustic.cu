@@ -3018,7 +3018,8 @@ extern "C"
   }
 
   // The final reverse step can leave pressure and memory adjoints in guard
-  // cells. Fold them into the initial physical fields before returning.
+  // cells or at free-surface nodes. Fold them and apply free-surface zeroing
+  // before returning the initial physical fields.
   if (has_per) {
     LAUNCH_ADJ_FOLD_P_BC(p);
     CHECK_KERNEL_ERROR
@@ -3042,6 +3043,19 @@ extern "C"
     }
 #else
     LAUNCH_ADJ_FOLD_P_BC_FRX(rmem);
+    CHECK_KERNEL_ERROR
+#endif
+  }
+  if (has_fr) {
+    LAUNCH_FILL_P_BC_FR(p);
+    CHECK_KERNEL_ERROR
+#ifdef DW_GSLS
+    for (int64_t l = 0; l < n_mech; ++l) {
+      LAUNCH_FILL_P_BC_FR(rmem + l * n_shots_h * shot_numel_h);
+      CHECK_KERNEL_ERROR
+    }
+#else
+    LAUNCH_FILL_P_BC_FR(rmem);
     CHECK_KERNEL_ERROR
 #endif
   }

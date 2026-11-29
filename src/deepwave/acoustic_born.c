@@ -1892,9 +1892,11 @@ DW_TARGET_CLONES int FUNC(backward_sc)(
     }
 
     /* The final scattered reverse step can leave pressure-adjoint values in
-     * guard cells. Fold them into the initial scattered pressure gradient. */
+     * guard cells or at free-surface nodes. Fold them and apply free-surface
+     * zeroing before returning the initial scattered pressure gradient. */
     if (has_per) ADJ_FOLD_P_BC(psc_shot);
     if (has_frx) ADJ_FOLD_P_BC_FRX(psc_shot);
+    if (has_fr) FILL_P_BC_FR(psc_shot);
 
 #define CLOSE_FILE(name) \
   if (dw_close_file(&fp_##name) != 0) storage_err = 1;
@@ -3126,7 +3128,8 @@ DW_TARGET_CLONES int FUNC(backward)(
     }
 
     /* The final coupled reverse step can leave both pressure adjoints in
-     * guard cells. Fold them into their initial physical gradients. */
+     * guard cells or at free-surface nodes. Fold them and apply free-surface
+     * zeroing before returning their initial physical gradients. */
     if (has_per) {
       ADJ_FOLD_P_BC(p_shot);
       ADJ_FOLD_P_BC(psc_shot);
@@ -3134,6 +3137,10 @@ DW_TARGET_CLONES int FUNC(backward)(
     if (has_frx) {
       ADJ_FOLD_P_BC_FRX(p_shot);
       ADJ_FOLD_P_BC_FRX(psc_shot);
+    }
+    if (has_fr) {
+      FILL_P_BC_FR(p_shot);
+      FILL_P_BC_FR(psc_shot);
     }
 
   storage_cleanup:
