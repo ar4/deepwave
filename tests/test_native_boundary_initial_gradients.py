@@ -1,5 +1,7 @@
 """Native initial-wavefield gradients must transpose boundary fills."""
 
+from __future__ import annotations
+
 from dataclasses import replace
 from typing import Any
 
