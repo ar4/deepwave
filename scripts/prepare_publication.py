@@ -142,17 +142,8 @@ def check_run(api: GitHub, run: dict[str, Any], workflow: str, attempt: int) -> 
     if run["event"] == "workflow_dispatch":
         require(run["head_branch"] == "master", "untrusted manual source")
     else:
-        require(
-            run["event"] == "pull_request" and len(run["pull_requests"]) == 1,
-            "untrusted run event",
-        )
-        pr = api.get(f"/repos/{REPOSITORY}/pulls/{run['pull_requests'][0]['number']}")
-        require(
-            pr["head"]["repo"]["full_name"] == REPOSITORY
-            and pr["base"]["repo"]["full_name"] == REPOSITORY
-            and pr["base"]["ref"] == "master",
-            "untrusted PR",
-        )
+        require(run["event"] == "pull_request", "untrusted run event")
+        pull_request_for_run(api, run)
     jobs = api.pages(
         f"/repos/{REPOSITORY}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs"
     )
@@ -160,6 +151,42 @@ def check_run(api: GitHub, run: dict[str, Any], workflow: str, attempt: int) -> 
         bool(jobs) and all(j["conclusion"] == "success" for j in jobs),
         "failed/cancelled/skipped required job",
     )
+
+
+def pull_request_for_run(api: GitHub, run: dict[str, Any]) -> dict[str, Any]:
+    """Resolve and validate the trusted PR associated with a run.
+
+    GitHub can omit ``pull_requests`` from an Actions run even when that run
+    was triggered by a PR. In that case, recover the association from the
+    immutable head commit and require one exact same-repository PR targeting
+    master before trusting it.
+    """
+    require(run["event"] == "pull_request", "untrusted run event")
+    associated = run.get("pull_requests", [])
+    if associated:
+        require(len(associated) == 1, "ambiguous PR association")
+        number = associated[0]["number"]
+    else:
+        candidates = api.get(f"/repos/{REPOSITORY}/commits/{run['head_sha']}/pulls")
+        candidates = [
+            candidate
+            for candidate in candidates
+            if candidate["head"]["sha"] == run["head_sha"]
+            and candidate["head"]["repo"]["full_name"] == REPOSITORY
+            and candidate["base"]["repo"]["full_name"] == REPOSITORY
+            and candidate["base"]["ref"] == "master"
+        ]
+        require(len(candidates) == 1, "missing/ambiguous commit-to-PR association")
+        number = candidates[0]["number"]
+
+    pr = api.get(f"/repos/{REPOSITORY}/pulls/{number}")
+    require(
+        pr["head"]["repo"]["full_name"] == REPOSITORY
+        and pr["base"]["repo"]["full_name"] == REPOSITORY
+        and pr["base"]["ref"] == "master",
+        "untrusted PR",
+    )
+    return pr
 
 
 def artifacts_for(
@@ -196,7 +223,7 @@ def check_receipt_run(
     commit = api.get(f"/repos/{REPOSITORY}/git/commits/{receipt['commit']}")
     require(commit["tree"]["sha"] == receipt["tree"], "recorded Git tree mismatch")
     if receipt["event"] == "pull_request":
-        pr = run["pull_requests"][0]
+        pr = pull_request_for_run(api, run)
         require(receipt["pr"]["number"] == pr["number"], "PR association mismatch")
         # PR associations may expose live head/base fields after merge. Bind the
         # event receipt to the immutable run SHA and the actual merge parents,
