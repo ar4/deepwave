@@ -317,8 +317,23 @@ class MockAPI:
 
     def get(self, path: str) -> dict[str, Any]:
         """Return an internal master PR."""
+        if "/commits/" in path and path.endswith("/pulls"):
+            return [
+                {
+                    "number": 7,
+                    "head": {
+                        "sha": "head",
+                        "repo": {"full_name": release.REPOSITORY},
+                    },
+                    "base": {
+                        "ref": "master",
+                        "repo": {"full_name": release.REPOSITORY},
+                    },
+                }
+            ]
         assert path.endswith("/pulls/7")
         return {
+            "number": 7,
             "head": {"repo": {"full_name": release.REPOSITORY}},
             "base": {"ref": "master", "repo": {"full_name": release.REPOSITORY}},
         }
@@ -364,6 +379,26 @@ def test_api_run_controls(fault: str | None) -> None:
     else:
         with pytest.raises(ValueError, match=r".+"):
             publication.check_run(api, run, "build", 2)  # type: ignore[arg-type]
+
+
+def test_api_run_recovers_missing_pr_link_from_head_commit() -> None:
+    """A pull_request run remains verifiable when GitHub omits its PR field."""
+    api = MockAPI()
+    run = {
+        "id": 123,
+        "repository": {"full_name": release.REPOSITORY},
+        "head_repository": {"full_name": release.REPOSITORY},
+        "path": ".github/workflows/build.yml",
+        "run_attempt": 2,
+        "status": "completed",
+        "conclusion": "success",
+        "event": "pull_request",
+        "head_sha": "head",
+        "pull_requests": [],
+    }
+    pr = publication.pull_request_for_run(api, run)  # type: ignore[arg-type]
+    assert pr["base"]["ref"] == "master"
+    publication.check_run(api, run, "build", 2)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -460,6 +495,20 @@ class ArtifactAPI(MockAPI):
 
     def get(self, path: str) -> dict[str, Any]:
         """Return run, PR or Git-tree data without external services."""
+        if "/commits/" in path and path.endswith("/pulls"):
+            return [
+                {
+                    "number": 7,
+                    "head": {
+                        "sha": "head",
+                        "repo": {"full_name": release.REPOSITORY},
+                    },
+                    "base": {
+                        "ref": "master",
+                        "repo": {"full_name": release.REPOSITORY},
+                    },
+                }
+            ]
         if "/git/commits/" in path:
             return {
                 "tree": {"sha": "tree"},
@@ -568,3 +617,12 @@ def test_receipt_uses_recorded_merge_parents_after_squash(
             publication.check_receipt_run(api, manifest, run)  # type: ignore[arg-type]
     else:
         publication.check_receipt_run(api, manifest, run)  # type: ignore[arg-type]
+
+
+def test_receipt_recovers_missing_pr_link_after_merge(tmp_path: Path) -> None:
+    """Merged PR artifacts validate through the immutable run head commit."""
+    manifest = candidate(tmp_path)
+    api = ArtifactAPI(tmp_path, manifest)
+    run = api.run("build")
+    run["pull_requests"] = []
+    publication.check_receipt_run(api, manifest, run)  # type: ignore[arg-type]

@@ -176,6 +176,7 @@ linkcheck_ignore = [
     r"^https://doi\.org/10\.1111/j\.1365-246X\.2006\.02978\.x$",
     r"^https://doi\.org/10\.4310/CMS\.2014\.v12\.n5\.a7$",
     r"^https://doi\.org/10\.1088/1361-6420/ab206f$",
+    r"^https://doi\.org/10\.1088/0266-5611/32/11/115008$",
     *[_GITHUB_BLOB + name + r"\.py$" for name in _AHEAD_OF_MASTER_EXAMPLES],
 ]
 
