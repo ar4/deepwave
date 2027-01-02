@@ -142,7 +142,10 @@ itself, using the library's slowest-to-fastest axis order. In 3-D, also
 record ``receiver_locations_z`` and pass
 ``{"z": vz, "y": vy, "x": vx}``. Because the velocity components live at
 half time steps on the staggered grid, the strain-rate samples correspond
-to times :math:`(t - 0.5)\,\Delta t`, like every velocity receiver output.
+to times :math:`t\,\Delta t - 0.5\,\Delta t_{\mathrm{int}}` (where
+:math:`\Delta t_{\mathrm{int}} = \Delta t / \text{step\_ratio}` is the
+internal time step ``out.info.internal_dt``), like every velocity receiver
+output.
 
 **Which propagators?** The elastic propagator is the natural home for DAS
 (fibres respond to elastic ground motion, including S waves). The
@@ -150,6 +153,47 @@ to times :math:`(t - 0.5)\,\Delta t`, like every velocity receiver output.
 (``receiver_locations_z``/``_y``/``_x``), so the identical recipe applies to
 it. The **scalar** propagator records only its scalar wavefield -- there are
 no particle-velocity receivers to pair up -- so it is not supported.
+
+Combining DAS with conventional geophones
+-----------------------------------------
+
+To record surface geophones and a DAS fibre in the same propagator call,
+concatenate their receiver coordinates along the point dimension (``dim=1``)
+and slice the returned traces back apart afterwards. Keep the staggered-grid
+half-cell convention in mind when mixing integer surface geophones with
+floating-point DAS endpoints in one float tensor: on ``receiver_locations_y``,
+integer cell ``i`` sits at ``i + 0.5`` along axis 0, so casting integer
+``[2, x]`` to float ``[2.0, x]`` moves it half a cell off-node and triggers
+Hicks interpolation (which needs ``location_interpolation_halfwidth`` cells,
+default 4, from the edge and raises out-of-bounds for shallow depths). Place
+on-node float geophones at ``y + 0.5`` on the ``y`` channel (and ``x + 0.5``
+on ``x``), while pressure receivers (``receiver_locations_p``) sit on integer
+nodes and can be passed separately::
+
+    # Surface geophones at depth cell 2 (on-node vy -> y = 2.5) + DAS endpoints
+    geo_y = torch.stack([torch.full((n_geo,), 2.5), geo_x], dim=1).unsqueeze(0)
+    das_locs = torch.cat([plus, minus], dim=0).unsqueeze(0)      # [1, 2n, 2]
+    all_y_locs = torch.cat([geo_y, das_locs], dim=1)
+
+    out = deepwave.elastic(
+        lamb, mu, buoyancy, dx, dt,
+        source_amplitudes_y=source_amplitudes,
+        source_locations_y=source_locations,
+        receiver_locations_p=geo_p_locs,     # integer or float hydrophones
+        receiver_locations_y=all_y_locs,     # geophones + DAS +/- endpoints
+        receiver_locations_x=das_locs,       # DAS +/- endpoints only
+        pml_freq=freq,
+    )
+
+    geo_vy = out.receiver_amplitudes_y[:, :n_geo]
+    das_vy = out.receiver_amplitudes_y[:, n_geo:]
+    das_vx = out.receiver_amplitudes_x
+    strain_rate = das.strain_rate_from_velocities(
+        {"y": das_vy[:, :n], "x": das_vx[:, :n]},
+        {"y": das_vy[:, n:], "x": das_vx[:, n:]},
+        tangents,
+        gauge_length,
+    )
 
 Gauge averaging as post-processing
 -----------------------------------
@@ -274,10 +318,12 @@ Limitations
   spatial dimensions and two fibre points).
 * :func:`~deepwave.das.helical_fiber_response` neglects the cable-frame
   shear-strain terms, following Kuvshinov (2016): they average to zero over
-  one wrap for a symmetric periodic helix. It also does not build the
-  transverse gauge endpoints for you (unlike
-  :func:`~deepwave.das.fiber_gauge_locations` for the axial case) -- see its
-  docstring for the short recipe.
+  one wrap for a symmetric periodic helix. To build the transverse strain-rate
+  component along a unit normal :math:`\hat n \perp \hat t`, offset each
+  channel by ``±0.5 * gauge_length * n / grid_spacing``, record particle
+  velocities at those endpoint locations, and pass the resulting velocity
+  receiver mapping, ``n``, and ``gauge_length`` into
+  :func:`~deepwave.das.strain_rate_from_velocities`.
 
 API
 ---

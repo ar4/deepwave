@@ -63,7 +63,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 import torch
 
@@ -82,6 +85,7 @@ PROPAGATORS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 _DTYPE = torch.float64
@@ -96,6 +100,8 @@ def _model_values(shape: tuple[int, ...]) -> dict[str, torch.Tensor]:
         "v": 1500.0,
         "rho": 1000.0,
         "q": 30.0,
+        "q_k": 30.0,
+        "q_s": 20.0,
         "qp": 30.0,
         "qs": 20.0,
         "lamb": 4.0e9,
@@ -194,6 +200,8 @@ def _problem(
         # Fixed reference bulk preserves pressure-rate forcing while every
         # physical model remains an independent differentiation input.
         source = source * (1000.0 * 1500.0**2)
+    if prop == "viscoelastic":
+        kwargs.update(q_n_mechanisms=3, q_band=(_FREQ / 2, 2 * _FREQ))
     if prop == "elastic_vti" and ndim == 3:
         kwargs["c66"] = values["c66"].clone().to(device)
     return models, {spec.source_amplitudes_kwarg(channel): source}, kwargs
@@ -324,7 +332,7 @@ def _relative_difference(left: list[torch.Tensor], right: list[torch.Tensor]) ->
     if len(left) != len(right):
         raise ValueError("gradient tuples differ in length")
     worst = 0.0
-    for a, b in zip(left, right):
+    for a, b in zip(left, right, strict=True):
         scale = a.abs().max().item()
         difference = (a - b).abs().max().item()
         worst = max(worst, difference if scale == 0 else difference / scale)

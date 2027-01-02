@@ -1,11 +1,46 @@
 Elastic propagator reference
 ============================
 
-The elastic propagators -- ``elastic``, ``elastic_born`` and
-``elastic_vti`` -- in both their
+The elastic propagators -- ``elastic``, ``elastic_born``, ``elastic_vti`` and
+``viscoelastic`` -- in both their
 Module class and functional forms. :doc:`usage` covers the conventions
 they share with every other propagator, and :doc:`elastic`,
-:doc:`elastic_born` and :doc:`elastic_vti` cover the physics.
+:doc:`elastic_born`, :doc:`elastic_vti` and :doc:`viscoelastic` cover the
+physics.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 24 18 20 22
+
+   * - Propagator
+     - Positional models
+     - Keyword-only models / options
+     - Scalar source channel
+     - Receiver attributes
+   * - :func:`~deepwave.elastic`
+     - ``lamb, mu, buoyancy``
+     - --
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.elastic_born`
+     - ``lamb, mu, buoyancy``
+     - ``dlamb, dmu, dbuoyancy``
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.sc_receiver_amplitudes_p``, ``out.bg_receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.elastic_vti`
+     - ``c11, c13, c33, c55, buoyancy``
+     - ``c66`` (3-D only)
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.viscoelastic`
+     - ``lamb, mu, buoyancy, q_k, q_s``
+     - ``q_freq`` or ``q_band`` / ``q_n_mechanisms`` (options)
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+
+Component suffixes count from the fastest axis: in 2-D, depth (axis 0) is
+``_y`` and horizontal (axis 1) is ``_x``; in 3-D, depth (axis 0) becomes
+``_z``, axis 1 is ``_y``, and axis 2 is ``_x`` (see :ref:`axis-convention`).
 
 .. contents:: :local:
 
@@ -52,3 +87,14 @@ Elastic VTI Function
 --------------------
 
 .. autofunction:: deepwave.elastic_vti
+
+Viscoelastic Class
+------------------
+
+.. autoclass:: deepwave.Viscoelastic
+    :members:
+
+Viscoelastic Function
+---------------------
+
+.. autofunction:: deepwave.viscoelastic

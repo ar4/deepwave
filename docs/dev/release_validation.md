@@ -1,9 +1,37 @@
-# Deepwave 0.1.0 validation scope
+# Deepwave 0.2.0 validation scope
 
-The evidence below describes an earlier candidate, not qualification of the
-current source tree. Runtime Python and native sources have since changed;
-the affected correctness, performance and platform checks must be repeated
-before release. CI receipts must identify the actual tree being promoted.
+Deepwave `0.2.0` ships ten supported propagators (`scalar`, `scalar_born`,
+`acoustic`, `acoustic_born`, `viscoacoustic`, `elastic`, `elastic_born`,
+`elastic_vti`, `acoustic_vti`, `viscoelastic`) plus composable `deepwave.ops`,
+`deepwave.survey()`, and Revolve checkpointing on a 4-layer factored native
+engine (`src/deepwave/native/`):
+
+- **Native ABI & wheel contract:** Strictly 6 exported C ABI symbols in
+  `libdeepwave_C.so` (`dw_abi_version` == 2, `dw_cpu_features`,
+  `dw_cuda_available`, `dw_cuda_init_fatbin`, `dw_execute`, `dw_op_apply`),
+  `DT_NEEDED` restricted to `[libgomp, libc]` (zero `libtorch`, `libpython`,
+  `libcudart`, or `libstdc++` linkage), and uncompressed multi-arch CUDA
+  fatbin bundle `deepwave_cuda.dwfb` (`sm_70/75/80/90` SASS + `compute_50/80`
+  PTX floor for hot FP32 TUs; `compute_50/80` PTX-only JIT for FP64 and
+  accuracies 2/6; zero NVCC fatbin compression; compressed wheel < 25 MiB).
+- **Mandatory pre-release gates:** `scripts/release_check.py` (recursive
+  Python manifest check against the installed wheel), `ruff` format/lint across
+  `src/deepwave/ tests/ docs/ scripts/ benchmarks/`, `mypy src/` + strict
+  `nn.Module` kwarg checks, `scripts/generate_physics.py --check`,
+  `scripts/check_dialect.py`, `codespell`, `clang-format` & `clang-tidy`,
+  strict `sphinx-build -W`, full `pytest` under `LC_ALL=C PYTHONUTF8=0` with
+  `-W error`, CPU ASan/UBSan (`DW_SANITIZE=ON`, `OMP_DYNAMIC=true`, 388-case
+  `scripts/native_sanitizer_check.py` across all 10 propagators and `ops`), and all four
+  NVIDIA `compute-sanitizer` tools (`memcheck`, `synccheck`, `racecheck`,
+  `initcheck`).
+
+---
+
+## Historical v0.1.0 local qualification record (archived)
+
+The historical record below documents the earlier `v0.1.0` candidate (prior to
+the `v0.2.0` factored native engine and `viscoelastic` propagator) and is
+retained for provenance only; it does not qualify `v0.2.0`.
 
 That earlier local qualification used revision `35dcf3d5fb2a503f5cddccb8a39c53f5d9ee30c1`
 with a verified 453-file source manifest SHA-256 of

@@ -1,50 +1,110 @@
-"""Installed-wheel identity and native ABI smoke for every retained family.
+"""Installed-wheel identity and native ABI smoke for every propagator family.
 
 Run with the candidate wheel installed in a clean interpreter, from a working
 directory that is not a source-tree ``src``. This deliberately fails when an
 editable/source Python package loads a different installed native library.
 """
 
+from __future__ import annotations
+
 import argparse
-from collections.abc import Mapping
+import struct
 from pathlib import Path
 from typing import Any
 
+EXPECTED_ABI_SYMBOLS: tuple[str, ...] = (
+    "dw_abi_version",
+    "dw_cpu_features",
+    "dw_cuda_available",
+    "dw_cuda_init_fatbin",
+    "dw_execute",
+    "dw_op_apply",
+)
 
-def check_backend_symbols(
-    library: Any, registry: Mapping[str, Any], *, require_cuda: bool = False
+EXPECTED_CUDA_MODULES: frozenset[str] = frozenset(
+    {
+        "boundary_f32",
+        "boundary_f64",
+        "constitutive_f32",
+        "constitutive_f64",
+        *(
+            f"{family}_{dt}_a{a}"
+            for family in ("nodal", "acoustic", "elastic")
+            for dt in ("f32", "f64")
+            for a in (2, 4, 6, 8)
+        ),
+    }
+)
+
+
+def inspect_cuda_bundle(bundle_path: Path) -> set[str]:
+    """Read and validate the ``DWFB0001`` fatbin bundle TOC without a GPU."""
+    data = bundle_path.read_bytes()
+    if len(data) < 16 or data[:8] != b"DWFB0001":
+        raise AssertionError(f"invalid CUDA fatbin bundle header in {bundle_path}")
+    (n_mods, _reserved) = struct.unpack_from("<II", data, 8)
+    if len(data) < 16 + n_mods * 48:
+        raise AssertionError(f"truncated CUDA fatbin bundle TOC in {bundle_path}")
+    modules: set[str] = set()
+    for i in range(n_mods):
+        raw_name, offset, size = struct.unpack_from("<32sQQ", data, 16 + i * 48)
+        name = raw_name.split(b"\x00", 1)[0].decode("ascii")
+        if size == 0 or offset + size > len(data):
+            raise AssertionError(
+                f"invalid module {name!r} entry (offset={offset}, size={size})"
+            )
+        chunk = data[offset : offset + size]
+        if len(chunk) >= 16 and struct.unpack_from("<I", chunk, 0)[0] == 0xBA55ED50:
+            _magic, _ver, hdr_sz, dsz = struct.unpack_from("<IHHQ", chunk, 0)
+            pos = hdr_sz
+            while pos + 48 <= min(len(chunk), hdr_sz + dsz):
+                kind, _v2, ehdr, esz = struct.unpack_from("<HHIQ", chunk, pos)
+                (flags,) = struct.unpack_from("<Q", chunk, pos + 40)
+                if kind == 2 and (flags & 0x2000):
+                    raise AssertionError(
+                        f"module {name!r} has compressed cubin ELF (forbidden)"
+                    )
+                if flags & 0x80000000:
+                    raise AssertionError(
+                        f"module {name!r} uses zstd fatbin compression (forbidden)"
+                    )
+                pos += ehdr + esz
+        modules.add(name)
+    return modules
+
+
+def check_native_abi(
+    library: Any,
+    bundle_path: Path | None,
+    *,
+    expected_abi_version: int,
+    require_cuda: bool = False,
 ) -> bool:
-    """Require complete compiled variants without executing any GPU code.
-
-    CPU symbols are mandatory. Any CUDA symbol means the entire CUDA set
-    must be present; release builders can also require CUDA explicitly so
-    a silently CPU-only Linux/Windows wheel cannot pass qualification.
-    """
-    stems = [
-        f"{spec.symbol_family}_{ndim}d_{accuracy}_{dtype}_"
-        f"{variant.direction}{variant.suffix}"
-        for spec in registry.values()
-        for variant in spec.variants
-        for ndim in sorted(spec.ndim_range & variant.ndim_range)
-        for accuracy in (2, 4, 6, 8)
-        for dtype in ("float", "double")
-    ]
-    if not stems:
-        raise AssertionError("no expected backend symbols")
-    has_cuda = any(hasattr(library, f"{stem}_cuda") for stem in stems)
-    devices = ("cpu", "cuda") if require_cuda or has_cuda else ("cpu",)
-    missing = [
-        f"{stem}_{device}"
-        for device in devices
-        for stem in stems
-        if not hasattr(library, f"{stem}_{device}")
-    ]
-    if missing:
+    """Require the complete unified C ABI and (when present/required) CUDA bundle."""
+    missing_syms = [s for s in EXPECTED_ABI_SYMBOLS if not hasattr(library, s)]
+    if missing_syms:
         raise AssertionError(
-            f"native library is missing {len(missing)} expected symbols: "
-            + ", ".join(missing[:10])
+            "native library is missing required ABI symbols: " + ", ".join(missing_syms)
         )
-    return has_cuda
+    got_abi = int(library.dw_abi_version())
+    if got_abi != expected_abi_version:
+        raise AssertionError(
+            f"ABI version mismatch: library reports {got_abi}, "
+            f"Python expects {expected_abi_version}"
+        )
+
+    has_bundle = bundle_path is not None and bundle_path.is_file()
+    if require_cuda and not has_bundle:
+        raise AssertionError(f"CUDA bundle required but not found at {bundle_path}")
+    if has_bundle and bundle_path is not None:
+        modules = inspect_cuda_bundle(bundle_path)
+        missing_mods = sorted(EXPECTED_CUDA_MODULES - modules)
+        if missing_mods:
+            raise AssertionError(
+                f"CUDA bundle {bundle_path} is missing modules: "
+                + ", ".join(missing_mods)
+            )
+    return has_bundle
 
 
 def main() -> None:
@@ -52,14 +112,16 @@ def main() -> None:
     import torch
 
     import deepwave
-    from deepwave._backend_utils import PROPAGATOR_REGISTRY, dll
     from deepwave._capabilities import PROPAGATOR_NAMES, _models, _receiver
+    from deepwave._engine import native as _native
+
+    dll = _native.dll
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--require-cuda",
         action="store_true",
-        help="Require CUDA symbols (no GPU needed).",
+        help="Require the CUDA fatbin bundle (no GPU needed).",
     )
     args = parser.parse_args()
     package_dir = Path(deepwave.__file__).resolve().parent
@@ -73,15 +135,14 @@ def main() -> None:
         required_notices.append("INTEL_OPENMP_LICENSE.txt")
     if any((package_dir.parent / "deepwave.libs").glob("libgomp*")):
         required_notices.extend(("GNU_GPL_3.txt", "GCC_RUNTIME_EXCEPTION.txt"))
-    has_cuda = check_backend_symbols(
-        dll, PROPAGATOR_REGISTRY, require_cuda=args.require_cuda
+
+    bundle_path = package_dir / "deepwave_cuda.dwfb"
+    has_cuda = check_native_abi(
+        dll,
+        bundle_path,
+        expected_abi_version=_native.DW_ABI_VERSION,
+        require_cuda=args.require_cuda,
     )
-    if has_cuda:
-        cuda_notices = list((package_dir / "licenses").glob("NVIDIA_CUDA_EULA.*"))
-        if not cuda_notices or any(path.stat().st_size < 100 for path in cuda_notices):
-            raise AssertionError(
-                "CUDA-enabled wheel is missing toolkit redistribution notices"
-            )
     for filename in required_notices:
         notice = package_dir / "licenses" / filename
         if not notice.is_file() or notice.stat().st_size < 100:
@@ -102,7 +163,10 @@ def main() -> None:
             ):
                 raise AssertionError(f"{name}/{ndim}D produced invalid model gradient")
             print(f"{name}/{ndim}D native forward+adjoint OK")
-    print(f"installed package={package_dir}; native library={library_path}")
+    print(
+        f"installed package={package_dir}; native library={library_path}; "
+        f"cuda_bundle={has_cuda}"
+    )
 
 
 if __name__ == "__main__":

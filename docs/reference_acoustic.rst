@@ -8,6 +8,42 @@ conventions they share with every other propagator, and
 :doc:`acoustic`, :doc:`acoustic_born`, :doc:`viscoacoustic` and
 :doc:`acoustic_vti` cover the physics.
 
+.. list-table::
+   :header-rows: 1
+   :widths: 18 20 16 22 24
+
+   * - Propagator
+     - Positional models
+     - Keyword-only models / options
+     - Scalar source channel
+     - Receiver attributes
+   * - :func:`~deepwave.acoustic`
+     - ``v, rho``
+     - --
+     - ``"volume_rate"`` (``source_amplitudes_volume_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.acoustic_born`
+     - ``v, rho``
+     - ``dv, drho``
+     - ``"volume_rate"`` (``source_amplitudes_volume_rate``)
+     - ``out.sc_receiver_amplitudes_p``, ``out.bg_receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.viscoacoustic`
+     - ``v, rho, q``
+     - ``q_freq`` or ``q_band`` / ``q_n_mechanisms`` (options)
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.acoustic_vti`
+     - ``c11, c13, c33, buoyancy``
+     - --
+     - ``"pressure_rate"`` (``source_amplitudes_pressure_rate``)
+     - ``out.receiver_amplitudes_p`` (plus ``_sigma_v/_sigma_h/_z/_y/_x``)
+
+None of these propagators has an unsuffixed ``source_amplitudes`` keyword or
+``out.receiver_amplitudes`` attribute; always include the channel suffix
+(or pass ``sources={...}`` / ``receivers={...}``). Remember that component
+suffixes count from the fastest axis: 2-D runs use ``_y`` and ``_x``, while
+3-D runs use ``_z``, ``_y``, and ``_x`` (see :ref:`axis-convention`).
+
 .. contents:: :local:
 
 Acoustic Class

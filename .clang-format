@@ -1,2 +1,2 @@
 BasedOnStyle: Google
-AttributeMacros: [DW_UNROLL_PML, DW_OMP_FOR_SIMD]
+AttributeMacros: [DW_TARGET_CLONES, DW_HOST_DEVICE, DW_DEVICE_INLINE, DW_EXPORT]

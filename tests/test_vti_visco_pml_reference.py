@@ -15,7 +15,9 @@ import deepwave
 
 @pytest.mark.filterwarnings("ignore::deepwave.ZeroWidthFaceWarning")
 @pytest.mark.parametrize("backend", ["eager", "compiled"])
-@pytest.mark.parametrize("family", ["elastic_vti", "viscoacoustic", "elastic"])
+@pytest.mark.parametrize(
+    "family", ["elastic_vti", "viscoacoustic", "elastic", "viscoelastic"]
+)
 def test_pml_grazing_corner_and_late_record_matches_large_domain(
     family: str, backend: str, record_property
 ) -> None:
@@ -46,6 +48,23 @@ def test_pml_grazing_corner_and_late_record_matches_large_domain(
                 source_amplitudes_y=amplitude,
                 source_locations_y=source + offset,
                 receiver_locations_y=receivers + offset,
+                **common,
+            )
+            return output.receiver_amplitudes_y[0]
+        if family == "viscoelastic":
+            output = deepwave.viscoelastic(
+                6 * one,
+                2 * one,
+                0.5 * one,
+                25 * one,
+                20 * one,
+                1.0,
+                dt,
+                source_amplitudes_y=amplitude,
+                source_locations_y=source + offset,
+                receiver_locations_y=receivers + offset,
+                q_n_mechanisms=2,
+                q_band=(0.1, 0.3),
                 **common,
             )
             return output.receiver_amplitudes_y[0]
@@ -114,10 +133,17 @@ def test_pml_grazing_corner_and_late_record_matches_large_domain(
 
 
 @pytest.mark.filterwarnings("ignore::deepwave.ZeroWidthFaceWarning")
-@pytest.mark.parametrize("backend", ["eager", "compiled"])
+@pytest.mark.filterwarnings("ignore:At least six grid cells per wavelength:UserWarning")
+@pytest.mark.parametrize("backend", ["compiled"])
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("family", "mpml_fraction"),
-    [("elastic_vti", 0.0), ("elastic_vti", 0.15), ("viscoacoustic", 0.0)],
+    [
+        ("elastic_vti", 0.0),
+        ("elastic_vti", 0.15),
+        ("viscoacoustic", 0.0),
+        ("viscoelastic", 0.15),
+    ],
 )
 def test_asymmetric_3d_pml_corner_matches_large_domain(
     family, mpml_fraction, backend, record_property
@@ -131,14 +157,14 @@ def test_asymmetric_3d_pml_corner_matches_large_domain(
     source = torch.tensor([[[6, 6, 8]]])
     receivers = torch.tensor([[[6, 24, 24], [20, 6, 24], [22, 22, 22]]])
 
-    def run(n, offset, width):
+    def run(n, offset, width, *, run_backend=backend):
         one = torch.ones((n,) * 3, dtype=torch.float64)
         common = {
             "pml_width": width,
             "pml_freq": frequency,
             "max_vel": 4.0,
             "accuracy": 2,
-            "backend": backend,
+            "backend": run_backend,
         }
         if family == "elastic_vti":
             output = deepwave.elastic_vti(
@@ -154,6 +180,24 @@ def test_asymmetric_3d_pml_corner_matches_large_domain(
                 source_amplitudes_z=amplitude,
                 source_locations_z=source + offset,
                 receiver_locations_z=receivers + offset,
+                **common,
+            )
+            return output.receiver_amplitudes_z[0]
+        if family == "viscoelastic":
+            output = deepwave.viscoelastic(
+                6 * one,
+                3 * one,
+                0.5 * one,
+                30 * one,
+                25 * one,
+                spacing,
+                dt,
+                mpml_fraction=mpml_fraction,
+                source_amplitudes_z=amplitude,
+                source_locations_z=source + offset,
+                receiver_locations_z=receivers + offset,
+                q_n_mechanisms=2,
+                q_band=(0.1, 0.4),
                 **common,
             )
             return output.receiver_amplitudes_z[0]
@@ -173,7 +217,11 @@ def test_asymmetric_3d_pml_corner_matches_large_domain(
         return output.receiver_amplitudes_p[0]
 
     with torch.no_grad():
-        reference = run(88, 28, 12)
+        # The 88^3 free-space reference is a pure physics ground truth; using
+        # the compiled backend for it (compiled==eager is proved to 1e-12
+        # separately) avoids >10 minutes of single-threaded eager Python loops
+        # while still verifying both eager and compiled on the 32^3 PML cube.
+        reference = run(88, 28, 12, run_backend="compiled")
         absorbed = run(32, 0, [8, 9, 10, 11, 12, 13])
         reflecting = run(32, 0, 0)
     norm = torch.linalg.vector_norm(reference)

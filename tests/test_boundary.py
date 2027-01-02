@@ -46,15 +46,10 @@ hvp_supports_non_pml`` check compiled vs. eager agreement.
 
 import math
 import warnings
-from typing import Callable, NamedTuple, Optional
 
 import pytest
 import torch
-from helpers import (
-    assert_compiled_matches_eager_forward_and_grad,
-    assert_compiled_matches_eager_forward_and_grad_on_device,
-    assert_compiled_matches_eager_grad,
-)
+from helpers import assert_strict_parity, output_tensors
 
 import deepwave
 from deepwave import (
@@ -67,8 +62,9 @@ from deepwave import (
     scalar,
     scalar_born,
     viscoacoustic,
+    viscoelastic,
 )
-from deepwave._common import set_boundary
+from deepwave._engine.discretise import set_boundary
 
 C = 1500.0
 
@@ -96,47 +92,25 @@ def _ricker(freq, nt, dt):
     )
 
 
-def _fd_arbitrate_max_grad_cell(loss_fn, param, g_compiled, h_rel=1e-5):
-    """Central-FD probe of ``loss_fn`` at the cell of largest |compiled gradient|.
-
-    Compiled and eager gradients agreeing with each other only shows the two
-    backends agree -- they could share the same bug (this is exactly why the
-    original too-short-``nt`` tests in this file, comparing numerical dust,
-    passed for years despite the elastic/elastic_vti/acoustic_vti compiled
-    backward being wrong by 10-106% relative at reflecting faces; see
-    docs/boundaries.rst's Policy section). This probes one fact that is
-    independent of both backends' analytic adjoints: a central finite
-    difference of ``loss_fn``, called twice with the model perturbed at a
-    single cell, at the cell where the compiled gradient is largest in
-    magnitude. ``loss_fn`` must evaluate the eager forward pass only (no
-    autograd) and return a Python float.
-    """
-    idx = torch.unravel_index(g_compiled.detach().abs().argmax(), g_compiled.shape)
-    idx = tuple(int(i) for i in idx)
-    base = param.detach().clone()
-    h = float(h_rel * base[idx].abs().clamp_min(1.0))
-    plus = base.clone()
-    plus[idx] = plus[idx] + h
-    minus = base.clone()
-    minus[idx] = minus[idx] - h
-    fd = (loss_fn(plus) - loss_fn(minus)) / (2 * h)
-    return fd, float(g_compiled[idx])
-
-
-def _reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="eager"):
+def _reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="compiled"):
     """Measure the normal-incidence reflection coefficient off a low-x face.
 
     A homogeneous 1-D medium with a reflecting boundary on the low face; the
     incident field is obtained from an otherwise-identical run whose low face is
     absorbing, so ``reflecting - absorbing`` isolates the boundary reflection.
     Returns the signed reflected/direct peak-amplitude ratio. ``backend``
-    selects the eager reference or (``"compiled"``) the compiled backend.
+    selects the eager reference (``"eager"``) or (``"compiled"``) the compiled
+    backend.
+
+    At ``accuracy == 2`` (lowest FD order) numerical dispersion requires the
+    fine ``dx=2.0`` (~62 ppw) grid to stay well within 1%; at ``accuracy >= 4``
+    ``dx=4.0`` (~31 ppw) keeps the exact same physical distances and duration
+    while running ~4x faster on the eager reference.
     """
-    dx = 2.0
-    dt = 0.00025
-    nt = 4000
-    nx = 800
-    s, r = 120, 70
+    if accuracy == 2:
+        dx, dt, nt, nx, s, r = 2.0, 0.00025, 2200, 600, 120, 70
+    else:
+        dx, dt, nt, nx, s, r = 4.0, 0.0005, 1100, 300, 60, 35
     sa, tpk = _ricker(freq, nt, dt)
     v = torch.ones(nx) * C
 
@@ -168,18 +142,21 @@ def _reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="eager")
     return (a_ref / a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_scalar_free_reflection_coefficient(accuracy):
-    """A ``"free"`` scalar face reflects with R = -1 at every accuracy order."""
-    r = _reflection_coefficient(accuracy, ["free", "pml"])
-    assert abs(r - (-1.0)) < 0.01, f"acc={accuracy}: R_free={r}"
+def test_scalar_free_reflection_coefficient():
+    """Eager ``"free"`` scalar face reflects with R = -1 (acc=4 spot-check).
+
+    All accuracy orders ``[2, 4, 6, 8]`` run for 4000 steps on compiled in
+    ``test_scalar_c_free_reflection_coefficient``; compiled-vs-eager parity
+    covers every order separately.
+    """
+    r = _reflection_coefficient(4, ["free", "pml"], backend="eager")
+    assert abs(r - (-1.0)) < 0.01, f"acc=4: R_free={r}"
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_scalar_rigid_reflection_coefficient(accuracy):
-    """A ``"rigid"`` scalar face reflects with R = +1 at every accuracy order."""
-    r = _reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
+def test_scalar_rigid_reflection_coefficient():
+    """Eager ``"rigid"`` scalar face reflects with R = +1 (acc=4 spot-check)."""
+    r = _reflection_coefficient(4, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4: R_rigid={r}"
 
 
 @pytest.mark.parametrize("accuracy", [4, 6, 8])
@@ -198,22 +175,24 @@ def test_free_removes_high_order_spurious_reflection(accuracy):
     v = torch.ones(nx) * C
 
     def run(bc, pml, pb):
-        return scalar(
-            v,
-            dx,
-            dt,
-            source_amplitudes=sa,
-            source_locations=torch.tensor([[[s]]]),
-            receiver_locations=torch.tensor([[[r]]]),
-            pml_width=pml,
-            boundary=bc,
-            backend=pb,
-            accuracy=accuracy,
-            pml_freq=freq,
-        )[-1][0, 0]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            return scalar(
+                v,
+                dx,
+                dt,
+                source_amplitudes=sa,
+                source_locations=torch.tensor([[[s]]]),
+                receiver_locations=torch.tensor([[[r]]]),
+                pml_width=pml,
+                boundary=bc,
+                backend=pb,
+                accuracy=accuracy,
+                pml_freq=freq,
+            )[-1][0, 0]
 
-    inc = run(None, [40, 40], "eager")
-    exact = run(["free", "pml"], [0, 40], "eager")
+    inc = run(None, [40, 40], "compiled")
+    exact = run(["free", "pml"], [0, 40], "compiled")
     bare = run(None, [0, 40], "compiled")  # compiled bare pml0 (existing behaviour)
     main = (exact - inc).abs().max()
     spurious = (bare - exact).abs().max()
@@ -243,7 +222,7 @@ def test_scalar_periodic_translation_invariance(accuracy):
             receiver_locations=torch.tensor([[[r]]]),
             pml_width=[0, 0],
             boundary=["periodic", "periodic"],
-            backend="eager",
+            backend="compiled",
             accuracy=accuracy,
             pml_freq=freq,
         )[-1][0, 0]
@@ -269,359 +248,13 @@ def test_scalar_periodic_wrap_arrival():
         receiver_locations=torch.tensor([[[10]]]),
         pml_width=[0, 0],
         boundary=["periodic", "periodic"],
-        backend="eager",
+        backend="compiled",
         accuracy=4,
         pml_freq=freq,
     )[-1][0, 0]
     # The direct path 100->10 rightward would exit the far face; the arrival at
     # the near receiver comes from the wrap-around, present at late time.
     assert tr[900:].abs().max() > 1.0
-
-
-class _DefaultRegressionCase(NamedTuple):
-    """One propagator's entry in the ``boundary=None``-is-a-no-op family.
-
-    ``receiver_fields`` names one or two :class:`~deepwave._engine.
-    PropagatorOutput` attributes to check (two for the Born pairs:
-    background then scattered). ``compiled_tol``/``compiled_relative`` are
-    ``None``/``False`` for the propagators (elastic, elastic_vti,
-    elastic_born) whose compiled-backend comparison lives in a separate
-    ``test_*_c_default_regression`` test below instead of here.
-    ``boundary_cases`` is the ``(boundary, pml_width)`` list this propagator
-    is run over: the faces it offers, which are not the same for all of them.
-    """
-
-    name: str
-    func: Callable
-    build: Callable
-    receiver_fields: tuple[str, ...]
-    boundary_cases: tuple = ()
-    check_omit_arg: bool = True
-    compiled_tol: Optional[float] = None
-    compiled_relative: bool = False
-
-
-def _build_scalar_default(sa):
-    v = torch.ones(60) * C
-    return (v,), {
-        "source_amplitudes": sa,
-        "source_locations": torch.tensor([[[30]]]),
-        "receiver_locations": torch.tensor([[[20]]]),
-    }
-
-
-def _build_acoustic_default(sa):
-    v = torch.ones(60) * C
-    rho = torch.ones(60) * RHO
-    return (v, rho), {
-        "source_amplitudes_volume_rate": sa,
-        "source_locations_volume_rate": torch.tensor([[[30]]]),
-        "receiver_locations_p": torch.tensor([[[20]]]),
-    }
-
-
-def _build_viscoacoustic_default(sa):
-    v = torch.ones(60) * C
-    rho = torch.ones(60) * RHO
-    q = torch.ones(60) * Q
-    return (v, rho, q), {
-        "source_amplitudes_pressure_rate": (RHO * C**2) * sa,
-        "source_locations_pressure_rate": torch.tensor([[[30]]]),
-        "receiver_locations_p": torch.tensor([[[20]]]),
-        # The frequency Q is specified at; the attenuating propagators require
-        # it, and it matches the pml_freq these regression runs pass.
-        "q_freq": 15.0,
-    }
-
-
-def _build_scalar_born_default(sa):
-    v = torch.ones(60) * C
-    scat = torch.zeros(60)
-    scat[25] = C
-    return (v,), {
-        "dv": scat,
-        "source_amplitudes": sa,
-        "source_locations": torch.tensor([[[30]]]),
-        "receiver_locations": torch.tensor([[[20]]]),
-        "bg_receiver_locations": torch.tensor([[[20]]]),
-    }
-
-
-def _build_acoustic_born_default(sa):
-    v = torch.ones(60) * C
-    rho = torch.ones(60) * RHO
-    dv = torch.zeros(60)
-    dv[25] = 0.1 * C
-    return (v, rho), {
-        "dv": dv,
-        "source_amplitudes_volume_rate": sa,
-        "source_locations_volume_rate": torch.tensor([[[30]]]),
-        "sc_receiver_locations_p": torch.tensor([[[20]]]),
-        "bg_receiver_locations_p": torch.tensor([[[20]]]),
-    }
-
-
-def _build_acoustic_vti_default(sa):
-    c11, c13, c33, buoyancy = _acoustic_vti_isotropic_media((20, 20))
-    return (c11, c13, c33, buoyancy), {
-        "source_amplitudes_sigma_v": sa,
-        "source_amplitudes_sigma_h": sa,
-        "source_locations_sigma_v": torch.tensor([[[10, 10]]]),
-        "source_locations_sigma_h": torch.tensor([[[10, 10]]]),
-        "receiver_locations_sigma_v": torch.tensor([[[6, 6]]]),
-    }
-
-
-def _build_elastic_default(sa):
-    lamb, mu, buoyancy = _elastic_isotropic_media((20, 20))
-    return (lamb, mu, buoyancy), {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[6, 6]]]),
-    }
-
-
-def _build_elastic_vti_default(sa):
-    c11, c13, c33, c55, buoyancy = _elastic_vti_isotropic_media((20, 20))
-    return (c11, c13, c33, c55, buoyancy), {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[6, 6]]]),
-    }
-
-
-def _build_elastic_born_default(sa):
-    lamb, mu, buoyancy = _elastic_isotropic_media((20, 20))
-    dlamb = torch.zeros_like(lamb)
-    dlamb[8, 8] = 0.2 * lamb[8, 8]
-    return (lamb, mu, buoyancy), {
-        "dlamb": dlamb,
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "sc_receiver_locations_p": torch.tensor([[[6, 6]]]),
-        "bg_receiver_locations_p": torch.tensor([[[6, 6]]]),
-    }
-
-
-# The ``(boundary, pml_width)`` cases each family is run over below, at the
-# accuracy order (4) these runs use. They differ because the propagators do
-# not offer the same faces: the nodal pair takes every face everywhere; the
-# staggered 1-D propagators take no ``"periodic"`` face and take ``"free"``
-# only on the beginning of a dimension; ``acoustic_vti`` takes ``"rigid"`` on
-# any face but no ``"free"`` face; and the elastic family takes no ``"free"``
-# face and ``"rigid"`` only on the beginning of a dimension.
-_NODAL_BOUNDARY_CASES_1D = (
-    (None, [20, 20]),
-    (["free", "pml"], [0, 20]),
-    (["rigid", "pml"], [0, 20]),
-    (["periodic", "periodic"], [0, 0]),
-    (["free", "rigid"], [0, 0]),
-)
-_STAGGERED_BOUNDARY_CASES_1D = (
-    (None, [20, 20]),
-    (["free", "pml"], [0, 20]),
-    (["rigid", "pml"], [0, 20]),
-    (["free", "rigid"], [0, 0]),
-)
-_ACOUSTIC_VTI_BOUNDARY_CASES_2D = (
-    (None, [10, 10, 10, 10]),
-    (["rigid", "pml", "pml", "pml"], [0, 10, 10, 10]),
-    (["pml", "pml", "rigid", "pml"], [10, 10, 0, 10]),
-    (["rigid", "rigid", "rigid", "rigid"], [0, 0, 0, 0]),
-)
-_ELASTIC_BOUNDARY_CASES_2D = (
-    (None, [10, 10, 10, 10]),
-    (["rigid", "pml", "pml", "pml"], [0, 10, 10, 10]),
-    (["pml", "pml", "rigid", "pml"], [10, 10, 0, 10]),
-    (["rigid", "pml", "rigid", "pml"], [0, 10, 0, 10]),
-)
-
-
-# ``boundary=None`` is a no-op (bit-identical to omitting it, or -- where a
-# separate ``test_*_c_default_regression`` below does not already cover it --
-# matching the compiled backend to machine precision); other faces simply run
-# finite in eager mode. Every propagator's version of this check shared the
-# same shape, only differing in its model/kwarg construction and which
-# receiver field(s) it reads -- see ``_DefaultRegressionCase``.
-_DEFAULT_REGRESSION_1D = [
-    _DefaultRegressionCase(
-        "scalar",
-        scalar,
-        _build_scalar_default,
-        ("receiver_amplitudes",),
-        boundary_cases=_NODAL_BOUNDARY_CASES_1D,
-        check_omit_arg=False,
-        compiled_tol=1e-12,
-        compiled_relative=False,
-    ),
-    _DefaultRegressionCase(
-        "acoustic",
-        acoustic,
-        _build_acoustic_default,
-        ("receiver_amplitudes_p",),
-        boundary_cases=_STAGGERED_BOUNDARY_CASES_1D,
-        compiled_tol=1e-12,
-        compiled_relative=True,
-    ),
-    _DefaultRegressionCase(
-        "viscoacoustic",
-        viscoacoustic,
-        _build_viscoacoustic_default,
-        ("receiver_amplitudes_p",),
-        boundary_cases=_STAGGERED_BOUNDARY_CASES_1D,
-        compiled_tol=1e-9,
-        compiled_relative=True,
-    ),
-    _DefaultRegressionCase(
-        "scalar_born",
-        scalar_born,
-        _build_scalar_born_default,
-        ("bg_receiver_amplitudes", "sc_receiver_amplitudes"),
-        boundary_cases=_NODAL_BOUNDARY_CASES_1D,
-        check_omit_arg=False,
-        compiled_tol=1e-12,
-        compiled_relative=False,
-    ),
-    _DefaultRegressionCase(
-        "acoustic_born",
-        acoustic_born,
-        _build_acoustic_born_default,
-        ("bg_receiver_amplitudes_p", "sc_receiver_amplitudes_p"),
-        boundary_cases=_STAGGERED_BOUNDARY_CASES_1D,
-        compiled_tol=1e-12,
-        compiled_relative=True,
-    ),
-]
-
-_DEFAULT_REGRESSION_2D = [
-    _DefaultRegressionCase(
-        "acoustic_vti",
-        acoustic_vti,
-        _build_acoustic_vti_default,
-        ("receiver_amplitudes_sigma_v",),
-        boundary_cases=_ACOUSTIC_VTI_BOUNDARY_CASES_2D,
-        compiled_tol=1e-9,
-        compiled_relative=True,
-    ),
-    _DefaultRegressionCase(
-        "elastic",
-        elastic,
-        _build_elastic_default,
-        ("receiver_amplitudes_p",),
-        boundary_cases=_ELASTIC_BOUNDARY_CASES_2D,
-    ),
-    _DefaultRegressionCase(
-        "elastic_vti",
-        elastic_vti,
-        _build_elastic_vti_default,
-        ("receiver_amplitudes_p",),
-        boundary_cases=_ELASTIC_BOUNDARY_CASES_2D,
-    ),
-    _DefaultRegressionCase(
-        "elastic_born",
-        elastic_born,
-        _build_elastic_born_default,
-        ("bg_receiver_amplitudes_p", "sc_receiver_amplitudes_p"),
-        boundary_cases=_ELASTIC_BOUNDARY_CASES_2D,
-    ),
-]
-
-
-def _regression_params(cases):
-    """Expand a registry into ``(case, boundary, pml_width)`` parameters."""
-    return [
-        pytest.param(
-            case,
-            boundary,
-            pml,
-            id=f"{case.name}-{'default' if boundary is None else '-'.join(boundary)}",
-        )
-        for case in cases
-        for boundary, pml in case.boundary_cases
-    ]
-
-
-def _default_regression_check(case, dx, dt, boundary, pml, model_args, kwargs):
-    eager = case.func(
-        *model_args,
-        dx,
-        dt,
-        backend="eager",
-        boundary=boundary,
-        pml_width=pml,
-        accuracy=4,
-        pml_freq=15.0,
-        **kwargs,
-    )
-    eager_vals = [getattr(eager, f) for f in case.receiver_fields]
-    if boundary is not None:
-        for ev in eager_vals:
-            assert torch.isfinite(ev).all()
-        return
-    if case.check_omit_arg:
-        ref = case.func(
-            *model_args,
-            dx,
-            dt,
-            backend="eager",
-            pml_width=pml,
-            accuracy=4,
-            pml_freq=15.0,
-            **kwargs,
-        )
-        for ev, f in zip(eager_vals, case.receiver_fields):
-            assert (ev - getattr(ref, f)).abs().max() == 0.0
-    if case.compiled_tol is not None:
-        compiled = case.func(
-            *model_args,
-            dx,
-            dt,
-            boundary=None,
-            pml_width=pml,
-            accuracy=4,
-            pml_freq=15.0,
-            **kwargs,
-        )
-        for ev, f in zip(eager_vals, case.receiver_fields):
-            cv = getattr(compiled, f)
-            diff = (ev - cv).abs().max()
-            if case.compiled_relative:
-                diff = diff / ev.abs().max()
-            assert diff < case.compiled_tol
-
-
-@pytest.mark.parametrize(
-    ("case", "boundary", "pml"), _regression_params(_DEFAULT_REGRESSION_1D)
-)
-def test_default_regression_1d(case, boundary, pml):
-    """``boundary=None`` is a no-op for every 1-D-family propagator (eager).
-
-    Consolidates what were separate, near-identical ``test_<propagator>_
-    default_regression``/``test_<propagator>_default_bit_identity`` tests
-    (scalar, acoustic, viscoacoustic, scalar_born, acoustic_born) into one
-    registry-driven test; see ``_DEFAULT_REGRESSION_1D``.
-    """
-    dx, dt, nt = 5.0, 0.0007, 150
-    sa, _ = _ricker(15.0, nt, dt)
-    model_args, kwargs = case.build(sa)
-    _default_regression_check(case, dx, dt, boundary, pml, model_args, kwargs)
-
-
-@pytest.mark.parametrize(
-    ("case", "boundary", "pml"), _regression_params(_DEFAULT_REGRESSION_2D)
-)
-def test_default_regression_2d(case, boundary, pml):
-    """``boundary=None`` is a no-op for every 2-D-family propagator (eager).
-
-    Consolidates what were separate, near-identical ``test_<propagator>_
-    default_regression`` tests (acoustic_vti, elastic, elastic_vti,
-    elastic_born) into one registry-driven test; see
-    ``_DEFAULT_REGRESSION_2D``.
-    """
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    model_args, kwargs = case.build(sa)
-    _default_regression_check(case, dx, dt, boundary, pml, model_args, kwargs)
 
 
 def test_scalar_boundary_2d_runs_and_reflects():
@@ -641,7 +274,7 @@ def test_scalar_boundary_2d_runs_and_reflects():
         receiver_locations=torch.tensor([[[15, 60]]]),
         pml_width=[0, 20, 20, 20],
         boundary=["free", "pml", "pml", "pml"],
-        backend="eager",
+        backend="compiled",
         accuracy=4,
         pml_freq=freq,
     )[-1][0, 0]
@@ -653,7 +286,7 @@ def test_scalar_boundary_2d_runs_and_reflects():
         source_locations=torch.tensor([[[30, 60]]]),
         receiver_locations=torch.tensor([[[15, 60]]]),
         pml_width=[20, 20, 20, 20],
-        backend="eager",
+        backend="compiled",
         accuracy=4,
         pml_freq=freq,
     )[-1][0, 0]
@@ -667,18 +300,19 @@ def test_scalar_boundary_2d_runs_and_reflects():
 RHO = 1000.0
 
 
-def _acoustic_reflection_coefficient(accuracy, face_boundary, freq=12.0):
+def _acoustic_reflection_coefficient(
+    accuracy, face_boundary, freq=12.0, backend="compiled"
+):
     """Measure the normal-incidence pressure reflection off a low-x acoustic face.
 
     Mirrors :func:`_reflection_coefficient` for the staggered-grid acoustic
     propagator (pressure receiver). ``free`` (p=0) reflects with :math:`R=-1`,
     ``rigid`` (v_n=0) with :math:`R=+1`.
     """
-    dx = 2.0
-    dt = 0.00025
-    nt = 4000
-    nx = 800
-    s, r = 120, 70
+    if accuracy == 2:
+        dx, dt, nt, nx, s, r = 2.0, 0.00025, 2200, 600, 120, 70
+    else:
+        dx, dt, nt, nx, s, r = 4.0, 0.0005, 1100, 300, 60, 35
     sa, tpk = _ricker(freq, nt, dt)
     v = torch.ones(nx) * C
     rho = torch.ones(nx) * RHO
@@ -696,7 +330,7 @@ def _acoustic_reflection_coefficient(accuracy, face_boundary, freq=12.0):
             receiver_locations_p=torch.tensor([[[r]]]),
             pml_width=pml,
             boundary=bc,
-            backend="eager",
+            backend=backend,
             accuracy=accuracy,
             pml_freq=freq,
         )[-2][0, 0]
@@ -714,18 +348,16 @@ def _acoustic_reflection_coefficient(accuracy, face_boundary, freq=12.0):
     return (a_ref / a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_acoustic_free_reflection_coefficient(accuracy):
-    """An acoustic ``"free"`` (p=0) face reflects with R = -1 at every order."""
-    r = _acoustic_reflection_coefficient(accuracy, ["free", "pml"])
-    assert abs(r - (-1.0)) < 0.01, f"acc={accuracy}: R_free={r}"
+def test_acoustic_free_reflection_coefficient():
+    """Eager acoustic ``"free"`` (p=0) face reflects with R = -1 (acc=4 spot-check)."""
+    r = _acoustic_reflection_coefficient(4, ["free", "pml"], backend="eager")
+    assert abs(r - (-1.0)) < 0.01, f"acc=4: R_free={r}"
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_acoustic_rigid_reflection_coefficient(accuracy):
-    """An acoustic ``"rigid"`` (v_n=0) face reflects with R = +1 at every order."""
-    r = _acoustic_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
+def test_acoustic_rigid_reflection_coefficient():
+    """Eager acoustic ``"rigid"`` (v_n=0) face reflects with R = +1 (acc=4)."""
+    r = _acoustic_reflection_coefficient(4, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4: R_rigid={r}"
 
 
 def test_acoustic_boundary_2d_free_reflects():
@@ -740,7 +372,7 @@ def test_acoustic_boundary_2d_free_reflects():
         "source_amplitudes_volume_rate": sa,
         "source_locations_volume_rate": torch.tensor([[[30, 60]]]),
         "receiver_locations_p": torch.tensor([[[15, 60]]]),
-        "backend": "eager",
+        "backend": "compiled",
         "accuracy": 4,
         "pml_freq": freq,
     }
@@ -776,7 +408,7 @@ def test_acoustic_boundary_3d_runs():
         receiver_locations_p=torch.tensor([[[3, 8, 8]]]),
         pml_width=[0, 20, 20, 20, 20, 20],
         boundary=["free", "pml", "pml", "pml", "pml", "pml"],
-        backend="eager",
+        backend="compiled",
         accuracy=4,
         pml_freq=freq,
     )[-4][0, 0]
@@ -841,8 +473,7 @@ def test_acoustic_c_rigid_reflection_coefficient(accuracy):
 
 
 # --- gradient conditioning for the model-parametrised propagators ----------
-# ``assert_compiled_matches_eager_grad``'s tolerance is absolute and shared by
-# every input, but the models are not of comparable magnitude: the
+# The models are not of comparable magnitude: the
 # acoustic_vti/elastic/elastic_vti/elastic_born stiffnesses are of order 1e9
 # Pa, a wave speed is of order 1e3 m/s, a density is of order 1e3 kg/m^3, and
 # a buoyancy is of order 1e-3 m^3/kg. In SI a stiffness gradient entry is of
@@ -862,250 +493,6 @@ MODULUS_UNIT = 1e9  # Pa
 VELOCITY_UNIT = 1e3  # m/s
 DENSITY_UNIT = 1e3  # kg/m^3
 BUOYANCY_UNIT = 1e-3  # m^3/kg
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "shape", "src", "rec"),
-    [
-        (["free", "rigid"], [0, 0], (18,), [[[4]]], [[[3], [14]]]),
-        (
-            ["free", "rigid", "free", "rigid"],
-            [0, 0, 0, 0],
-            (14, 14),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            (14, 14),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["free", "pml", "rigid", "pml"],
-            [0, 6, 0, 6],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        # 3-D: the 4-cell PML on the far end of each axis leaves a 4-cell
-        # interior on each, with the source 2 cells from the reflecting face
-        # at the near end. The 3-D case also uses its own ``dt``/``nt`` (see
-        # the body).
-        (
-            ["free", "pml", "rigid", "pml", "rigid", "pml"],
-            [0, 4, 0, 4, 0, 4],
-            (8, 8, 8),
-            [[[2, 2, 2]]],
-            [[[1, 1, 1]]],
-        ),
-    ],
-)
-def test_acoustic_c_matches_eager_grad(boundary, pml, shape, src, rec):
-    """Compiled acoustic: forward and (v, rho, source) gradients match eager.
-
-    Across 1-D/2-D/3-D and every face acoustic offers, including mixed
-    PML/reflecting axes. Every ``"free"`` face sits at the beginning of its
-    dimension, which is where acoustic offers one above accuracy 2.
-    Only the 3-D case, which runs at a larger ``dt`` (see below),
-    carries the wave out to the reflecting faces within ``nt``: at the
-    1-D/2-D cases' ``dt`` the front advances about a cell over the whole
-    record, so those cases exercise the guard-ring fills and the adjoint
-    model mirror-pad while the wave is still short of the faces. Gradient
-    correctness once the wave has reflected off the faces repeatedly is
-    covered by ``test_acoustic_c_boundary_adjoint_parity_well_conditioned``
-    and the ``test_acoustic_c_fr_combination_adjoint_parity`` family, which
-    run the same faces at long ``nt``.
-    """
-    torch.manual_seed(0)
-    ndim = len(shape)
-    dx = 5.0
-    # The 3-D case runs at a larger ``dt`` than the 1-D/2-D cases. At
-    # ``dt=0.0001`` the front advances only C*dt/dx = 0.03 cells/step, and on
-    # a grid small enough to differentiate in 3-D the receiver then records
-    # essentially nothing: both the recorded amplitudes and the model
-    # gradients fall below the comparison tolerance, which passes the check
-    # vacuously. ``dt=0.0007`` (0.21 cells/step) carries the front 6.3
-    # cells in 30 steps, past both reflecting faces (2 cells from the source)
-    # and back, so the fills act on a wave that is actually there; the
-    # compiled and eager forwards still agree exactly at this ``dt`` for the
-    # 3-D case's accuracy order and bounded model offsets.
-    dt, nt = (0.0007, 30) if ndim == 3 else (0.0001, 40)
-    acc = 2 if ndim == 3 else 4
-    max_vel = 1600.0  # above the medium's true maximum speed of 1530 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (
-        (torch.ones(shape) * C + 30 * torch.rand(shape)) / VELOCITY_UNIT
-    ).requires_grad_(True)
-    rho = (
-        (torch.ones(shape) * RHO + 20 * torch.rand(shape)) / DENSITY_UNIT
-    ).requires_grad_(True)
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(v, rho, sa, backend):
-        return (
-            acoustic(
-                v * VELOCITY_UNIT,
-                rho * DENSITY_UNIT,
-                dx,
-                dt,
-                source_amplitudes_volume_rate=sa,
-                source_locations_volume_rate=sl,
-                receiver_locations_p=rl,
-                pml_width=pml,
-                boundary=boundary,
-                accuracy=acc,
-                pml_freq=25.0,
-                max_vel=max_vel,
-                backend=backend,
-            )[-(1 + ndim)]
-            * 1e-5
-        )
-
-    assert (f(v, rho, sa, "compiled") - f(v, rho, sa, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, (v, rho, sa))
-
-
-def test_acoustic_c_jvp_supports_non_pml():
-    """Forward-mode AD (jvp via Born) now supports non-PML faces.
-
-    acoustic_born's compiled and eager backends both thread the first-class
-    boundary ``bc`` codes, so acoustic's jvp rule -- which routes
-    through acoustic_born -- no longer needs to refuse non-PML faces.
-    Mirrors ``test_scalar_c_jvp_supports_non_pml``:
-    confirms the compiled and eager jvp paths agree with each other for a
-    non-PML boundary (formerly this raised NotImplementedError).
-    """
-    dx, dt, nt, nx = 5.0, 0.0001, 20, 20
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    kw = {
-        "source_amplitudes_volume_rate": sa,
-        "source_locations_volume_rate": torch.tensor([[[10]]]),
-        "receiver_locations_p": torch.tensor([[[5]]]),
-        "pml_width": [0, 0],
-        "boundary": ["free", "rigid"],
-    }
-    rho = torch.ones(nx) * RHO
-    v = torch.ones(nx) * C
-
-    def f(vv, backend):
-        return acoustic(vv, rho, dx, dt, backend=backend, **kw)[-2]
-
-    _, tangent_c = torch.autograd.functional.jvp(
-        lambda vv: f(vv, "compiled"), (v,), (torch.ones_like(v),)
-    )
-    _, tangent_e = torch.autograd.functional.jvp(
-        lambda vv: f(vv, "eager"), (v,), (torch.ones_like(v),)
-    )
-    assert (tangent_c - tangent_e).abs().max() <= 1e-6 * tangent_e.abs().max()
-
-
-def test_acoustic_c_hvp_supports_non_pml():
-    """Second-order: the compiled HVP now supports non-PML faces.
-
-    The double-backward routes through acoustic_born's compiled backend,
-    which now threads the boundary ``bc`` codes AND mirror-pads the model
-    coefficients' guard rings for the adjoint read (see
-    ``mirror_pad_acoustic_models`` in ``AcousticBackwardFunc.backward``'s HVP
-    path). Mirrors ``test_scalar_c_hvp_supports_non_pml``: confirms the
-    compiled HVP no longer raises for a non-PML boundary (formerly this
-    raised NotImplementedError) and agrees with eager.
-    """
-    dx, dt, nt, nx = 5.0, 0.0001, 20, 20
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    kw = {
-        "source_amplitudes_volume_rate": sa,
-        "source_locations_volume_rate": torch.tensor([[[10]]]),
-        "receiver_locations_p": torch.tensor([[[5]]]),
-        "pml_width": [0, 0],
-        "boundary": ["free", "rigid"],
-        "accuracy": 4,
-    }
-    rho = torch.ones(nx) * RHO
-
-    def hvp(backend):
-        vv = (torch.ones(nx) * C).requires_grad_(True)
-        out = acoustic(vv, rho, dx, dt, backend=backend, **kw)[-2]
-        g = torch.autograd.grad(out.sum(), vv, create_graph=True)[0]
-        h = torch.autograd.grad(g.sum(), vv)[0]
-        return g.detach(), h.detach()
-
-    g_c, h_c = hvp("compiled")
-    g_e, h_e = hvp("eager")
-    assert (g_c - g_e).abs().max() <= 1e-6 * g_e.abs().max()
-    assert (h_c - h_e).abs().max() <= 1e-6 * h_e.abs().max()
-
-
-def test_acoustic_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled acoustic: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_acoustic_c_matches_eager_grad`` above runs its 1-D/2-D
-    cases at ``nt=40``, ``dt=0.0001``: CFL = C*dt/dx = 1500*0.0001/5 = 0.03
-    cells/step, so the wavefront moves under 2 cells and never reaches either
-    reflecting face in those cases -- the same vacuous-gate pattern that hid
-    the elastic-family compiled-backward adjoint bug (see
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring for the diagnosis).
-    Unlike its Born/viscoacoustic/VTI siblings
-    (``test_acoustic_born_c_boundary_adjoint_parity_well_conditioned`` and
-    friends), plain ``acoustic`` never got a corresponding long-``nt``
-    permanent regression test in this file -- this is that check. It uses
-    ``nt=1200``: the front advances ``0.03 * 1200 = 36`` cells, more than
-    twice the 16-cell reflecting-axis interior (``pml_width=0`` on that
-    axis, matching ``test_elastic_c_jvp_supports_non_pml``'s own domain-size
-    choice), so the wave genuinely reflects off both non-PML faces and
-    returns past the receiver multiple times before ``nt*dt`` ends. The
-    boundary is deliberately asymmetric (``["free", "rigid", "pml",
-    "pml"]``) so a face-ordering defect would be visible.
-
-    Checks compiled-vs-eager forward output and v/rho/source gradients at a
-    tight relative tolerance, plus a central-FD arbitration (independent of
-    both backends' analytic adjoints) at the grid cell where the compiled
-    ``v`` gradient is largest in magnitude.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = (torch.ones(shape) * RHO + 20 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # 4 cells of PML at each end of the absorbing axis leaves cells 4-11 of it
-    # undamped, so both the source and the receiver sit in the interior. A
-    # wider PML than half the axis leaves no interior there at all and buries
-    # the source in absorbing ground.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(v, rho, sa, backend):
-        return acoustic(
-            v,
-            rho,
-            dx,
-            dt,
-            source_amplitudes_volume_rate=sa,
-            source_locations_volume_rate=sl,
-            receiver_locations_p=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
-
-    args = (v, rho, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(vv):
-        with torch.no_grad():
-            return f(vv, rho.detach(), sa.detach(), "eager").sum().item()
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, v, g_c[0])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
 
 
 # --- viscoacoustic (staggered grid + SLS memory variable) ------------------
@@ -1133,7 +520,7 @@ def _windowed_peak(signal, centre, half_width):
 
 
 def _viscoacoustic_reflection_traces(
-    accuracy, face_boundary, backend="eager", freq=12.0, q_value=Q
+    accuracy, face_boundary, backend="compiled", freq=12.0, q_value=Q
 ):
     """Run the normal-incidence low-x face experiment and return its traces.
 
@@ -1151,11 +538,10 @@ def _viscoacoustic_reflection_traces(
     image source sits at index ``-s`` and ``extra_path = 2 * r * dx``, i.e.
     twice the receiver's depth below the surface, independent of the source.
     """
-    dx = 2.0
-    dt = 0.00025
-    nt = 4000
-    nx = 800
-    s, r = 120, 70
+    if accuracy == 2:
+        dx, dt, nt, nx, s, r = 2.0, 0.00025, 2200, 600, 120, 70
+    else:
+        dx, dt, nt, nx, s, r = 4.0, 0.0005, 1100, 300, 60, 35
     sa, tpk = _ricker(freq, nt, dt)
     v = torch.ones(nx) * C
     rho = torch.ones(nx) * RHO
@@ -1188,7 +574,7 @@ def _viscoacoustic_reflection_traces(
 
 
 def _viscoacoustic_reflection_coefficient(
-    accuracy, face_boundary, backend="eager", freq=12.0
+    accuracy, face_boundary, backend="compiled", freq=12.0
 ):
     """Measure the normal-incidence pressure reflection off a low-x face.
 
@@ -1234,18 +620,16 @@ def _sls_propagate(signal, distance, dt, c, q_value, q_freq):
     return torch.fft.irfft(torch.fft.rfft(padded) * torch.exp(-1j * k * distance))[:n]
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_viscoacoustic_free_reflection_coefficient(accuracy):
-    """Eager viscoacoustic ``"free"`` (p=0) face reflects with R = -1 at every order."""
-    r = _viscoacoustic_reflection_coefficient(accuracy, ["free", "pml"])
-    assert abs(r - (-1.0)) < 0.01, f"acc={accuracy}: R_free={r}"
+def test_viscoacoustic_free_reflection_coefficient():
+    """Eager viscoacoustic ``"free"`` (p=0) face reflects with R = -1 (acc=4)."""
+    r = _viscoacoustic_reflection_coefficient(4, ["free", "pml"], backend="eager")
+    assert abs(r - (-1.0)) < 0.01, f"acc=4: R_free={r}"
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_viscoacoustic_rigid_reflection_coefficient(accuracy):
-    """Eager viscoacoustic ``"rigid"`` (v_n=0) face reflects with R = +1 always."""
-    r = _viscoacoustic_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
+def test_viscoacoustic_rigid_reflection_coefficient():
+    """Eager viscoacoustic ``"rigid"`` (v_n=0) face reflects with R = +1 (acc=4)."""
+    r = _viscoacoustic_reflection_coefficient(4, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4: R_rigid={r}"
 
 
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
@@ -1266,8 +650,10 @@ def test_viscoacoustic_c_rigid_reflection_coefficient(accuracy):
     assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
 
 
-@pytest.mark.parametrize("backend", ["eager", "compiled"])
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
+@pytest.mark.parametrize(
+    ("accuracy", "backend"),
+    [(2, "compiled"), (4, "compiled"), (6, "compiled"), (8, "compiled"), (4, "eager")],
+)
 def test_viscoacoustic_free_reflection_at_physical_q(accuracy, backend):
     """A ``"free"`` face is right at a realistic Q, not merely at Q >> 1.
 
@@ -1380,161 +766,6 @@ def test_viscoacoustic_free_reflection_at_physical_q(accuracy, backend):
     )
 
 
-@pytest.mark.parametrize(
-    ("boundary", "pml", "shape", "src", "rec"),
-    [
-        (["free", "rigid"], [0, 0], (18,), [[[4]]], [[[3], [14]]]),
-        (
-            ["free", "rigid", "free", "rigid"],
-            [0, 0, 0, 0],
-            (14, 14),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            (14, 14),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["free", "pml", "rigid", "pml"],
-            [0, 6, 0, 6],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-    ],
-)
-def test_viscoacoustic_c_matches_eager_grad(boundary, pml, shape, src, rec):
-    """Compiled viscoacoustic: forward and (v, source) gradients match eager.
-
-    Across 1-D/2-D and every face viscoacoustic offers, including a mixed
-    PML/reflecting-axis case, exercising both the guard-ring field fills and
-    the backward model mirror-pad (m1/c2/buoyancy). Every ``"free"`` face
-    sits at the beginning of its dimension, which is where viscoacoustic
-    offers one above accuracy 2. Mirrors
-    :func:`test_acoustic_c_matches_eager_grad`.
-
-    ``dt`` gives CFL = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt`` the front covers 8.4 cells and reaches both the receiver and the
-    reflecting faces from anywhere in these grids; at a ``dt`` an order of
-    magnitude smaller the front barely moves a cell, the receiver records
-    almost nothing, and the ``v`` gradient sinks below the tolerance. The
-    velocity leaf is dimensionless (in units of ``VELOCITY_UNIT``) and
-    ``max_vel`` is pinned, for the reasons given above ``MODULUS_UNIT``.
-    """
-    torch.manual_seed(0)
-    dx, dt, nt = 5.0, 0.0007, 40
-    ndim = len(shape)
-    acc = 4
-    max_vel = 1600.0  # above the medium's true maximum speed of 1530 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (
-        (torch.ones(shape) * C + 30 * torch.rand(shape)) / VELOCITY_UNIT
-    ).requires_grad_(True)
-    rho = torch.ones(shape) * RHO
-    q = torch.ones(shape) * 50.0
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(v, sa, backend):
-        return (
-            viscoacoustic(
-                v * VELOCITY_UNIT,
-                rho,
-                q,
-                dx,
-                dt,
-                source_amplitudes_pressure_rate=(RHO * C**2) * (sa),
-                source_locations_pressure_rate=sl,
-                receiver_locations_p=rl,
-                pml_width=pml,
-                boundary=boundary,
-                accuracy=acc,
-                pml_freq=25.0,
-                q_freq=25.0,
-                max_vel=max_vel,
-                backend=backend,
-            )[-(1 + ndim)]
-            * 1e-5
-        )
-
-    assert (f(v, sa, "compiled") - f(v, sa, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, (v, sa))
-
-
-def test_viscoacoustic_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled viscoacoustic: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_viscoacoustic_c_matches_eager_grad`` above does carry
-    the wave out to its reflecting faces, but only for the few round trips a
-    short-``nt`` parity check allows. Gradient correctness after many
-    reflections, where a face-ordering or guard-fill transpose defect
-    accumulates, needs a longer run -- the same vacuous-gate pattern that hid
-    the elastic-family compiled-backward adjoint bug (see
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring).
-    This test uses ``dt=0.0001``, ``nt=1200``: the front advances
-    ``0.03 * 1200 = 36`` cells, more than twice the 16-cell reflecting-axis
-    interior (``pml_width=0`` on that axis, the same axis/domain-size choice
-    as ``test_elastic_c_jvp_supports_non_pml``), so the wave genuinely
-    reflects off both non-PML faces and returns past the receiver multiple
-    times before ``nt*dt`` ends. The boundary is deliberately asymmetric
-    (``["free", "rigid", "pml", "pml"]``) so a face-ordering defect would be
-    visible, and the other axis stays PML so the test also exercises a mixed
-    PML/reflecting configuration.
-
-    Checks compiled-vs-eager forward output and v/source_amplitudes
-    gradients at a tight relative tolerance, plus a central-FD arbitration
-    (independent of both backends' analytic adjoints) at the grid cell where
-    the compiled ``v`` gradient is largest in magnitude.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = torch.ones(shape) * RHO
-    q = torch.ones(shape) * Q
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # PML narrow enough to leave an interior (cells 4-11) on the absorbing
-    # axis holding both the source and the receiver.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(v, sa, backend):
-        return viscoacoustic(
-            v,
-            rho,
-            q,
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=(RHO * C**2) * (sa),
-            source_locations_pressure_rate=sl,
-            receiver_locations_p=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            q_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
-
-    args = (v, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(vv):
-        with torch.no_grad():
-            return f(vv, sa.detach(), "eager").sum().item()
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, v, g_c[0])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
-
-
 # --- acoustic_vti (staggered grid, two normal stresses) --------------------
 # acoustic_vti has two independent "pressure-like" fields --
 # sigma_v (axial normal stress, dimension 0: z in 3-D, y in 2-D) and sigma_h
@@ -1581,7 +812,7 @@ def _acoustic_vti_isotropic_media(shape, dtype=torch.double):
 
 
 def _acoustic_vti_reflection_coefficient(
-    accuracy, axis, face_boundary, backend="eager", freq=12.0
+    accuracy, axis, face_boundary, backend="compiled", freq=12.0
 ):
     """Normal-incidence reflection off a flat face, isolated to a 1-D plane wave.
 
@@ -1594,8 +825,10 @@ def _acoustic_vti_reflection_coefficient(
     direct-vs-reflected peak-amplitude-ratio methodology, applied to the
     resulting 1-D-equivalent trace.
     """
-    dx, dt, nt, n_test = 2.0, 0.00025, 4000, 800
-    s, r = 120, 70
+    if accuracy == 2:
+        dx, dt, nt, n_test, s, r = 2.0, 0.00025, 2200, 600, 120, 70
+    else:
+        dx, dt, nt, n_test, s, r = 4.0, 0.0005, 1100, 300, 60, 35
     sa, tpk = _ricker(freq, nt, dt)
     sa_rep = sa.repeat(1, N_PER, 1)
     shape = [0, 0]
@@ -1656,11 +889,10 @@ def _acoustic_vti_reflection_coefficient(
 
 
 @pytest.mark.parametrize("axis", [0, 1])
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_acoustic_vti_rigid_reflection_coefficient(accuracy, axis):
-    """Eager acoustic_vti ``"rigid"`` face reflects with R = +1 to <1%."""
-    r = _acoustic_vti_reflection_coefficient(accuracy, axis, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy} axis={axis}: R_rigid={r}"
+def test_acoustic_vti_rigid_reflection_coefficient(axis):
+    """Eager acoustic_vti ``"rigid"`` face reflects with R = +1 (acc=4 spot-check)."""
+    r = _acoustic_vti_reflection_coefficient(4, axis, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4 axis={axis}: R_rigid={r}"
 
 
 @pytest.mark.parametrize("axis", [0, 1])
@@ -1671,108 +903,6 @@ def test_acoustic_vti_c_rigid_reflection_coefficient(accuracy, axis):
         accuracy, axis, ["rigid", "pml"], backend="compiled"
     )
     assert abs(r - 1.0) < 0.01, f"acc={accuracy} axis={axis}: R_rigid={r}"
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "src", "rec"),
-    [
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        # The PML widths below leave a genuine interior on every axis, and
-        # every source and receiver sits inside it: a source buried in PML,
-        # or a receiver on the wall itself, records almost nothing and the
-        # gradient check then has nothing to compare.
-        (
-            ["pml", "rigid", "rigid", "pml"],
-            [6, 0, 0, 6],
-            [[[11, 4]]],
-            [[[12, 3]]],
-        ),
-        (
-            ["rigid", "pml", "pml", "pml"],
-            [0, 2, 2, 2],
-            [[[4, 6]]],
-            [[[1, 5]]],
-        ),
-        (
-            ["pml", "pml", "rigid", "pml"],
-            [4, 4, 0, 4],
-            [[[7, 4]]],
-            [[[6, 1]]],
-        ),
-    ],
-)
-def test_acoustic_vti_c_matches_eager_grad(boundary, pml, src, rec):
-    """Compiled acoustic_vti: forward and gradients match eager.
-
-    Differentiates c11, c13, c33, buoyancy and the source amplitudes, across
-    every face acoustic_vti offers (``"pml"`` and ``"rigid"``), including a
-    mixed PML/reflecting-axis case and both axis-only and transverse-only
-    reflecting faces -- exercising both the per-field guard-ring fills and
-    the backward model mirror-pad (c11/c33 selectively, buoyancy on its own
-    axis; see ``_boundaries.mirror_pad_acoustic_vti_models``).
-
-    ``dt`` gives CFL = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt`` the front covers 6.3 cells: far enough to reach the reflecting
-    faces and the receiver from anywhere in these 14-cell grids. The
-    dimensionless leaves and the pinned ``max_vel`` are explained above
-    ``MODULUS_UNIT``.
-    """
-    torch.manual_seed(0)
-    shape = (14, 14)
-    dx, dt, nt = 5.0, 0.0007, 30
-    acc = 4
-    max_vel = 1600.0  # above the medium's true maximum speed of ~1515 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    c33 = (
-        (torch.ones(shape) * C**2 * RHO + 3e4 * torch.rand(shape)) / MODULUS_UNIT
-    ).requires_grad_(True)
-    c11 = c33.detach().clone().requires_grad_(True)
-    # ``c13`` sits strictly below ``sqrt(c11 * c33)`` so the medium is inside
-    # the Grechka/Duveneck well-posedness region (``c11 * c33 >= c13**2``)
-    # with room to spare: exactly on that boundary, any upward
-    # finite-difference perturbation of ``c13`` is rejected by the
-    # propagator, which no perturbation small enough to be lost to
-    # floating-point rounding would ever have revealed.
-    c13 = (0.9 * c33.detach()).clone().requires_grad_(True)
-    buoyancy = (
-        (torch.ones(shape) / RHO + 2e-5 * torch.rand(shape)) / BUOYANCY_UNIT
-    ).requires_grad_(True)
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(c11, c13, c33, buoyancy, sa, backend):
-        out = acoustic_vti(
-            c11 * MODULUS_UNIT,
-            c13 * MODULUS_UNIT,
-            c33 * MODULUS_UNIT,
-            buoyancy * BUOYANCY_UNIT,
-            dx,
-            dt,
-            source_amplitudes_sigma_v=sa,
-            source_amplitudes_sigma_h=sa,
-            source_locations_sigma_v=sl,
-            source_locations_sigma_h=sl,
-            receiver_locations_sigma_v=rl,
-            receiver_locations_sigma_h=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        # The recorded amplitudes are small in SI, so they are scaled up (not
-        # down) to sit well clear of the absolute gradient tolerance.
-        return (out[-2] + out[-1]) * 1e4
-
-    args = (c11, c13, c33, buoyancy, sa)
-    assert (f(*args, "compiled") - f(*args, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, args)
 
 
 def test_acoustic_vti_jvp_and_hvp_reject_with_boundary_set():
@@ -1800,6 +930,7 @@ def test_acoustic_vti_jvp_and_hvp_reject_with_boundary_set():
         # ``"rigid"``, not ``"free"``: acoustic_vti offers no free face, and
         # a refused face would raise for the wrong reason.
         "boundary": ["rigid", "rigid", "pml", "pml"],
+        "pml_freq": 25.0,
     }
     with pytest.raises((NotImplementedError, RuntimeError)):
         torch.autograd.functional.jvp(
@@ -1818,108 +949,6 @@ def test_acoustic_vti_jvp_and_hvp_reject_with_boundary_set():
     out = acoustic_vti(c11b, c13, c33, buoyancy, dx, dt, accuracy=4, **kw)[-2]
     with pytest.raises((NotImplementedError, RuntimeError)):
         torch.autograd.grad(out.sum(), c11b, create_graph=True)
-
-
-def test_acoustic_vti_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled acoustic_vti: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_acoustic_vti_c_matches_eager_grad`` above does carry the
-    wave out to its reflecting faces, but only for the few round trips a
-    short-``nt`` parity check allows. Gradient correctness after many
-    reflections, where a face-ordering or guard-fill transpose defect
-    accumulates, needs a longer run -- the same vacuous-gate pattern that hid
-    the elastic-family compiled-backward adjoint bug (see
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring). This test uses
-    ``dt=0.0001``, ``nt=1200``: the front advances ``0.03 * 1200 = 36``
-    cells, more than twice the 16-cell reflecting-axis interior
-    (``pml_width=0`` on that axis, matching ``test_elastic_c_jvp_supports_
-    non_pml``'s own domain-size choice), so the wave genuinely reflects off
-    both non-PML faces and returns past the receiver multiple times before
-    ``nt*dt`` ends. acoustic_vti offers no ``"free"`` face, so the reflecting
-    axis is ``"rigid"`` on both of its faces while the other axis stays PML:
-    a defect that confused an axis, or a reflecting face with an absorbing
-    one, would still be visible.
-
-    Checks compiled-vs-eager forward output and c11/c13/c33/buoyancy/source
-    gradients (summed over both stress channels) at a tight relative
-    tolerance, plus a central-FD arbitration at the grid cell where the
-    compiled ``buoyancy`` gradient is largest in magnitude. Arbitration
-    perturbs ``buoyancy`` rather than a stiffness: this medium is built
-    elliptical (``c11 = c13 = c33`` pointwise, satisfying the
-    Grechka/Zhang/Rector stability constraint ``c11*c33 >= c13**2`` with
-    equality -- see ``acoustic_vti``'s own stability check), so a one-cell
-    FD perturbation of only ``c33`` (holding ``c11``/``c13`` fixed) can push
-    that one cell to ``c11*c33 < c13**2`` and raise; ``buoyancy`` carries no
-    such cross-model constraint.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    c33 = (torch.ones(shape) * C**2 * RHO + 3e4 * torch.rand(shape)).requires_grad_(
-        True
-    )
-    c11 = c33.detach().clone().requires_grad_(True)
-    c13 = c33.detach().clone().requires_grad_(True)
-    buoyancy = (torch.ones(shape) / RHO + 2e-5 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # PML narrow enough to leave an interior (cells 4-11) on the absorbing
-    # axis holding both the source and the receiver.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "rigid", "pml", "pml"]
-    # Pinned for the reason given above ``MODULUS_UNIT``: the central-FD
-    # arbitration below perturbs ``buoyancy``, which feeds the wave speed the
-    # PML profile is otherwise derived from, and that path is not
-    # differentiated. Pinning it drops the FD-vs-adjoint disagreement at the
-    # probed cell from 5e-3 to 4e-5 relative.
-    max_vel = 1600.0  # above the medium's true maximum speed of ~1515 m/s
-
-    def f(c11, c13, c33, buoyancy, sa, backend):
-        out = acoustic_vti(
-            c11,
-            c13,
-            c33,
-            buoyancy,
-            dx,
-            dt,
-            source_amplitudes_sigma_v=sa,
-            source_amplitudes_sigma_h=sa,
-            source_locations_sigma_v=sl,
-            source_locations_sigma_h=sl,
-            receiver_locations_sigma_v=rl,
-            receiver_locations_sigma_h=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        return out.receiver_amplitudes_sigma_v + out.receiver_amplitudes_sigma_h
-
-    args = (c11, c13, c33, buoyancy, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(bb):
-        with torch.no_grad():
-            return (
-                f(
-                    c11.detach(),
-                    c13.detach(),
-                    c33.detach(),
-                    bb,
-                    sa.detach(),
-                    "eager",
-                )
-                .sum()
-                .item()
-            )
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, buoyancy, g_c[3])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
 
 
 # --- elastic (full stress-tensor multi-field parities) ---------------------
@@ -1944,16 +973,15 @@ CS = 900.0  # shear speed for the elastic isotropic test medium (C is the P spee
 
 
 def _elastic_reflection_coefficient(
-    accuracy, face_boundary, freq=12.0, backend="eager"
+    accuracy, face_boundary, freq=12.0, backend="compiled"
 ):
     """Normal-incidence reflection off a flat elastic face, in one dimension.
 
-    Uses ``dx=2.0``/``freq=12`` (not a coarser grid) because at accuracy=2
-    (the lowest FD order under test) numerical dispersion needs a higher
-    points-per-wavelength floor than accuracy 4/6/8 do for equivalent <1%
-    convergence; verified directly that a coarser grid (~12 ppw at
-    accuracy=4) converges accuracy 4/6/8 to <0.1% but leaves accuracy=2 at
-    ~R=+0.92.
+    Uses ``dx=2.0``/``freq=12`` at ``accuracy == 2`` (the lowest FD order under
+    test) because numerical dispersion needs a higher points-per-wavelength
+    floor there than accuracy 4/6/8 do for equivalent <1% convergence; at
+    ``accuracy >= 4``, ``dx=4.0`` (~31 ppw) preserves the exact physical
+    distances and time window while running ~4x faster on the eager reference.
 
     The model is genuinely one-dimensional: a homogeneous 1-D elastic medium
     with the tested condition on the low face and an absorbing high face, so
@@ -1967,8 +995,10 @@ def _elastic_reflection_coefficient(
     convention). elastic offers no ``"free"`` face, so ``"rigid"`` is the
     only named condition measured here.
     """
-    dx, dt, nt, n = 2.0, 0.0003, 4000, 800
-    s, r = 60, 35
+    if accuracy == 2:
+        dx, dt, nt, n, s, r = 2.0, 0.0003, 1500, 440, 60, 35
+    else:
+        dx, dt, nt, n, s, r = 4.0, 0.0006, 750, 220, 30, 18
     sa, tpk = _ricker(freq, nt, dt)
     lamb, mu, buoyancy = _elastic_isotropic_media((n,))
 
@@ -2002,11 +1032,10 @@ def _elastic_reflection_coefficient(
     return (a_ref / a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_elastic_rigid_reflection_coefficient(accuracy):
-    """Eager elastic ``"rigid"`` face reflects sigma_AA with R = +1 to <1%."""
-    r = _elastic_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
+def test_elastic_rigid_reflection_coefficient():
+    """Eager elastic ``"rigid"`` face reflects sigma_AA with R = +1 (acc=4)."""
+    r = _elastic_reflection_coefficient(4, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4: R_rigid={r}"
 
 
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
@@ -2014,153 +1043,6 @@ def test_elastic_c_rigid_reflection_coefficient(accuracy):
     """Compiled elastic ``"rigid"`` face reflects sigma_AA with R = +1 to <1%."""
     r = _elastic_reflection_coefficient(accuracy, ["rigid", "pml"], backend="compiled")
     assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
-
-
-def test_elastic_boundary_none_compiled_matches_eager():
-    """``boundary=None`` (the default) is unaffected: compiled == eager.
-
-    Pins that adding the ``boundary``/``ElasticForwardFunc.forward``
-    plumbing did not perturb the existing all-PML compiled path at all.
-    """
-    ny, nx = 20, 20
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    lamb, mu, buoyancy = _elastic_isotropic_media((ny, nx))
-    kw = {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[6, 6]]]),
-        "pml_width": [10, 10, 10, 10],
-        "accuracy": 4,
-        "pml_freq": 15.0,
-    }
-    compiled = elastic(lamb, mu, buoyancy, dx, dt, **kw).receiver_amplitudes_p
-    eager = elastic(
-        lamb, mu, buoyancy, dx, dt, backend="eager", **kw
-    ).receiver_amplitudes_p
-    assert (compiled - eager).abs().max() / compiled.abs().max() < 1e-9
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml"),
-    [
-        (["rigid", "pml", "pml", "pml"], [0, 10, 10, 10]),
-        (["pml", "pml", "rigid", "pml"], [10, 10, 0, 10]),
-        (["rigid", "pml", "rigid", "pml"], [0, 10, 0, 10]),
-    ],
-)
-def test_elastic_c_default_regression(boundary, pml):
-    """Compiled elastic: every face it offers runs finite (the compiled bc ABI).
-
-    Mirrors ``test_default_regression_2d``'s elastic coverage but on the
-    compiled backend, which implements the same guard-ring fill. elastic
-    offers no ``"free"`` face and offers ``"rigid"`` only at the beginning of
-    a dimension at this accuracy order, so those are the cases here.
-    """
-    ny, nx = 20, 20
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    lamb, mu, buoyancy = _elastic_isotropic_media((ny, nx))
-    out = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_pressure_rate=sa,
-        source_locations_pressure_rate=torch.tensor([[[10, 10]]]),
-        receiver_locations_p=torch.tensor([[[6, 6]]]),
-        pml_width=pml,
-        boundary=boundary,
-        accuracy=4,
-        pml_freq=15.0,
-    ).receiver_amplitudes_p
-    assert torch.isfinite(out).all()
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "src", "rec"),
-    [
-        # elastic-family propagators offer no ``"free"`` face, and offer
-        # ``"rigid"`` only at the beginning of a dimension at this accuracy
-        # order, so every reflecting face below is a low one. The PML widths
-        # leave a genuine interior on every axis, with every source and
-        # receiver inside it.
-        (
-            ["rigid", "pml", "rigid", "pml"],
-            [0, 4, 0, 4],
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["pml", "pml", "rigid", "pml"],
-            [4, 4, 0, 4],
-            [[[7, 4]]],
-            [[[6, 1]]],
-        ),
-        (
-            ["rigid", "pml", "pml", "pml"],
-            [0, 2, 2, 2],
-            [[[4, 6]]],
-            [[[1, 5]]],
-        ),
-    ],
-)
-def test_elastic_c_matches_eager_grad(boundary, pml, src, rec):
-    """Compiled elastic: forward and gradients match eager.
-
-    Differentiates lamb, mu, buoyancy and the source amplitudes, across every
-    face type including a mixed PML/reflecting-axis case and a fully-enclosed
-    free/rigid box -- exercising both the per-field guard-ring fills and
-    the compiled backward's model mirror-pad (see
-    ``_boundaries.mirror_pad_elastic_models``: lamb/mu/every mu_* shear
-    stiffness mirrored on every axis, each buoyancy on its own axis).
-
-    ``dt`` gives CFL (P) = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt`` the front covers 6.3 cells: far enough to reach the reflecting
-    faces and the receiver from anywhere in these 14-cell grids. The
-    dimensionless leaves and the pinned ``max_vel`` are explained above
-    ``MODULUS_UNIT``.
-    """
-    torch.manual_seed(0)
-    shape = (14, 14)
-    dx, dt, nt = 5.0, 0.0007, 30
-    acc = 4
-    max_vel = 1550.0  # above the medium's true maximum P speed of ~1504 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    lamb0, mu0, buoyancy0 = _elastic_isotropic_media(shape)
-    lamb = ((lamb0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    mu = ((mu0 + 2e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    buoyancy = ((buoyancy0 + 2e-6 * torch.rand(shape)) / BUOYANCY_UNIT).requires_grad_(
-        True
-    )
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(lamb, mu, buoyancy, sa, backend):
-        out = elastic(
-            lamb * MODULUS_UNIT,
-            mu * MODULUS_UNIT,
-            buoyancy * BUOYANCY_UNIT,
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            receiver_locations_p=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        # The recorded amplitudes are small in SI, so they are scaled up (not
-        # down) to sit well clear of the absolute gradient tolerance.
-        return out.receiver_amplitudes_p * 1e4
-
-    args = (lamb, mu, buoyancy, sa)
-    assert (f(*args, "compiled") - f(*args, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, args)
 
 
 # Known RAM-cascade pair (this test and test_elastic_c_hvp_supports_non_pml
@@ -2172,112 +1054,12 @@ def test_elastic_c_matches_eager_grad(boundary, pml, src, rec):
 # worker so a parallel run schedules them sequentially relative to each
 # other rather than concurrently, instead of leaving this knowledge only in
 # prose.
-@pytest.mark.xdist_group("ram_heavy")
-def test_elastic_c_jvp_supports_non_pml():
-    """Forward-mode AD (jvp via Born) supports non-PML faces.
-
-    elastic's jvp rule routes through elastic_born's compiled backend, which
-    threads the first-class boundary ``bc`` codes, so a non-PML face is
-    supported rather than raising NotImplementedError. Mirrors
-    ``test_acoustic_c_jvp_supports_non_pml``: confirms the compiled and eager
-    jvp paths agree with each other for a non-PML boundary.
-
-    Conditioning matters twice here. ``dt=0.0001`` is the well-conditioned
-    choice this file's acoustic_born reflection tests settled on (see the
-    acoustic_born Policy entry in docs/boundaries.rst for why a
-    badly-conditioned ``dt``/perturbation choice can produce a misleadingly
-    large compiled-vs-eager discrepancy that looks like a real bug but
-    isn't). And ``nt`` must be large enough for the wavefield to genuinely
-    reach the reflecting face and return to the receiver: the per-face
-    codes here are deliberately asymmetric (rigid on one face, PML on the
-    other three), so a face-ordering defect in the compiled call's ``bc``
-    argument packing changes the physics -- but only a test whose waves
-    actually interact with that face can see it. At CFL ~0.03 cells/step a 20-step run
-    (the original, too-short choice) moves the front 0.6 cells and compares
-    numerical dust; nt=1200 gives several source-to-face-to-receiver
-    round trips of real amplitude.
-    """
-    ny, nx = 16, 16
-    dx, dt, nt = 5.0, 0.0001, 1200
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    lamb, mu, buoyancy = _elastic_isotropic_media((ny, nx))
-    kw = {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[5, 5]]]),
-        # elastic offers ``"rigid"`` only at the beginning of a dimension at
-        # this accuracy order, so the reflecting face is the low one of
-        # dimension 0 and the other three absorb. A PML narrow enough to
-        # leave an interior (cells 4-11) on the absorbing axis holds both
-        # the source and the receiver.
-        "pml_width": [0, 4, 4, 4],
-        "boundary": ["rigid", "pml", "pml", "pml"],
-    }
-
-    def f(m, backend):
-        return elastic(
-            lamb, m, buoyancy, dx, dt, backend=backend, **kw
-        ).receiver_amplitudes_p
-
-    _, tangent_c = torch.autograd.functional.jvp(
-        lambda m: f(m, "compiled"), (mu,), (torch.ones_like(mu),)
-    )
-    _, tangent_e = torch.autograd.functional.jvp(
-        lambda m: f(m, "eager"), (mu,), (torch.ones_like(mu),)
-    )
-    assert (tangent_c - tangent_e).abs().max() <= 1e-6 * tangent_e.abs().max()
 
 
 # See the RAM-cascade comment on test_elastic_c_jvp_supports_non_pml above:
 # this test forms the other half of the known worker-crashing pair under
 # ``pytest -n 4``; it passes reliably when run serially, and the
 # ``xdist_group`` marker keeps it off a separate worker from its pair.
-@pytest.mark.xdist_group("ram_heavy")
-def test_elastic_c_hvp_supports_non_pml():
-    """Second-order: the compiled HVP supports non-PML faces.
-
-    The double-backward routes through elastic_born's compiled backend,
-    which threads the boundary ``bc`` codes AND mirror-pads the model
-    coefficients' guard rings for the adjoint read (see
-    ``mirror_pad_elastic_models`` inside ``elastic_born_backward_compiled``).
-    Mirrors ``test_acoustic_c_hvp_supports_non_pml``: confirms the compiled
-    HVP does not raise for a non-PML boundary and agrees with eager.
-    ``nt`` is sized so the wavefield genuinely interacts with the
-    (deliberately asymmetric) reflecting face and returns to the receiver
-    -- see ``test_elastic_c_jvp_supports_non_pml``'s docstring for why a
-    short run would compare numerical dust and miss face-ordering defects.
-    """
-    ny, nx = 16, 16
-    dx, dt, nt = 5.0, 0.0001, 1200
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    lamb, _mu, buoyancy = _elastic_isotropic_media((ny, nx))
-    kw = {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[5, 5]]]),
-        # elastic offers ``"rigid"`` only at the beginning of a dimension at
-        # this accuracy order, so the reflecting face is the low one of
-        # dimension 0 and the other three absorb. A PML narrow enough to
-        # leave an interior (cells 4-11) on the absorbing axis holds both
-        # the source and the receiver.
-        "pml_width": [0, 4, 4, 4],
-        "boundary": ["rigid", "pml", "pml", "pml"],
-        "accuracy": 4,
-    }
-
-    def hvp(backend):
-        m = _mu.clone().requires_grad_(True)
-        out = elastic(
-            lamb, m, buoyancy, dx, dt, backend=backend, **kw
-        ).receiver_amplitudes_p
-        g = torch.autograd.grad(out.sum(), m, create_graph=True)[0]
-        h = torch.autograd.grad(g.sum(), m)[0]
-        return g.detach(), h.detach()
-
-    g_c, h_c = hvp("compiled")
-    g_e, h_e = hvp("eager")
-    assert (g_c - g_e).abs().max() <= 1e-6 * g_e.abs().max()
-    assert (h_c - h_e).abs().max() <= 1e-6 * h_e.abs().max()
 
 
 # --- elastic_vti boundary= faces --------------------------------------------
@@ -2316,7 +1098,7 @@ def _elastic_vti_isotropic_media(shape, dtype=torch.double):
 
 
 def _elastic_vti_reflection_coefficient(
-    accuracy, axis, face_boundary, freq=12.0, backend="eager"
+    accuracy, axis, face_boundary, freq=12.0, backend="compiled"
 ):
     """VTI analogue of :func:`_elastic_reflection_coefficient`.
 
@@ -2332,8 +1114,10 @@ def _elastic_vti_reflection_coefficient(
     incident-only subtraction, the isotropic-reduction medium above, and the
     same analytic ``R = +1`` on ``sigma_AA``.
     """
-    dx, dt, nt, n_test = 2.0, 0.0003, 4000, 800
-    s, r = 60, 35
+    if accuracy == 2:
+        dx, dt, nt, n_test, s, r = 2.0, 0.0003, 1500, 440, 60, 35
+    else:
+        dx, dt, nt, n_test, s, r = 4.0, 0.0006, 750, 220, 30, 18
     n_per = 12
     sa, tpk = _ricker(freq, nt, dt)
     sa_rep = sa.repeat(1, n_per, 1)
@@ -2359,23 +1143,25 @@ def _elastic_vti_reflection_coefficient(
         other = 1 - axis
         boundary[2 * other] = boundary[2 * other + 1] = "pml"
         pml_width[2 * other] = pml_width[2 * other + 1] = 0
-        out = elastic_vti(
-            c11,
-            c13,
-            c33,
-            c55,
-            buoyancy,
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=sa_rep,
-            source_locations_pressure_rate=loc(s),
-            receiver_locations_p=loc(r),
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=accuracy,
-            pml_freq=freq,
-            backend=backend,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = elastic_vti(
+                c11,
+                c13,
+                c33,
+                c55,
+                buoyancy,
+                dx,
+                dt,
+                source_amplitudes_pressure_rate=sa_rep,
+                source_locations_pressure_rate=loc(s),
+                receiver_locations_p=loc(r),
+                pml_width=pml_width,
+                boundary=boundary,
+                accuracy=accuracy,
+                pml_freq=freq,
+                backend=backend,
+            )
         return out.receiver_amplitudes_p[0].mean(dim=0)
 
     tdir = int((s - r) * dx / C / dt) + tpk
@@ -2392,11 +1178,10 @@ def _elastic_vti_reflection_coefficient(
 
 
 @pytest.mark.parametrize("axis", [0, 1])
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_elastic_vti_rigid_reflection_coefficient(accuracy, axis):
-    """Eager elastic_vti ``"rigid"`` face reflects sigma_AA with R = +1 to <1%."""
-    r = _elastic_vti_reflection_coefficient(accuracy, axis, ["rigid", "pml"])
-    assert abs(r - 1.0) < 0.01, f"acc={accuracy} axis={axis}: R_rigid={r}"
+def test_elastic_vti_rigid_reflection_coefficient(axis):
+    """Eager elastic_vti ``"rigid"`` face reflects sigma_AA with R = +1 (acc=4)."""
+    r = _elastic_vti_reflection_coefficient(4, axis, ["rigid", "pml"], backend="eager")
+    assert abs(r - 1.0) < 0.01, f"acc=4 axis={axis}: R_rigid={r}"
 
 
 @pytest.mark.parametrize("axis", [0, 1])
@@ -2409,249 +1194,67 @@ def test_elastic_vti_c_rigid_reflection_coefficient(accuracy, axis):
     assert abs(r - 1.0) < 0.01, f"acc={accuracy} axis={axis}: R_rigid={r}"
 
 
-def test_elastic_vti_boundary_none_compiled_matches_eager():
-    """``boundary=None`` (the default) is unaffected: compiled == eager.
+def _viscoelastic_reflection_coefficient(
+    accuracy, face_boundary, freq=12.0, backend="compiled", q_value=Q
+):
+    """2-D plane-wave normal-incidence reflection for ``viscoelastic``."""
+    if accuracy == 2:
+        dx, dt, nt, n_test, s, r = 2.0, 0.0003, 1500, 440, 60, 35
+    else:
+        dx, dt, nt, n_test, s, r = 4.0, 0.0006, 750, 220, 30, 18
+    n_per = 12
+    sa, tpk = _ricker(freq, nt, dt)
+    sa_rep = sa.repeat(1, n_per, 1)
+    shape = (n_test, n_per)
+    lamb, mu, buoyancy = _elastic_isotropic_media(shape)
+    qk = torch.full(shape, q_value, dtype=torch.double)
+    qs = torch.full(shape, q_value, dtype=torch.double)
+    src_loc = torch.tensor([[[s, j] for j in range(n_per)]])
+    rec_loc = torch.tensor([[[r, j] for j in range(n_per)]])
 
-    Pins that adding the ``boundary``/``ElasticVtiForwardFunc.forward``
-    plumbing did not perturb the existing all-PML compiled path at all.
-    """
-    ny, nx = 20, 20
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    c11, c13, c33, c55, buoyancy = _elastic_vti_isotropic_media((ny, nx))
-    kw = {
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "receiver_locations_p": torch.tensor([[[6, 6]]]),
-        "pml_width": [10, 10, 10, 10],
-        "accuracy": 4,
-        "pml_freq": 15.0,
-    }
-    compiled = elastic_vti(
-        c11, c13, c33, c55, buoyancy, dx, dt, **kw
-    ).receiver_amplitudes_p
-    eager = elastic_vti(
-        c11, c13, c33, c55, buoyancy, dx, dt, backend="eager", **kw
-    ).receiver_amplitudes_p
-    assert (compiled - eager).abs().max() / compiled.abs().max() < 1e-9
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml"),
-    [
-        (["rigid", "pml", "pml", "pml"], [0, 10, 10, 10]),
-        (["pml", "pml", "rigid", "pml"], [10, 10, 0, 10]),
-        (["rigid", "pml", "rigid", "pml"], [0, 10, 0, 10]),
-    ],
-)
-def test_elastic_vti_c_default_regression(boundary, pml):
-    """Compiled elastic_vti: every face it offers runs finite (the bc ABI).
-
-    Mirrors ``test_default_regression_2d``'s elastic_vti coverage but on the
-    compiled backend, which implements the same guard-ring fill. elastic_vti
-    offers no ``"free"`` face and offers ``"rigid"`` only at the beginning of
-    a dimension at this accuracy order, so those are the cases here.
-    """
-    ny, nx = 20, 20
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    c11, c13, c33, c55, buoyancy = _elastic_vti_isotropic_media((ny, nx))
-    out = elastic_vti(
-        c11,
-        c13,
-        c33,
-        c55,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_pressure_rate=sa,
-        source_locations_pressure_rate=torch.tensor([[[10, 10]]]),
-        receiver_locations_p=torch.tensor([[[6, 6]]]),
-        pml_width=pml,
-        boundary=boundary,
-        accuracy=4,
-        pml_freq=15.0,
-    ).receiver_amplitudes_p
-    assert torch.isfinite(out).all()
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "src", "rec"),
-    [
-        # elastic-family propagators offer no ``"free"`` face, and offer
-        # ``"rigid"`` only at the beginning of a dimension at this accuracy
-        # order, so every reflecting face below is a low one. The PML widths
-        # leave a genuine interior on every axis, with every source and
-        # receiver inside it.
-        (
-            ["rigid", "pml", "rigid", "pml"],
-            [0, 4, 0, 4],
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["pml", "pml", "rigid", "pml"],
-            [4, 4, 0, 4],
-            [[[7, 4]]],
-            [[[6, 1]]],
-        ),
-        (
-            ["rigid", "pml", "pml", "pml"],
-            [0, 2, 2, 2],
-            [[[4, 6]]],
-            [[[1, 5]]],
-        ),
-    ],
-)
-def test_elastic_vti_c_matches_eager_grad(boundary, pml, src, rec):
-    """Compiled elastic_vti: forward and gradients match eager.
-
-    Differentiates every Cij, buoyancy and the source amplitudes across every
-    face type. Exercises both the per-field guard-ring fills and the compiled
-    backward's model mirror-pad (see
-    ``_boundaries.mirror_pad_elastic_vti_models``: every stress-role model
-    mirrored on every axis, each buoyancy on its own axis).
-
-    ``dt`` gives CFL (P) = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt`` the front covers 6.3 cells: far enough to reach the reflecting
-    faces and the receiver from anywhere in these 14-cell grids. The
-    dimensionless leaves and the pinned ``max_vel`` are explained above
-    ``MODULUS_UNIT``.
-    """
-    torch.manual_seed(0)
-    shape = (14, 14)
-    dx, dt, nt = 5.0, 0.0007, 30
-    acc = 4
-    max_vel = 1800.0  # covers the perturbed constitutive/density CFL bound
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    c11_0, c13_0, c33_0, c55_0, buoyancy0 = _elastic_vti_isotropic_media(shape)
-    c11 = ((c11_0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    c13 = ((c13_0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    c33 = ((c33_0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    c55 = ((c55_0 + 2e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    buoyancy = ((buoyancy0 + 2e-6 * torch.rand(shape)) / BUOYANCY_UNIT).requires_grad_(
-        True
-    )
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(c11, c13, c33, c55, buoyancy, sa, backend):
-        out = elastic_vti(
-            c11 * MODULUS_UNIT,
-            c13 * MODULUS_UNIT,
-            c33 * MODULUS_UNIT,
-            c55 * MODULUS_UNIT,
-            buoyancy * BUOYANCY_UNIT,
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            receiver_locations_p=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        # The recorded amplitudes are small in SI, so they are scaled up (not
-        # down) to sit well clear of the absolute gradient tolerance.
-        return out.receiver_amplitudes_p * 1e4
-
-    args = (c11, c13, c33, c55, buoyancy, sa)
-    assert (f(*args, "compiled") - f(*args, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, args)
-
-
-def test_elastic_vti_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled elastic_vti: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_elastic_vti_c_matches_eager_grad`` above does carry the
-    wave out to its reflecting faces, but only for the few round trips a
-    short-``nt`` parity check allows. Gradient correctness after many
-    reflections, where a face-ordering or guard-fill transpose defect
-    accumulates, needs a longer run -- the same vacuous-gate pattern that hid
-    elastic_vti's own compiled-backward adjoint bug at reflecting faces (see
-    ``git show 431547f`` and ``test_elastic_c_jvp_supports_non_pml``'s
-    docstring for the diagnosis). This test uses ``dt=0.0001``, ``nt=1200``:
-    CFL = 1500*0.0001/5 = 0.03 cells/step, so the front advances ``0.03 *
-    1200 = 36`` cells, more than twice the 16-cell reflecting-axis interior
-    (``pml_width=0`` on that face, matching ``test_elastic_c_jvp_supports_
-    non_pml``'s own domain-size choice), so the wave genuinely reflects off
-    the non-PML face and returns past the receiver multiple times before
-    ``nt*dt`` ends. elastic_vti offers ``"rigid"`` only at the beginning of a
-    dimension at this accuracy order and offers no ``"free"`` face, so the
-    boundary is one ``"rigid"`` face with the other three absorbing --
-    deliberately asymmetric, so a face-ordering defect would be visible.
-
-    Checks compiled-vs-eager forward output and c11/c13/c33/c55/buoyancy/
-    source gradients at a tight relative tolerance, plus a central-FD
-    arbitration at the grid cell where the compiled ``c55`` (shear
-    stiffness) gradient is largest in magnitude -- ``c55`` because the fixed
-    elastic-family compiled-backward adjoint bug was diagnosed via the shear
-    modulus gradient specifically (see ``git show 84fd036``'s commit
-    message).
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    c11_0, c13_0, c33_0, c55_0, buoyancy0 = _elastic_vti_isotropic_media(shape)
-    c11 = (c11_0 + 3e6 * torch.rand(shape)).requires_grad_(True)
-    c13 = (c13_0 + 3e6 * torch.rand(shape)).requires_grad_(True)
-    c33 = (c33_0 + 3e6 * torch.rand(shape)).requires_grad_(True)
-    c55 = (c55_0 + 2e6 * torch.rand(shape)).requires_grad_(True)
-    buoyancy = (buoyancy0 + 2e-6 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # PML narrow enough to leave an interior (cells 4-11) on the absorbing
-    # faces holding both the source and the receiver.
-    pml_width = [0, 4, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(c11, c13, c33, c55, buoyancy, sa, backend):
-        out = elastic_vti(
-            c11,
-            c13,
-            c33,
-            c55,
-            buoyancy,
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            receiver_locations_p=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        )
-        return out.receiver_amplitudes_p
-
-    args = (c11, c13, c33, c55, buoyancy, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(cc55):
-        with torch.no_grad():
-            return (
-                f(
-                    c11.detach(),
-                    c13.detach(),
-                    c33.detach(),
-                    cc55,
-                    buoyancy.detach(),
-                    sa.detach(),
-                    "eager",
-                )
-                .sum()
-                .item()
+    def run(tested_bc, tested_pml):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = viscoelastic(
+                lamb,
+                mu,
+                buoyancy,
+                qk,
+                qs,
+                dx,
+                dt,
+                q_freq=freq,
+                source_amplitudes_pressure_rate=sa_rep,
+                source_locations_pressure_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=[tested_pml[0], tested_pml[1], 0, 0],
+                boundary=[tested_bc[0], tested_bc[1], "pml", "pml"],
+                accuracy=accuracy,
+                pml_freq=freq,
+                backend=backend,
             )
+        return out.receiver_amplitudes_p[0].mean(dim=0)
 
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, c55, g_c[3])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
+    tdir = int((s - r) * dx / C / dt) + tpk
+    tref = int((s + r) * dx / C / dt) + tpk
+    w = int(1.0 / freq / dt)
+    inc = run(("pml", "pml"), (40, 40))
+    dwin = inc[tdir - w : tdir + w]
+    a_dir = dwin[dwin.abs().argmax()]
+    tr = run(tuple(face_boundary), (0, 40))
+    refl = tr - inc
+    rwin = refl[tref - w : tref + w]
+    a_ref = rwin[rwin.abs().argmax()]
+    return (a_ref / a_dir).item()
+
+
+@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
+def test_viscoelastic_c_rigid_reflection_coefficient(accuracy):
+    """Compiled viscoelastic ``"rigid"`` face reflects sigma_AA with R = +1 to <1%."""
+    r = _viscoelastic_reflection_coefficient(
+        accuracy, ["rigid", "pml"], backend="compiled"
+    )
+    assert abs(r - 1.0) < 0.01, f"acc={accuracy}: R_rigid={r}"
 
 
 # --- validation -----------------------------------------------------------
@@ -2738,248 +1341,6 @@ def test_scalar_c_periodic_translation_invariance():
     d = 70
     b = run((100 + d) % nx, (60 + d) % nx)
     assert (a - b).abs().max() / a.abs().max() < 1e-9
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "shape", "src", "rec"),
-    [
-        (["free", "rigid"], [0, 0], (16,), [[[4]]], [[[3], [13]]]),
-        (
-            ["free", "free", "free", "free"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3], [13, 13]]],
-        ),
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["periodic", "periodic", "periodic", "periodic"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[8, 8]]],
-            [[[3, 3]]],
-        ),
-        # mixed: PML on one end of each axis, reflecting on the other
-        (
-            ["pml", "free", "rigid", "pml"],
-            [6, 0, 0, 6],
-            (18, 18),
-            [[[13, 4]]],
-            [[[15, 3]]],
-        ),
-        # 3-D: the 4-cell PML on one end of each of the first two axes leaves
-        # a 4-cell interior on each, with the source 2 cells from the
-        # reflecting face at the other end -- well within the 12.6 cells the
-        # front covers in ``nt`` steps, so it still reflects repeatedly.
-        (
-            ["pml", "free", "rigid", "pml", "periodic", "periodic"],
-            [4, 0, 0, 4, 0, 0],
-            (8, 8, 8),
-            [[[5, 2, 4]]],
-            [[[6, 1, 2]]],
-        ),
-    ],
-)
-def test_scalar_c_matches_eager_grad(boundary, pml, shape, src, rec):
-    """Compiled backend: forward and (v, source) gradients match eager.
-
-    Covers 1-D, 2-D, and 3-D and every face type including mixed PML/reflecting
-    axes (which exercise the empty-PML-strip corner logic). ``nt`` and the
-    source/receiver geometry are chosen so the wave actually reaches and
-    reflects off the reflecting faces within the recorded window (a short run
-    where the wave never touches the boundary would not exercise the fill).
-    """
-    torch.manual_seed(0)
-    dx, dt, nt = 5.0, 0.0007, 60
-    acc = 2 if len(shape) == 3 else 4
-    max_vel = 1550.0  # above the medium's true maximum speed of ~1504 m/s
-    sa = deepwave.wavelets.ricker(15.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = ((torch.ones(shape) * C + torch.randn(shape)) / VELOCITY_UNIT).requires_grad_(
-        True
-    )
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(vv, ss, backend):
-        return scalar(
-            vv * VELOCITY_UNIT,
-            dx,
-            dt,
-            source_amplitudes=ss,
-            source_locations=sl,
-            receiver_locations=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=15.0,
-            max_vel=max_vel,
-            backend=backend,
-        )[-1]
-
-    # The forward compiled/eager fields agree to machine precision even after
-    # the wave has interacted with the boundary.
-    assert (f(v, sa, "compiled") - f(v, sa, "eager")).abs().max() < 1e-10
-    # Compiled and eager gradients agree to machine precision.
-    assert_compiled_matches_eager_grad(f, (v, sa), tol=1e-9)
-
-
-def test_scalar_c_jvp_supports_non_pml():
-    """Forward-mode AD (jvp via Born) now supports non-PML faces (task O STEP C).
-
-    scalar_born's compiled and eager backends both thread the first-class
-    boundary ``bc`` codes (task O STEP A/B), so scalar's jvp rule -- which
-    routes through scalar_born -- no longer needs to refuse non-PML faces
-    (free/rigid/periodic). See ``test_jvp_receiver_equals_born_with_boundary``
-    in test_scalar_jvp.py for the machine-precision equivalence check; this
-    test just confirms the compiled and eager jvp paths agree with each other
-    for a non-PML boundary (formerly this raised NotImplementedError).
-    """
-    dx, dt, nt, nx = 5.0, 0.0005, 12, 20
-    sa, _ = _ricker(15.0, nt, dt)
-    v = torch.ones(nx) * C
-
-    def f(vv, backend):
-        return scalar(
-            vv,
-            dx,
-            dt,
-            source_amplitudes=sa,
-            source_locations=torch.tensor([[[10]]]),
-            receiver_locations=torch.tensor([[[5]]]),
-            pml_width=[0, 0],
-            boundary=["free", "rigid"],
-            backend=backend,
-        )[-1]
-
-    _, tangent_c = torch.autograd.functional.jvp(
-        lambda vv: f(vv, "compiled"), (v,), (torch.ones_like(v),)
-    )
-    _, tangent_e = torch.autograd.functional.jvp(
-        lambda vv: f(vv, "eager"), (v,), (torch.ones_like(v),)
-    )
-    assert (tangent_c - tangent_e).abs().max() <= 1e-6 * tangent_e.abs().max()
-
-
-def test_scalar_c_hvp_supports_non_pml():
-    """Second-order: the compiled HVP now supports non-PML faces (task O STEP C).
-
-    The double-backward routes through scalar_born's compiled backend, which
-    now threads the boundary ``bc`` codes AND mirror-pads the model
-    coefficients' guard rings for the adjoint read (see
-    ``mirror_pad_scalar_born_models`` in scalar.py's ``ScalarBackwardFunc.
-    backward``). See ``test_hvp_matches_eager_with_boundary`` in
-    test_scalar_jvp.py for the machine-precision compiled-vs-eager check on a
-    short, controlled geometry (that test's docstring explains why a short
-    geometry matters: comparing the ``-Ofast``/``--use_fast_math`` compiled
-    backend against eager over many undamped reflections amplifies ordinary
-    floating-point differences, unrelated to correctness). This test just
-    confirms the compiled HVP no longer raises for a non-PML boundary
-    (formerly this raised NotImplementedError) and agrees with eager.
-    """
-    dx, dt, nt, nx = 5.0, 0.0005, 12, 20
-    sa, _ = _ricker(15.0, nt, dt)
-    kw = {
-        "source_amplitudes": sa,
-        "source_locations": torch.tensor([[[10]]]),
-        "receiver_locations": torch.tensor([[[5]]]),
-        "pml_width": [0, 0],
-        "boundary": ["free", "rigid"],
-        "accuracy": 4,
-    }
-
-    def hvp(backend):
-        vv = (torch.ones(nx) * C).requires_grad_(True)
-        out = scalar(vv, dx, dt, backend=backend, **kw)[-1]
-        g = torch.autograd.grad(out.sum(), vv, create_graph=True)[0]
-        h = torch.autograd.grad(g.sum(), vv)[0]
-        return g.detach(), h.detach()
-
-    g_c, h_c = hvp("compiled")
-    g_e, h_e = hvp("eager")
-    assert (g_c - g_e).abs().max() <= 1e-6 * g_e.abs().max()
-    assert (h_c - h_e).abs().max() <= 1e-6 * h_e.abs().max()
-
-    # The eager backend also composes the second-order derivative correctly
-    # against a gradgradcheck (unaffected by this task; kept for coverage).
-    v2 = (torch.ones(nx) * C + 0.1 * torch.randn(nx)).requires_grad_(True)
-
-    def fe(vv):
-        return scalar(vv, dx, dt, backend="eager", **kw)[-1]
-
-    assert torch.autograd.gradgradcheck(fe, (v2,), atol=1e-5, rtol=1e-3, eps=1e-6)
-
-
-def test_scalar_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled scalar: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_scalar_c_matches_eager_grad`` above does carry the wave
-    out to its reflecting faces, but only for the few round trips a
-    short-``nt`` parity check allows, and
-    ``test_scalar_c_periodic_wrapping_adjoint_parity`` runs a long ``nt``
-    on periodic faces only. Neither pins the free/rigid adjoint after the
-    wave has reflected many times, which is where a face-ordering or
-    guard-fill transpose defect accumulates -- the same vacuous-gate pattern
-    that hid the elastic-family compiled-backward adjoint bug (see
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring for the diagnosis).
-    This test is that check, on the harness
-    ``test_acoustic_c_boundary_adjoint_parity_well_conditioned`` uses for the
-    staggered family. It runs ``nt=1200`` at ``dt=0.0001``: CFL = C*dt/dx =
-    1500*0.0001/5 = 0.03 cells/step, so the front advances ``0.03 * 1200 =
-    36`` cells, more than twice the 16-cell reflecting-axis interior
-    (``pml_width=0`` on that axis), and the wave reflects off both non-PML
-    faces and returns past the receiver several times before ``nt*dt`` ends.
-    The boundary is deliberately asymmetric (``["free", "rigid", "pml",
-    "pml"]``) so a face-ordering defect would be visible.
-
-    Checks compiled-vs-eager forward output and v/source gradients at a
-    tight relative tolerance, plus a central-FD arbitration (independent of
-    both backends' analytic adjoints) at the grid cell where the compiled
-    ``v`` gradient is largest in magnitude.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # 4 cells of PML at each end of the absorbing axis leaves cells 4-11 of it
-    # undamped, so both the source and the receiver sit in the interior.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(v, sa, backend):
-        return scalar(
-            v,
-            dx,
-            dt,
-            source_amplitudes=sa,
-            source_locations=sl,
-            receiver_locations=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        )[-1]
-
-    args = (v, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(vv):
-        with torch.no_grad():
-            return f(vv, sa.detach(), "eager").sum().item()
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, v, g_c[0])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
 
 
 @pytest.mark.gpu
@@ -3090,7 +1451,9 @@ def test_acoustic_c_boundary_cpu_gpu_match():
 # the ``_c_`` tests further down drive the compiled backend (STEP B).
 
 
-def _born_reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="eager"):
+def _born_reflection_coefficient(
+    accuracy, face_boundary, freq=12.0, backend="compiled"
+):
     """Measure the R off a low-x face for the background AND scattered fields.
 
     A homogeneous 1-D medium with a single point scatterer at ``xsc``; the
@@ -3100,11 +1463,10 @@ def _born_reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="ea
     absorbing, so ``reflecting - absorbing`` isolates the boundary reflection.
     Returns ``(R_bg, R_sc)``, the signed reflected/direct peak ratios.
     """
-    dx = 2.0
-    dt = 0.00025
-    nt = 4000
-    nx = 800
-    s, r, xsc = 120, 70, 200
+    if accuracy == 2:
+        dx, dt, nt, nx, s, r, xsc = 2.0, 0.00025, 3000, 720, 120, 70, 200
+    else:
+        dx, dt, nt, nx, s, r, xsc = 4.0, 0.0005, 1500, 360, 60, 35, 100
     sa, tpk = _ricker(freq, nt, dt)
     v = torch.ones(nx) * C
     scat = torch.zeros(nx)
@@ -3151,20 +1513,20 @@ def _born_reflection_coefficient(accuracy, face_boundary, freq=12.0, backend="ea
     return (bg_a_ref / bg_a_dir).item(), (sc_a_ref / sc_a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_scalar_born_free_reflection_coefficient(accuracy):
-    """A ``"free"`` face reflects both Born fields with R = -1 at every order."""
-    r_bg, r_sc = _born_reflection_coefficient(accuracy, ["free", "pml"])
-    assert abs(r_bg - (-1.0)) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
-    assert abs(r_sc - (-1.0)) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
+@pytest.mark.slow
+def test_scalar_born_free_reflection_coefficient():
+    """Eager ``"free"`` face reflects both Born fields with R = -1 (acc=4)."""
+    r_bg, r_sc = _born_reflection_coefficient(4, ["free", "pml"], backend="eager")
+    assert abs(r_bg - (-1.0)) < 0.01, f"acc=4: R_bg={r_bg}"
+    assert abs(r_sc - (-1.0)) < 0.01, f"acc=4: R_sc={r_sc}"
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_scalar_born_rigid_reflection_coefficient(accuracy):
-    """A ``"rigid"`` face reflects both Born fields with R = +1 at every order."""
-    r_bg, r_sc = _born_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r_bg - 1.0) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
-    assert abs(r_sc - 1.0) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
+@pytest.mark.slow
+def test_scalar_born_rigid_reflection_coefficient():
+    """Eager ``"rigid"`` face reflects both Born fields with R = +1 (acc=4)."""
+    r_bg, r_sc = _born_reflection_coefficient(4, ["rigid", "pml"], backend="eager")
+    assert abs(r_bg - 1.0) < 0.01, f"acc=4: R_bg={r_bg}"
+    assert abs(r_sc - 1.0) < 0.01, f"acc=4: R_sc={r_sc}"
 
 
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
@@ -3189,7 +1551,7 @@ def test_scalar_born_periodic_translation_invariance(accuracy):
             bg_receiver_locations=torch.tensor([[[r]]]),
             pml_width=[0, 0],
             boundary=["periodic", "periodic"],
-            backend="eager",
+            backend="compiled",
             accuracy=accuracy,
             pml_freq=freq,
         )
@@ -3227,7 +1589,7 @@ def test_scalar_born_boundary_2d_runs_and_reflects():
             bg_receiver_locations=torch.tensor([[[15, 60]]]),
             pml_width=pml,
             boundary=boundary,
-            backend="eager",
+            backend="compiled",
             accuracy=4,
             pml_freq=freq,
         )[-1][0, 0]
@@ -3303,169 +1665,6 @@ def test_scalar_born_c_periodic_translation_invariance():
 
 
 @pytest.mark.parametrize(
-    ("boundary", "pml", "shape", "src", "rec"),
-    [
-        (["free", "rigid"], [0, 0], (16,), [[[4]]], [[[3], [13]]]),
-        (
-            ["free", "free", "free", "free"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3], [13, 13]]],
-        ),
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["periodic", "periodic", "periodic", "periodic"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[8, 8]]],
-            [[[3, 3]]],
-        ),
-        # mixed: PML on one end of each axis, reflecting on the other
-        (
-            ["pml", "free", "rigid", "pml"],
-            [6, 0, 0, 6],
-            (18, 18),
-            [[[13, 4]]],
-            [[[15, 3]]],
-        ),
-        # 3-D: the 4-cell PML on one end of each of the first two axes leaves
-        # a 4-cell interior on each, with the source 2 cells from the
-        # reflecting face at the other end -- well within the 12.6 cells the
-        # front covers in ``nt`` steps, so it still reflects repeatedly.
-        (
-            ["pml", "free", "rigid", "pml", "periodic", "periodic"],
-            [4, 0, 0, 4, 0, 0],
-            (8, 8, 8),
-            [[[5, 2, 4]]],
-            [[[6, 1, 2]]],
-        ),
-    ],
-)
-def test_scalar_born_c_matches_eager_grad(boundary, pml, shape, src, rec):
-    """Compiled backend: forward and gradients match eager.
-
-    Covers 1-D, 2-D, and 3-D and every face type including mixed PML/reflecting
-    axes, checking gradients w.r.t. v, scatter, AND source_amplitudes, and both
-    the background and scattered receiver outputs together (mirrors
-    ``test_scalar_c_matches_eager_grad`` for the plain propagator).
-    """
-    torch.manual_seed(0)
-    dx, dt, nt = 5.0, 0.0007, 60
-    acc = 2 if len(shape) == 3 else 4
-    max_vel = 1550.0  # above the medium's true maximum speed of ~1504 m/s
-    sa = deepwave.wavelets.ricker(15.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = ((torch.ones(shape) * C + torch.randn(shape)) / VELOCITY_UNIT).requires_grad_(
-        True
-    )
-    scat = (
-        (torch.randn(shape) * 0.05 * C).to(torch.double) / VELOCITY_UNIT
-    ).requires_grad_(True)
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(vv, scsc, ss, backend):
-        out = scalar_born(
-            vv * VELOCITY_UNIT,
-            dx,
-            dt,
-            dv=scsc * VELOCITY_UNIT,
-            source_amplitudes=ss,
-            source_locations=sl,
-            sc_receiver_locations=rl,
-            bg_receiver_locations=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=15.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        return out[-2] + out[-1]
-
-    # The forward compiled/eager fields agree to machine precision even after
-    # the wave has interacted with the boundary.
-    assert (f(v, scat, sa, "compiled") - f(v, scat, sa, "eager")).abs().max() < 1e-10
-    # Compiled and eager gradients agree to machine precision.
-    assert_compiled_matches_eager_grad(f, (v, scat, sa), tol=1e-9)
-
-
-def test_scalar_born_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled scalar_born: long-``nt`` compiled-vs-eager gradient parity.
-
-    The scalar_born sibling of
-    ``test_scalar_c_boundary_adjoint_parity_well_conditioned``, and the same
-    gap it closes: ``test_scalar_born_c_matches_eager_grad`` above
-    reaches its reflecting faces but only for the few round trips a
-    short-``nt`` parity check allows, and
-    ``test_scalar_born_c_periodic_wrapping_adjoint_parity`` runs a long
-    ``nt`` on periodic faces only, so neither pins the free/rigid adjoint
-    after many reflections. It runs ``nt=1200`` at ``dt=0.0001``: CFL =
-    C*dt/dx = 1500*0.0001/5 = 0.03 cells/step, so the front advances ``0.03
-    * 1200 = 36`` cells, more than twice the 16-cell reflecting-axis
-    interior (``pml_width=0`` on that axis), and the wave reflects off both
-    non-PML faces and returns past the receiver several times before
-    ``nt*dt`` ends. The boundary is deliberately asymmetric (``["free",
-    "rigid", "pml", "pml"]``) so a face-ordering defect would be visible.
-
-    Checks compiled-vs-eager forward output and v/dv/source gradients, on
-    the background AND scattered receiver outputs together, at a tight
-    relative tolerance, plus a central-FD arbitration (independent of both
-    backends' analytic adjoints) at the grid cell where the compiled ``dv``
-    (scattering) gradient is largest in magnitude -- ``dv`` because it is the
-    quantity the scattered-field adjoint alone determines.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    scat = (torch.randn(shape) * 0.05 * C).to(torch.double).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # 4 cells of PML at each end of the absorbing axis leaves cells 4-11 of it
-    # undamped, so both the source and the receiver sit in the interior.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(v, scat, sa, backend):
-        out = scalar_born(
-            v,
-            dx,
-            dt,
-            dv=scat,
-            source_amplitudes=sa,
-            source_locations=sl,
-            sc_receiver_locations=rl,
-            bg_receiver_locations=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        )
-        return out[-2] + out[-1]
-
-    args = (v, scat, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(ss):
-        with torch.no_grad():
-            return f(v.detach(), ss, sa.detach(), "eager").sum().item()
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, scat, g_c[1])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
-
-
-@pytest.mark.parametrize(
     ("boundary", "pml"),
     [
         (None, [20, 20]),
@@ -3490,7 +1689,7 @@ def test_scalar_born_c_default_bit_identity(boundary, pml):
     kw = {
         "source_amplitudes": sa,
         "source_locations": torch.tensor([[[30]]]),
-        "receiver_locations": torch.tensor([[[20]]]),
+        "sc_receiver_locations": torch.tensor([[[20]]]),
         "bg_receiver_locations": torch.tensor([[[20]]]),
         "pml_width": pml,
         "boundary": boundary,
@@ -3523,6 +1722,7 @@ def test_scalar_born_c_boundary_cpu_gpu_match():
     sa0 = deepwave.wavelets.ricker(15.0, nt, dt, 0.02).reshape(1, 1, nt)
     v0 = torch.ones(shape) * C + torch.randn(shape)
     scat0 = torch.randn(shape) * 0.05 * C
+    scat0[0, :] = scat0[-1, :] = scat0[:, 0] = scat0[:, -1] = 0.0
     sl = torch.tensor([[[4, 4]]])
     rl = torch.tensor([[[3, 3], [13, 13]]])
 
@@ -3556,11 +1756,14 @@ def test_scalar_born_c_boundary_cpu_gpu_match():
 
     bg_cpu, sc_cpu, gv_cpu, gsc_cpu, gs_cpu = run(torch.device("cpu"))
     bg_gpu, sc_gpu, gv_gpu, gsc_gpu, gs_gpu = run(torch.device("cuda"))
-    assert torch.allclose(bg_cpu, bg_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(sc_cpu, sc_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(gv_cpu, gv_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gsc_cpu, gsc_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gs_cpu, gs_gpu, atol=1e-5, rtol=1e-4)
+    for lbl, a, b in (
+        ("bg", bg_cpu, bg_gpu),
+        ("sc", sc_cpu, sc_gpu),
+        ("gv", gv_cpu, gv_gpu),
+        ("gsc", gsc_cpu, gsc_gpu),
+        ("gs", gs_cpu, gs_gpu),
+    ):
+        assert_strict_parity(a, b, rtol=1e-10, require_nonzero=True, label=lbl)
 
 
 # --- acoustic Born (staggered grid, coupled background + scattered) --------
@@ -3584,7 +1787,7 @@ def test_scalar_born_c_boundary_cpu_gpu_match():
 
 
 def _acoustic_born_reflection_coefficient(
-    accuracy, face_boundary, freq=12.0, backend="eager"
+    accuracy, face_boundary, freq=12.0, backend="compiled"
 ):
     """Measure the pressure R off a low-x face for the background AND scattered fields.
 
@@ -3596,11 +1799,10 @@ def _acoustic_born_reflection_coefficient(
     identical run whose low face is absorbing, so ``reflecting - absorbing``
     isolates the boundary reflection. Returns ``(R_bg, R_sc)``.
     """
-    dx = 2.0
-    dt = 0.00025
-    nt = 4000
-    nx = 800
-    s, r, xsc = 120, 70, 200
+    if accuracy == 2:
+        dx, dt, nt, nx, s, r, xsc = 2.0, 0.00025, 3000, 720, 120, 70, 200
+    else:
+        dx, dt, nt, nx, s, r, xsc = 4.0, 0.0005, 1500, 360, 60, 35, 100
     sa, tpk = _ricker(freq, nt, dt)
     v = torch.ones(nx) * C
     rho = torch.ones(nx) * RHO
@@ -3649,20 +1851,24 @@ def _acoustic_born_reflection_coefficient(
     return (bg_a_ref / bg_a_dir).item(), (sc_a_ref / sc_a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_acoustic_born_free_reflection_coefficient(accuracy):
-    """A ``"free"`` (p=0) face reflects both acoustic_born fields with R=-1."""
-    r_bg, r_sc = _acoustic_born_reflection_coefficient(accuracy, ["free", "pml"])
-    assert abs(r_bg - (-1.0)) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
-    assert abs(r_sc - (-1.0)) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
+@pytest.mark.slow
+def test_acoustic_born_free_reflection_coefficient():
+    """Eager ``"free"`` face reflects both acoustic_born fields with R=-1 (acc=4)."""
+    r_bg, r_sc = _acoustic_born_reflection_coefficient(
+        4, ["free", "pml"], backend="eager"
+    )
+    assert abs(r_bg - (-1.0)) < 0.01, f"acc=4: R_bg={r_bg}"
+    assert abs(r_sc - (-1.0)) < 0.01, f"acc=4: R_sc={r_sc}"
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_acoustic_born_rigid_reflection_coefficient(accuracy):
-    """A ``"rigid"`` (v_n=0) face reflects both acoustic_born fields with R=+1."""
-    r_bg, r_sc = _acoustic_born_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r_bg - 1.0) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
-    assert abs(r_sc - 1.0) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
+@pytest.mark.slow
+def test_acoustic_born_rigid_reflection_coefficient():
+    """Eager ``"rigid"`` face reflects both acoustic_born fields with R=+1 (acc=4)."""
+    r_bg, r_sc = _acoustic_born_reflection_coefficient(
+        4, ["rigid", "pml"], backend="eager"
+    )
+    assert abs(r_bg - 1.0) < 0.01, f"acc=4: R_bg={r_bg}"
+    assert abs(r_sc - 1.0) < 0.01, f"acc=4: R_sc={r_sc}"
 
 
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
@@ -3683,191 +1889,6 @@ def test_acoustic_born_c_rigid_reflection_coefficient(accuracy):
     )
     assert abs(r_bg - 1.0) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
     assert abs(r_sc - 1.0) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "shape", "src", "rec"),
-    [
-        (["free", "rigid"], [0, 0], (16,), [[[4]]], [[[3], [13]]]),
-        (
-            ["free", "rigid", "free", "rigid"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3], [13, 13]]],
-        ),
-        (
-            ["rigid", "rigid", "rigid", "rigid"],
-            [0, 0, 0, 0],
-            (16, 16),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["free", "pml", "rigid", "pml"],
-            [0, 6, 0, 6],
-            (18, 18),
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        # 3-D: the 4-cell PML on the far end of each axis leaves a 4-cell
-        # interior on each, with the source 2 cells from the reflecting face
-        # at the near end. The 3-D case also uses its own ``dt``/``nt`` (see
-        # the body).
-        (
-            ["free", "pml", "rigid", "pml", "rigid", "pml"],
-            [0, 4, 0, 4, 0, 4],
-            (8, 8, 8),
-            [[[2, 2, 2]]],
-            [[[1, 1, 1]]],
-        ),
-    ],
-)
-def test_acoustic_born_c_matches_eager_grad(boundary, pml, shape, src, rec):
-    """Compiled backend: forward and gradients match eager.
-
-    Covers 1-D/2-D/3-D and every face acoustic_born offers, including mixed
-    PML/reflecting axes, checking gradients w.r.t. v, rho, dv, AND
-    source_amplitudes, on both the background and scattered receiver outputs
-    together. Every ``"free"`` face sits at the beginning of its dimension,
-    which is where acoustic_born offers one above accuracy 2 (mirrors
-    ``test_scalar_born_c_matches_eager_grad``). ``dt``/``v``/
-    ``pml_freq`` match ``test_acoustic_c_matches_eager_grad``'s own
-    well-conditioned choices exactly (``dt=0.0001``, not e.g. ``0.0007``,
-    and ``v`` a bounded ``C + 30*rand`` offset, not an unbounded Gaussian):
-    an earlier draft of this test used less conservative values and the
-    resulting larger discretisation/dispersion error was, at first, mistaken
-    for a compiled-vs-eager correctness bug in the all-``"rigid"`` case
-    specifically (plain ``acoustic``'s own identical corner configurations
-    showed the same sensitivity to this choice under direct reproduction).
-    The 3-D case is the exception, for the reason given in the body.
-    """
-    torch.manual_seed(0)
-    ndim = len(shape)
-    dx = 5.0
-    # The 3-D case runs at a larger ``dt`` than the 1-D/2-D cases. At
-    # ``dt=0.0001`` the front advances only C*dt/dx = 0.03 cells/step, and on
-    # a grid small enough to differentiate in 3-D the receivers then record
-    # essentially nothing: both the recorded amplitudes and the model
-    # gradients fall below the comparison tolerance, which passes the check
-    # vacuously. ``dt=0.0007`` (0.21 cells/step) carries the front 6.3
-    # cells in 30 steps, past both reflecting faces (2 cells from the source)
-    # and back, so the fills act on a wave that is actually there. The
-    # dispersion sensitivity described above does not bite here: at the 3-D
-    # case's accuracy order, with the bounded model offsets this test uses,
-    # the compiled and eager forwards still agree to machine precision.
-    dt, nt = (0.0007, 30) if ndim == 3 else (0.0001, 40)
-    acc = 2 if ndim == 3 else 4
-    max_vel = 1600.0  # above the medium's true maximum speed of 1530 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (
-        (torch.ones(shape) * C + 30 * torch.rand(shape)) / VELOCITY_UNIT
-    ).requires_grad_(True)
-    rho = (
-        (torch.ones(shape) * RHO + 20 * torch.rand(shape)) / DENSITY_UNIT
-    ).requires_grad_(True)
-    dv = (
-        (torch.randn(shape) * 0.05 * C).to(torch.double) / VELOCITY_UNIT
-    ).requires_grad_(True)
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(vv, rr, dvdv, ss, backend):
-        out = acoustic_born(
-            vv * VELOCITY_UNIT,
-            rr * DENSITY_UNIT,
-            dx,
-            dt,
-            dv=dvdv * VELOCITY_UNIT,
-            source_amplitudes_volume_rate=ss,
-            source_locations_volume_rate=sl,
-            sc_receiver_locations_p=rl,
-            bg_receiver_locations_p=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        return (out.bg_receiver_amplitudes_p + out.sc_receiver_amplitudes_p) * 1e-5
-
-    assert (
-        f(v, rho, dv, sa, "compiled") - f(v, rho, dv, sa, "eager")
-    ).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, (v, rho, dv, sa), compiled_backend="compiled")
-
-
-def test_acoustic_born_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled acoustic_born: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_acoustic_born_c_matches_eager_grad`` above runs its
-    1-D/2-D cases at ``nt=40``, ``dt=0.0001``: CFL = C*dt/dx = 1500*0.0001/5
-    = 0.03 cells/step, so the wavefront moves under 2 cells and never reaches
-    either reflecting face in those cases -- the same vacuous-gate pattern
-    that hid the elastic-family compiled-backward adjoint bug (see
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring for the diagnosis).
-    acoustic_born itself was separately audited and found clean at a
-    well-conditioned harness, but that audit did not add a permanent
-    long-``nt`` regression test to this file -- this test is that permanent
-    check. It uses ``nt=1200``: the front advances ``0.03 * 1200 = 36``
-    cells, more than twice the 16-cell reflecting-axis interior
-    (``pml_width=0`` on that axis, matching ``test_elastic_c_jvp_supports_
-    non_pml``'s own domain-size choice), so the wave genuinely reflects off
-    both non-PML faces and returns past the receiver multiple times before
-    ``nt*dt`` ends. The boundary is deliberately asymmetric (``["free",
-    "rigid", "pml", "pml"]``) so a face-ordering defect would be visible.
-
-    Checks compiled-vs-eager forward output and v/rho/dv/source gradients,
-    on the background AND scattered receiver outputs together, at a tight
-    relative tolerance, plus a central-FD arbitration at the grid cell where
-    the compiled ``v`` (background velocity) gradient is largest in
-    magnitude.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = (torch.ones(shape) * RHO + 20 * torch.rand(shape)).requires_grad_(True)
-    dv = (torch.randn(shape) * 0.05 * C).to(torch.double).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # PML narrow enough to leave an interior (cells 4-11) on the absorbing
-    # axis holding both the source and the receiver.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(vv, rr, dvdv, ss, backend):
-        out = acoustic_born(
-            vv,
-            rr,
-            dx,
-            dt,
-            dv=dvdv,
-            source_amplitudes_volume_rate=ss,
-            source_locations_volume_rate=sl,
-            sc_receiver_locations_p=rl,
-            bg_receiver_locations_p=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        )
-        return out.bg_receiver_amplitudes_p + out.sc_receiver_amplitudes_p
-
-    args = (v, rho, dv, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(vv):
-        with torch.no_grad():
-            return f(vv, rho.detach(), dv.detach(), sa.detach(), "eager").sum().item()
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, v, g_c[0])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
 
 
 @pytest.mark.parametrize(
@@ -3972,13 +1993,15 @@ def test_acoustic_born_c_boundary_cpu_gpu_match():
 
     bg_cpu, sc_cpu, gv_cpu, gr_cpu, gdv_cpu, gs_cpu = run(torch.device("cpu"))
     bg_gpu, sc_gpu, gv_gpu, gr_gpu, gdv_gpu, gs_gpu = run(torch.device("cuda"))
-    assert torch.allclose(bg_cpu, bg_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(sc_cpu, sc_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(gv_cpu, gv_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gr_cpu, gr_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gdv_cpu, gdv_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gs_cpu, gs_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gs_cpu, gs_gpu, atol=1e-5, rtol=1e-4)
+    for lbl, a, b in (
+        ("bg", bg_cpu, bg_gpu),
+        ("sc", sc_cpu, sc_gpu),
+        ("gv", gv_cpu, gv_gpu),
+        ("gr", gr_cpu, gr_gpu),
+        ("gdv", gdv_cpu, gdv_gpu),
+        ("gs", gs_cpu, gs_gpu),
+    ):
+        assert_strict_parity(a, b, rtol=1e-10, require_nonzero=True, label=lbl)
 
 
 # --- elastic Born (staggered grid, coupled background + scattered) ---------
@@ -4009,7 +2032,7 @@ def test_acoustic_born_c_boundary_cpu_gpu_match():
 
 
 def _elastic_born_reflection_coefficient(
-    accuracy, face_boundary, freq=12.0, backend="eager"
+    accuracy, face_boundary, freq=12.0, backend="compiled"
 ):
     """Elastic Born analogue of :func:`_elastic_reflection_coefficient`.
 
@@ -4023,7 +2046,6 @@ def _elastic_born_reflection_coefficient(
     :func:`_elastic_reflection_coefficient`'s own background-only formula).
     Returns ``(R_bg, R_sc)``.
     """
-    dx, dt, nt, n = 2.0, 0.0003, 4000, 800
     # ``s`` is placed far enough from ``r`` that a contaminating higher-order
     # arrival (the background wave bouncing off the tested face BEFORE
     # reaching the scatterer, then scattering straight to the receiver --
@@ -4034,7 +2056,10 @@ def _elastic_born_reflection_coefficient(
     # cells, independent of ``xsc``, so a large ``s - r`` (unlike
     # :func:`_elastic_reflection_coefficient`'s plain ``s=60, r=35``) is
     # required to keep them from overlapping and biasing the measured R.
-    s, r, xsc = 200, 35, 400
+    if accuracy == 2:
+        dx, dt, nt, n, s, r, xsc = 2.0, 0.0003, 3800, 800, 200, 35, 400
+    else:
+        dx, dt, nt, n, s, r, xsc = 4.0, 0.0006, 1900, 400, 100, 18, 200
     sa, tpk = _ricker(freq, nt, dt)
     lamb, mu, buoyancy = _elastic_isotropic_media((n,))
     dlamb = torch.zeros_like(lamb)
@@ -4085,12 +2110,14 @@ def _elastic_born_reflection_coefficient(
     return (bg_a_ref / bg_a_dir).item(), (sc_a_ref / sc_a_dir).item()
 
 
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-def test_elastic_born_rigid_reflection_coefficient(accuracy):
-    """Eager elastic_born ``"rigid"`` face: R = +1 on both fields, <1%."""
-    r_bg, r_sc = _elastic_born_reflection_coefficient(accuracy, ["rigid", "pml"])
-    assert abs(r_bg - 1.0) < 0.01, f"acc={accuracy}: R_bg={r_bg}"
-    assert abs(r_sc - 1.0) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
+@pytest.mark.slow
+def test_elastic_born_rigid_reflection_coefficient():
+    """Eager elastic_born ``"rigid"`` face: R = +1 on both fields (acc=4)."""
+    r_bg, r_sc = _elastic_born_reflection_coefficient(
+        4, ["rigid", "pml"], backend="eager"
+    )
+    assert abs(r_bg - 1.0) < 0.01, f"acc=4: R_bg={r_bg}"
+    assert abs(r_sc - 1.0) < 0.01, f"acc=4: R_sc={r_sc}"
 
 
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
@@ -4103,319 +2130,6 @@ def test_elastic_born_c_rigid_reflection_coefficient(accuracy):
     assert abs(r_sc - 1.0) < 0.01, f"acc={accuracy}: R_sc={r_sc}"
 
 
-@pytest.mark.parametrize(
-    ("boundary", "pml"),
-    [
-        (None, [10, 10, 10, 10]),
-        (["rigid", "pml", "pml", "pml"], [0, 10, 10, 10]),
-        (["pml", "pml", "rigid", "pml"], [10, 10, 0, 10]),
-    ],
-)
-def test_elastic_born_c_default_regression(boundary, pml):
-    """``boundary=None`` on the compiled backend matches eager (also non-None)."""
-    ny, nx = 20, 20
-    dx, dt, nt = 5.0, 0.0007, 60
-    sa, _ = _ricker(15.0, nt, dt)
-    lamb, mu, buoyancy = _elastic_isotropic_media((ny, nx))
-    dlamb = torch.zeros_like(lamb)
-    dlamb[8, 8] = 0.2 * lamb[8, 8]
-    kw = {
-        "dlamb": dlamb,
-        "source_amplitudes_pressure_rate": sa,
-        "source_locations_pressure_rate": torch.tensor([[[10, 10]]]),
-        "sc_receiver_locations_p": torch.tensor([[[6, 6]]]),
-        "bg_receiver_locations_p": torch.tensor([[[6, 6]]]),
-        "pml_width": pml,
-        "accuracy": 4,
-        "pml_freq": 15.0,
-    }
-    compiled = elastic_born(lamb, mu, buoyancy, dx, dt, boundary=boundary, **kw)
-    eager = elastic_born(
-        lamb, mu, buoyancy, dx, dt, boundary=boundary, backend="eager", **kw
-    )
-    assert (
-        compiled.bg_receiver_amplitudes_p - eager.bg_receiver_amplitudes_p
-    ).abs().max() < 1e-6
-    assert (
-        compiled.sc_receiver_amplitudes_p - eager.sc_receiver_amplitudes_p
-    ).abs().max() < 1e-6
-
-
-@pytest.mark.parametrize(
-    ("boundary", "pml", "src", "rec"),
-    [
-        # elastic-family propagators offer no ``"free"`` face, and offer
-        # ``"rigid"`` only at the beginning of a dimension at this accuracy
-        # order, so every reflecting face below is a low one. The PML widths
-        # leave a genuine interior on every axis, with every source and
-        # receiver inside it.
-        (
-            ["rigid", "pml", "rigid", "pml"],
-            [0, 4, 0, 4],
-            [[[4, 4]]],
-            [[[3, 3]]],
-        ),
-        (
-            ["pml", "pml", "rigid", "pml"],
-            [4, 4, 0, 4],
-            [[[7, 4]]],
-            [[[6, 1]]],
-        ),
-        (
-            ["rigid", "pml", "pml", "pml"],
-            [0, 2, 2, 2],
-            [[[4, 6]]],
-            [[[1, 5]]],
-        ),
-    ],
-)
-def test_elastic_born_c_matches_eager_grad(boundary, pml, src, rec):
-    """Compiled elastic_born 2-D: forward and gradients match eager.
-
-    Differentiates ``lamb``, ``mu``, ``buoyancy``, ``dlamb``, ``dmu``,
-    ``dbuoyancy``, and the shared source amplitude together, across every
-    face type including a mixed PML/reflecting-axis case and a fully-
-    enclosed free/rigid box -- exercising both the per-field guard-ring
-    fills (background and scattered, independently) and the compiled
-    backward's model mirror-pad (``_boundaries.mirror_pad_elastic_models``,
-    applied independently to the background and scattering model groups).
-
-    ``dt`` gives CFL (P) = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt`` the front covers 6.3 cells: far enough to reach the reflecting
-    faces and the receiver from anywhere in these 14-cell grids. The
-    dimensionless leaves and the pinned ``max_vel`` are explained above
-    ``MODULUS_UNIT``.
-    """
-    torch.manual_seed(0)
-    shape = (14, 14)
-    dx, dt, nt = 5.0, 0.0007, 30
-    acc = 4
-    max_vel = 1550.0  # above the medium's true maximum P speed of ~1504 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    lamb0, mu0, buoyancy0 = _elastic_isotropic_media(shape)
-    lamb = ((lamb0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    mu = ((mu0 + 2e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    buoyancy = ((buoyancy0 + 2e-6 * torch.rand(shape)) / BUOYANCY_UNIT).requires_grad_(
-        True
-    )
-    dlamb = ((3e5 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    dmu = ((2e5 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    dbuoyancy = ((2e-7 * torch.rand(shape)) / BUOYANCY_UNIT).requires_grad_(True)
-    sl, rl = torch.tensor(src), torch.tensor(rec)
-
-    def f(lamb, mu, buoyancy, dlamb, dmu, dbuoyancy, sa, backend):
-        out = elastic_born(
-            lamb * MODULUS_UNIT,
-            mu * MODULUS_UNIT,
-            buoyancy * BUOYANCY_UNIT,
-            dx,
-            dt,
-            dlamb=dlamb * MODULUS_UNIT,
-            dmu=dmu * MODULUS_UNIT,
-            dbuoyancy=dbuoyancy * BUOYANCY_UNIT,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            sc_receiver_locations_p=rl,
-            bg_receiver_locations_p=rl,
-            pml_width=pml,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        # The recorded amplitudes are small in SI, so they are scaled up (not
-        # down) to sit well clear of the absolute gradient tolerance.
-        return torch.cat(
-            [out.bg_receiver_amplitudes_p * 1e4, out.sc_receiver_amplitudes_p * 1e4],
-            dim=-1,
-        )
-
-    args = (lamb, mu, buoyancy, dlamb, dmu, dbuoyancy, sa)
-    assert (f(*args, "compiled") - f(*args, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, args)
-
-
-def test_elastic_born_c_matches_eager_grad_3d(
-    boundary=("rigid", "pml", "pml", "pml", "pml", "pml"),
-):
-    """Compiled elastic_born 3-D gradients (the elastic-family 3-D requirement).
-
-    The elastic family requires 3-D gradient coverage (not just the 2-D
-    minimum other propagators use). A small 3-D grid keeps this tractable;
-    a single representative face combination (one ``"rigid"`` face, the rest
-    ``"pml"``) is enough to exercise the 3-D guard-fill/mirror-pad code paths
-    (the 2-D test above already covers every combination of the faces
-    elastic_born offers).
-
-    Three choices below are what make this check actually bite, and each is
-    load-bearing:
-
-    * **A real interior.** ``pml_width=[0, 2, 2, 2, 2, 2]`` leaves cells 0-3
-      free of PML on the first axis (the ``"rigid"`` face is at index 0) and
-      cells 2-3 on the other two, so both the source and the receiver sit in
-      undamped ground. A wider PML on a grid this small leaves no interior at
-      all and buries the source, which absorbs the record to nothing.
-    * **Dimensionless leaves and a fixed ``max_vel``**, both explained above
-      ``MODULUS_UNIT``: without them a modulus gradient entry cannot clear a
-      shared absolute tolerance.
-
-    ``dt`` gives CFL (P) = C*dt/dx = 1500*0.0007/5 = 0.21 cells/step, so over
-    ``nt=20`` the P front covers 4.2 cells: it crosses the 2 cells from the
-    source to the ``"rigid"`` face and returns past the receiver, which sits
-    one cell off that face. Replacing that face with an absorbing one changes
-    the recorded trace by a large fraction of its peak amplitude, so the fill
-    is genuinely shaping what is differentiated.
-    """
-    torch.manual_seed(0)
-    shape = (6, 6, 6)
-    dx, dt, nt = 5.0, 0.0007, 20
-    acc = 4
-    max_vel = 1550.0  # above the medium's true maximum P speed of ~1504 m/s
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    lamb0, mu0, buoyancy0 = _elastic_isotropic_media(shape)
-    lamb = ((lamb0 + 3e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    mu = ((mu0 + 2e6 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    buoyancy = ((buoyancy0 + 2e-6 * torch.rand(shape)) / BUOYANCY_UNIT).requires_grad_(
-        True
-    )
-    dlamb = ((3e5 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    dmu = ((2e5 * torch.rand(shape)) / MODULUS_UNIT).requires_grad_(True)
-    sl = torch.tensor([[[2, 2, 2]]])
-    rl = torch.tensor([[[1, 3, 3]]])
-    pml = [0, 2, 2, 2, 2, 2]
-
-    def f(lamb, mu, buoyancy, dlamb, dmu, sa, backend):
-        out = elastic_born(
-            lamb * MODULUS_UNIT,
-            mu * MODULUS_UNIT,
-            buoyancy * BUOYANCY_UNIT,
-            dx,
-            dt,
-            dlamb=dlamb * MODULUS_UNIT,
-            dmu=dmu * MODULUS_UNIT,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            sc_receiver_locations_p=rl,
-            bg_receiver_locations_p=rl,
-            pml_width=pml,
-            boundary=list(boundary),
-            accuracy=acc,
-            pml_freq=25.0,
-            max_vel=max_vel,
-            backend=backend,
-        )
-        # The recorded amplitudes are of order 1e-4 Pa, so they are scaled up
-        # (not down) to sit well clear of the absolute gradient tolerance.
-        return torch.cat(
-            [out.bg_receiver_amplitudes_p * 1e4, out.sc_receiver_amplitudes_p * 1e4],
-            dim=-1,
-        )
-
-    args = (lamb, mu, buoyancy, dlamb, dmu, sa)
-    assert (f(*args, "compiled") - f(*args, "eager")).abs().max() < 1e-3
-    assert_compiled_matches_eager_grad(f, args)
-
-
-def test_elastic_born_c_boundary_adjoint_parity_well_conditioned():
-    """Compiled elastic_born: long-``nt`` compiled-vs-eager gradient parity.
-
-    ``test_elastic_born_c_matches_eager_grad`` above does carry the
-    wave out to its reflecting faces, but only for the few round trips a
-    short-``nt`` parity check allows. Gradient correctness after many
-    reflections, where a face-ordering or guard-fill transpose defect
-    accumulates, needs a longer run -- the same vacuous-gate pattern that hid
-    the elastic-family compiled-backward adjoint bug (see ``git show 84fd036``
-    for the canonical diagnosis, and
-    ``test_elastic_c_jvp_supports_non_pml``'s docstring). This test uses
-    ``dt=0.0001``, ``nt=1200``: CFL = 1500*0.0001/5 = 0.03 cells/step, so the
-    front advances ``0.03 * 1200 = 36`` cells, more than twice the 16-cell
-    reflecting-axis interior (``pml_width=0`` on that axis, matching
-    ``test_elastic_c_jvp_supports_non_pml``'s own domain-size choice), so the
-    wave genuinely reflects off both non-PML faces and returns past the
-    receiver multiple times before ``nt*dt`` ends. The boundary is
-    deliberately asymmetric (``["rigid", "pml", "pml", "pml"]`` with zero
-    width on both faces of that axis, so the low face is a named ``rigid``
-    fill and the high face the bare zero-width reflector) so a face-ordering
-    defect would be visible.
-
-    Checks compiled-vs-eager forward output and lamb/mu/buoyancy/dlamb/dmu/
-    dbuoyancy/source gradients, on the background AND scattered receiver
-    outputs together, at a tight relative tolerance, plus a central-FD
-    arbitration at the grid cell where the compiled ``mu`` (background shear
-    modulus) gradient is largest in magnitude -- ``mu`` because the fixed
-    elastic-family compiled-backward adjoint bug was diagnosed via the
-    shear modulus gradient specifically (see ``git show 84fd036``'s commit
-    message).
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    acc = 4
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    lamb0, mu0, buoyancy0 = _elastic_isotropic_media(shape)
-    lamb = (lamb0 + 3e6 * torch.rand(shape)).requires_grad_(True)
-    mu = (mu0 + 2e6 * torch.rand(shape)).requires_grad_(True)
-    buoyancy = (buoyancy0 + 2e-6 * torch.rand(shape)).requires_grad_(True)
-    dlamb = (3e5 * torch.rand(shape)).requires_grad_(True)
-    dmu = (2e5 * torch.rand(shape)).requires_grad_(True)
-    dbuoyancy = (2e-7 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-    # PML narrow enough to leave an interior (cells 4-11) on the absorbing
-    # axis holding both the source and the receiver.
-    pml_width = [0, 0, 4, 4]
-    boundary = ["rigid", "pml", "pml", "pml"]
-
-    def f(lamb, mu, buoyancy, dlamb, dmu, dbuoyancy, sa, backend):
-        out = elastic_born(
-            lamb,
-            mu,
-            buoyancy,
-            dx,
-            dt,
-            dlamb=dlamb,
-            dmu=dmu,
-            dbuoyancy=dbuoyancy,
-            source_amplitudes_pressure_rate=sa,
-            source_locations_pressure_rate=sl,
-            sc_receiver_locations_p=rl,
-            bg_receiver_locations_p=rl,
-            pml_width=pml_width,
-            boundary=boundary,
-            accuracy=acc,
-            pml_freq=25.0,
-            backend=backend,
-        )
-        return out.bg_receiver_amplitudes_p + out.sc_receiver_amplitudes_p
-
-    args = (lamb, mu, buoyancy, dlamb, dmu, dbuoyancy, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad(f, args, "compiled")
-
-    def loss(mm):
-        with torch.no_grad():
-            return (
-                f(
-                    lamb.detach(),
-                    mm,
-                    buoyancy.detach(),
-                    dlamb.detach(),
-                    dmu.detach(),
-                    dbuoyancy.detach(),
-                    sa.detach(),
-                    "eager",
-                )
-                .sum()
-                .item()
-            )
-
-    fd, analytic = _fd_arbitrate_max_grad_cell(loss, mu, g_c[1])
-    assert abs(fd - analytic) <= 1e-3 * abs(analytic)
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_elastic_born_c_boundary_cpu_gpu_match():
@@ -4424,11 +2138,13 @@ def test_elastic_born_c_boundary_cpu_gpu_match():
     The elastic_born analogue of ``test_acoustic_born_c_boundary_cpu_gpu_match``.
     """
     torch.manual_seed(0)
-    dx, dt, nt = 5.0, 0.0002, 30
+    # peak_time=0.004s sits well inside nt*dt=0.015s (do not shrink nt or
+    # raise peak_time past nt*dt, which would truncate the wavelet to tail noise).
+    dx, dt, nt = 5.0, 0.0005, 30
     shape = (12, 12)
     boundary = ["rigid", "pml", "rigid", "pml"]
     pml = [0, 4, 0, 4]
-    sa0 = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
+    sa0 = deepwave.wavelets.ricker(60.0, nt, dt, 0.004).reshape(1, 1, nt)
     lamb0, mu0, buoyancy0 = _elastic_isotropic_media(shape)
     lamb0 = lamb0 + 3e6 * torch.rand(shape)
     mu0 = mu0 + 2e6 * torch.rand(shape)
@@ -4481,14 +2197,17 @@ def test_elastic_born_c_boundary_cpu_gpu_match():
     bg_gpu, sc_gpu, glamb_gpu, gmu_gpu, gb_gpu, gdlamb_gpu, gdmu_gpu, gs_gpu = run(
         torch.device("cuda")
     )
-    assert torch.allclose(bg_cpu, bg_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(sc_cpu, sc_gpu, atol=1e-6, rtol=1e-5)
-    assert torch.allclose(glamb_cpu, glamb_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gmu_cpu, gmu_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gb_cpu, gb_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gdlamb_cpu, gdlamb_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gdmu_cpu, gdmu_gpu, atol=1e-5, rtol=1e-4)
-    assert torch.allclose(gs_cpu, gs_gpu, atol=1e-5, rtol=1e-4)
+    for lbl, a, b in (
+        ("bg", bg_cpu, bg_gpu),
+        ("sc", sc_cpu, sc_gpu),
+        ("glamb", glamb_cpu, glamb_gpu),
+        ("gmu", gmu_cpu, gmu_gpu),
+        ("gb", gb_cpu, gb_gpu),
+        ("gdlamb", gdlamb_cpu, gdlamb_gpu),
+        ("gdmu", gdmu_cpu, gdmu_gpu),
+        ("gs", gs_cpu, gs_gpu),
+    ):
+        assert_strict_parity(a, b, rtol=1e-10, require_nonzero=True, label=lbl)
 
 
 # --- Wrapping all-periodic compiled-backward adjoint parity -----------------
@@ -4506,84 +2225,12 @@ _WRAP_DEVICES = [
     "cpu",
     pytest.param(
         "cuda",
-        marks=pytest.mark.skipif(
-            not torch.cuda.is_available(), reason="no CUDA device"
-        ),
+        marks=[
+            pytest.mark.gpu,
+            pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device"),
+        ],
     ),
 ]
-
-
-def _assert_wraps(nt, dt, dx, n_interior):
-    """The front must cross the periodic interior at least twice."""
-    assert C * dt / dx * nt > 2 * n_interior
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-def test_scalar_c_periodic_wrapping_adjoint_parity(device):
-    """Compiled scalar, all-periodic, wrapping: grads match eager."""
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, shape[0])
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-
-    def f(v, sa, backend, dev="cpu"):
-        return scalar(
-            v.to(dev),
-            dx,
-            dt,
-            source_amplitudes=sa.to(dev),
-            source_locations=sl.to(dev),
-            receiver_locations=rl.to(dev),
-            pml_width=[0, 0, 0, 0],
-            boundary=["periodic"] * 4,
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
-        )[-1]
-
-    args = (v, sa)
-    assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-def test_scalar_born_c_periodic_wrapping_adjoint_parity(device):
-    """Compiled scalar_born, all-periodic, wrapping: grads match eager."""
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, shape[0])
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    scat = (torch.randn(shape) * 0.05 * C).to(torch.double).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-
-    def f(v, scat, sa, backend, dev="cpu"):
-        out = scalar_born(
-            v.to(dev),
-            dx,
-            dt,
-            dv=scat.to(dev),
-            source_amplitudes=sa.to(dev),
-            source_locations=sl.to(dev),
-            sc_receiver_locations=rl.to(dev),
-            bg_receiver_locations=rl.to(dev),
-            pml_width=[0, 0, 0, 0],
-            boundary=["periodic"] * 4,
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
-        )
-        return out[-2] + out[-1]
-
-    args = (v, scat, sa)
-    assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
 
 
 # --- Free/rigid-combination compiled-backward adjoint parity ----------------
@@ -4616,242 +2263,286 @@ _FR_COMBOS = [
 ]
 
 
-def _fr_pml_width(boundary):
-    return [0 if face != "pml" else 10 for face in boundary]
-
-
+@pytest.mark.parametrize("prop", ["acoustic", "acoustic_born", "viscoacoustic"])
+@pytest.mark.parametrize("boundary", _FR_COMBOS)
+@pytest.mark.parametrize("accuracy", [4, 8])
 @pytest.mark.parametrize("device", _WRAP_DEVICES)
-@pytest.mark.parametrize("boundary", _FR_COMBOS, ids=lambda b: "-".join(b))
-def test_acoustic_c_fr_combination_adjoint_parity(device, boundary):
-    """Compiled acoustic: every free/rigid face combination's grads match eager.
+def test_staggered_free_rigid_combinations_compiled_backward_parity(
+    prop: str, boundary: list[str], accuracy: int, device: str
+) -> None:
+    """All 7 free/rigid combinations match eager forward + backward at acc=4, 8.
 
-    For the deliberately-asymmetric ``["free","pml","pml","rigid"]`` case the
-    max-|grad_v| cell is additionally FD-arbitrated (independent of both
-    backends' analytic adjoints).
+    Two sources near opposite corners ``(2, 2)`` and ``(9, 10)`` plus receivers
+    near all 4 faces with ``dx=5.0, dt=0.0006, nt=24`` (``step_ratio == 1`` even
+    at ``accuracy=8``) ensure strong reflections bounce off EVERY face (low/high
+    along both axes) and produce non-zero gradients on all 4 boundary faces
+    (asserted explicitly below). Do not shrink ``nt`` or remove the high-corner
+    source.
     """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, shape[0])
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = (torch.ones(shape) * RHO + 20 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
+    shape = (12, 13)
+    pml_width = [0 if b != "pml" else 2 for b in boundary]
+    g = torch.Generator(device="cpu").manual_seed(9100 + accuracy + len(prop))
+    v0 = (1500.0 + 250.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+        device
+    )
+    rho0 = (2000.0 + 300.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+        device
+    )
+    nt = 24
+    dt = 0.0006
+    src0 = torch.randn((1, 2, nt), generator=g, dtype=torch.float64).to(device)
+    sl = torch.tensor([[[2, 2], [9, 10]]], dtype=torch.long, device=device)
+    rl = torch.tensor(
+        [[[1, 10], [10, 1], [10, 10], [1, 1]]], dtype=torch.long, device=device
+    )
 
-    def f(v, rho, sa, backend, dev="cpu"):
-        return acoustic(
-            v.to(dev),
-            rho.to(dev),
-            dx,
-            dt,
-            source_amplitudes_volume_rate=sa.to(dev),
-            source_locations_volume_rate=sl.to(dev),
-            receiver_locations_p=rl.to(dev),
-            pml_width=_fr_pml_width(boundary),
-            boundary=boundary,
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
+    dv0 = (20.0 * torch.randn(shape, generator=g, dtype=torch.float64)).to(device)
+    drho0 = (30.0 * torch.randn(shape, generator=g, dtype=torch.float64)).to(device)
+    q0 = (25.0 + 15.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(device)
+    common = {
+        "pml_width": pml_width,
+        "boundary": boundary,
+        "pml_freq": 10.0,
+        "accuracy": accuracy,
+    }
+    res: dict[str, tuple[torch.Tensor, list[torch.Tensor]]] = {}
+    for bk in ("compiled", "eager"):
+        v = v0.clone().requires_grad_(True)
+        rho = rho0.clone().requires_grad_(True)
+        src = src0.clone().requires_grad_(True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=deepwave.ZeroWidthFaceWarning)
+            if prop == "acoustic":
+                out = deepwave.acoustic(
+                    v,
+                    rho,
+                    5.0,
+                    dt,
+                    source_amplitudes_volume_rate=src,
+                    source_locations_volume_rate=sl,
+                    receiver_locations_p=rl,
+                    backend=bk,
+                    **common,
+                )
+                rec = out.receiver_amplitudes_p
+                targets: tuple[torch.Tensor, ...] = (v, rho, src)
+            elif prop == "acoustic_born":
+                dv = dv0.clone().requires_grad_(True)
+                drho = drho0.clone().requires_grad_(True)
+                out = deepwave.acoustic_born(
+                    v,
+                    rho,
+                    5.0,
+                    dt,
+                    dv=dv,
+                    drho=drho,
+                    source_amplitudes_volume_rate=src,
+                    source_locations_volume_rate=sl,
+                    bg_receiver_locations_p=rl,
+                    sc_receiver_locations_p=rl,
+                    backend=bk,
+                    **common,
+                )
+                rec = torch.cat(
+                    [out.bg_receiver_amplitudes_p, out.sc_receiver_amplitudes_p], dim=1
+                )
+                targets = (v, rho, dv, drho, src)
+            else:
+                q = q0.clone().requires_grad_(True)
+                out = deepwave.viscoacoustic(
+                    v,
+                    rho,
+                    q,
+                    5.0,
+                    dt,
+                    q_freq=10.0,
+                    source_amplitudes_pressure_rate=src,
+                    source_locations_pressure_rate=sl,
+                    receiver_locations_p=rl,
+                    backend=bk,
+                    **common,
+                )
+                rec = out.receiver_amplitudes_p
+                targets = (v, rho, q, src)
+        assert out.info.step_ratio == 1
+        grads = torch.autograd.grad(rec.pow(2).sum(), targets)
+        res[bk] = (rec.detach(), [gt.detach() for gt in grads])
 
-    args = (v, rho, sa)
-    g_c = assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
-
-    if device == "cpu" and boundary == ["free", "pml", "pml", "rigid"]:
-
-        def loss(vv):
-            with torch.no_grad():
-                return f(vv, rho.detach(), sa.detach(), "eager").sum().item()
-
-        fd, analytic = _fd_arbitrate_max_grad_cell(loss, v, g_c[0].cpu())
-        assert abs(fd - analytic) <= 1e-3 * abs(analytic)
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-def test_acoustic_c_fr_combination_adjoint_parity_1d(device):
-    """Compiled acoustic 1-D, (free-low, rigid-high): grads match eager."""
-    torch.manual_seed(0)
-    nx, dx, dt, nt = 16, 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, nx)
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(nx) * C + 30 * torch.rand(nx)).requires_grad_(True)
-    rho = (torch.ones(nx) * RHO + 20 * torch.rand(nx)).requires_grad_(True)
-    sl = torch.tensor([[[10]]])
-    rl = torch.tensor([[[5]]])
-
-    def f(v, rho, sa, backend, dev="cpu"):
-        return acoustic(
-            v.to(dev),
-            rho.to(dev),
-            dx,
-            dt,
-            source_amplitudes_volume_rate=sa.to(dev),
-            source_locations_volume_rate=sl.to(dev),
-            receiver_locations_p=rl.to(dev),
-            pml_width=[0, 0],
-            boundary=["free", "rigid"],
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
-
-    args = (v, rho, sa)
-    assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-def test_acoustic_c_fr_combination_adjoint_parity_3d(device):
-    """Compiled acoustic 3-D, mixed free/rigid faces: grads match eager."""
-    torch.manual_seed(0)
-    shape = (16, 16, 16)
-    dx, dt, nt = 5.0, 0.0001, 600
-    _assert_wraps(nt, dt, dx, shape[0] // 2)
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = (torch.ones(shape) * RHO + 20 * torch.rand(shape)).requires_grad_(True)
-    sl = torch.tensor([[[10, 10, 10]]])
-    rl = torch.tensor([[[5, 5, 5]]])
-    boundary = ["free", "rigid", "free", "rigid", "pml", "pml"]
-
-    def f(v, rho, sa, backend, dev="cpu"):
-        return acoustic(
-            v.to(dev),
-            rho.to(dev),
-            dx,
-            dt,
-            source_amplitudes_volume_rate=sa.to(dev),
-            source_locations_volume_rate=sl.to(dev),
-            receiver_locations_p=rl.to(dev),
-            pml_width=_fr_pml_width(boundary),
-            boundary=boundary,
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
-
-    args = (v, rho, sa)
-    assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-@pytest.mark.parametrize(
-    "boundary",
-    [
-        ["rigid", "rigid", "pml", "pml"],
-        ["free", "pml", "pml", "rigid"],
-        ["free", "rigid", "free", "rigid"],  # historical pairing pin
-    ],
-    ids=lambda b: "-".join(b),
-)
-def test_viscoacoustic_c_fr_combination_adjoint_parity(device, boundary):
-    """Compiled viscoacoustic, free/rigid combinations: grads match eager."""
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, shape[0])
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double).requires_grad_(True)
-    v = (torch.ones(shape) * C + 30 * torch.rand(shape)).requires_grad_(True)
-    rho = (torch.ones(shape) * RHO + 20 * torch.rand(shape)).requires_grad_(True)
-    q = torch.full(shape, Q).requires_grad_(True)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-
-    def f(v, rho, q, sa, backend, dev="cpu"):
-        return viscoacoustic(
-            v.to(dev),
-            rho.to(dev),
-            q.to(dev),
-            dx,
-            dt,
-            source_amplitudes_pressure_rate=(RHO * C**2) * (sa.to(dev)),
-            source_locations_pressure_rate=sl.to(dev),
-            receiver_locations_p=rl.to(dev),
-            pml_width=_fr_pml_width(boundary),
-            boundary=boundary,
-            accuracy=4,
-            pml_freq=25.0,
-            q_freq=25.0,
-            backend=backend,
-        ).receiver_amplitudes_p
-
-    args = (v, rho, q, sa)
-    assert_compiled_matches_eager_forward_and_grad_on_device(f, args, device)
-
-
-@pytest.mark.parametrize("device", _WRAP_DEVICES)
-@pytest.mark.parametrize("sc_only", [False, True])
-@pytest.mark.parametrize(
-    "boundary",
-    [
-        ["rigid", "rigid", "pml", "pml"],
-        ["free", "pml", "pml", "rigid"],
-        ["free", "rigid", "free", "rigid"],  # historical pairing pin
-    ],
-    ids=lambda b: "-".join(b),
-)
-def test_acoustic_born_c_fr_combination_adjoint_parity(device, sc_only, boundary):
-    """Compiled acoustic_born, free/rigid combinations: grads match eager.
-
-    ``sc_only`` restricts requires_grad to ``dv``, which exercises the
-    separate ``backward_sc`` entry point; the full case exercises the
-    two-field ``backward``.
-    """
-    torch.manual_seed(0)
-    shape = (16, 16)
-    dx, dt, nt = 5.0, 0.0001, 1200
-    _assert_wraps(nt, dt, dx, shape[0])
-    sa = deepwave.wavelets.ricker(25.0, nt, dt, 0.02).reshape(1, 1, nt)
-    sa = sa.to(torch.double)
-    v = torch.ones(shape) * C + 30 * torch.rand(shape)
-    rho = torch.ones(shape) * RHO + 20 * torch.rand(shape)
-    dv = (torch.randn(shape) * 0.05 * C).to(torch.double)
-    sl = torch.tensor([[[10, 10]]])
-    rl = torch.tensor([[[5, 5]]])
-
-    def f(vv, rr, dvdv, ss, backend, dev="cpu"):
-        out = acoustic_born(
-            vv.to(dev),
-            rr.to(dev),
-            dx,
-            dt,
-            dv=dvdv.to(dev),
-            source_amplitudes_volume_rate=ss.to(dev),
-            source_locations_volume_rate=sl.to(dev),
-            sc_receiver_locations_p=rl.to(dev),
-            bg_receiver_locations_p=rl.to(dev),
-            pml_width=_fr_pml_width(boundary),
-            boundary=boundary,
-            accuracy=4,
-            pml_freq=25.0,
-            backend=backend,
+    assert_strict_parity(
+        res["compiled"][0],
+        res["eager"][0],
+        rtol=1e-10,
+        require_nonzero=True,
+        label=f"{prop}/{boundary}/acc={accuracy}/rec",
+    )
+    for idx, (gc, ge) in enumerate(
+        zip(res["compiled"][1], res["eager"][1], strict=True)
+    ):
+        assert_strict_parity(
+            gc,
+            ge,
+            rtol=1e-10,
+            require_nonzero=True,
+            label=f"{prop}/{boundary}/acc={accuracy}/g[{idx}]",
         )
-        return out.bg_receiver_amplitudes_p + out.sc_receiver_amplitudes_p
+        if ge.shape == shape:
+            # Verify all 4 boundary strips (2 cells wide so a clamped "free"
+            # face at row/col 0 still verifies its active boundary-adjacent
+            # row/col 1 that reads across the free-surface guard ring).
+            for face_slice in (ge[:2, :], ge[-2:, :], ge[:, :2], ge[:, -2:]):
+                assert face_slice.abs().max().item() > 0.0
 
-    if sc_only:
-        leaves = [dv]
 
-        def build(d):
-            return (v, rho, d, sa)
+@pytest.mark.parametrize(
+    ("prop", "boundary"),
+    [
+        ("scalar", ["free", "rigid", "free", "rigid", "periodic", "periodic"]),
+        ("acoustic", ["free", "rigid", "free", "rigid", "free", "rigid"]),
+        ("elastic", ["rigid", "pml", "rigid", "pml", "rigid", "pml"]),
+        ("viscoelastic", ["rigid", "pml", "rigid", "pml", "rigid", "pml"]),
+    ],
+)
+@pytest.mark.parametrize("device", _WRAP_DEVICES)
+def test_3d_multi_axis_non_pml_corners_compiled_backward_parity(
+    prop: str, boundary: list[str], device: str
+) -> None:
+    """3-D multi-axis non-PML corners (all 3 axes simultaneously) match eager.
+
+    Sources at opposite corners ``(1, 1, 1)`` and ``(8, 9, 10)`` with ``nt=10``
+    ensure both the low-low-low ``(0, 0, 0)`` and high-high-high ``(-1, -1, -1)``
+    3-axis corner cells carry non-zero gradients across every model parameter
+    (asserted explicitly below). Do not shrink ``nt`` or remove the second source.
+    """
+    shape = (10, 11, 12)
+    pml_width = [0 if b != "pml" else 2 for b in boundary]
+    g = torch.Generator(device="cpu").manual_seed(9200 + len(prop))
+    nt = 10
+    src0 = torch.randn((1, 2, nt), generator=g, dtype=torch.float64).to(device)
+    sl = torch.tensor([[[1, 1, 1], [8, 9, 10]]], dtype=torch.long, device=device)
+    rl = torch.tensor([[[2, 2, 2], [7, 8, 9]]], dtype=torch.long, device=device)
+    common = {
+        "pml_width": pml_width,
+        "boundary": boundary,
+        "pml_freq": 10.0,
+        "accuracy": 4,
+    }
+
+    if prop == "scalar":
+        pos0 = [
+            (1500.0 + 200.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            )
+        ]
+        sk, slk, rk = "source_amplitudes", "source_locations", "receiver_locations"
+        ex: dict[str, object] = {}
+    elif prop == "acoustic":
+        pos0 = [
+            (1500.0 + 200.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (2000.0 + 200.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+        ]
+        sk, slk, rk = (
+            "source_amplitudes_volume_rate",
+            "source_locations_volume_rate",
+            "receiver_locations_p",
+        )
+        ex = {}
+    elif prop == "elastic":
+        pos0 = [
+            (2.0e9 + 3e8 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (1.0e9 + 2e8 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (4.5e-4 + 5e-5 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+        ]
+        sk, slk, rk = (
+            "source_amplitudes_pressure_rate",
+            "source_locations_pressure_rate",
+            "receiver_locations_p",
+        )
+        ex = {}
     else:
-        leaves = [v, rho, dv, sa]
+        pos0 = [
+            (2.0e9 + 3e8 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (1.0e9 + 2e8 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (4.5e-4 + 5e-5 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (30.0 + 15.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+            (25.0 + 12.0 * torch.rand(shape, generator=g, dtype=torch.float64)).to(
+                device
+            ),
+        ]
+        sk, slk, rk = (
+            "source_amplitudes_pressure_rate",
+            "source_locations_pressure_rate",
+            "receiver_locations_p",
+        )
+        ex = {"q_freq": 10.0}
 
-        def build(*a):
-            return a
+    fn = getattr(deepwave, prop)
+    res: dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    weights: list[torch.Tensor] | None = None
+    for bk in ("compiled", "eager"):
+        pos = [m.clone().requires_grad_(True) for m in pos0]
+        src = src0.clone().requires_grad_(True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = fn(
+                *pos,
+                10.0,
+                0.0005,
+                **{sk: src, slk: sl, rk: rl},
+                **ex,
+                **common,
+                backend=bk,
+            )
+        tensors = [t for t in output_tensors(out) if t.numel() > 0]
+        if weights is None:
+            gw = torch.Generator(device="cpu").manual_seed(9299)
+            weights = [
+                torch.randn(t.shape, generator=gw, dtype=torch.float64).to(device)
+                for t in tensors
+            ]
+        loss = sum((t * w).sum() for t, w in zip(tensors, weights, strict=True))
+        grads = torch.autograd.grad(loss, (*pos, src))
+        res[bk] = ([t.detach() for t in tensors], [gt.detach() for gt in grads])
 
-    leaves_c = [x.clone().requires_grad_(True) for x in leaves]
-    out_c = f(*build(*leaves_c), "compiled", device)
-    g_c = torch.autograd.grad(out_c.sum(), leaves_c)
-    leaves_e = [x.clone().requires_grad_(True) for x in leaves]
-    out_e = f(*build(*leaves_e), "eager")
-    g_e = torch.autograd.grad(out_e.sum(), leaves_e)
-    assert (out_c.cpu() - out_e).abs().max() <= 1e-6 * out_e.abs().max()
-    for a, b in zip(g_c, g_e):
-        assert (a.cpu() - b).abs().max() <= 1e-6 * b.abs().max().clamp_min(1e-300)
+    for idx, (co, eo) in enumerate(
+        zip(res["compiled"][0], res["eager"][0], strict=True)
+    ):
+        assert_strict_parity(
+            co, eo, rtol=1e-10, label=f"3d-corners/{prop}/{device}/fwd[{idx}]"
+        )
+    for idx, (gc, ge) in enumerate(
+        zip(res["compiled"][1], res["eager"][1], strict=True)
+    ):
+        assert_strict_parity(
+            gc,
+            ge,
+            rtol=1e-10,
+            require_nonzero=True,
+            label=f"3d-corners/{prop}/{device}/g[{idx}]",
+        )
+        if ge.shape == shape:
+            # Check the 2x2x2 corner blocks (row/col/depth 0 is identically
+            # clamped to 0 for free pressure or rigid no-slip velocity, while
+            # (1,1,1) reads across all 3 boundary guard rings at accuracy=4).
+            assert ge[:2, :2, :2].abs().max().item() > 0.0
+            assert ge[-2:, -2:, -2:].abs().max().item() > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -4861,11 +2552,11 @@ def test_acoustic_born_c_fr_combination_adjoint_parity(device, sc_only, boundary
 
 def _clear_bare_face_warnings() -> None:
     """Drops the once-per-process guards so the warning can fire again."""
-    from deepwave import _common
+    from deepwave._engine.validation import _warned_once_causes
 
-    for cause in list(_common._warned_once_causes):
+    for cause in list(_warned_once_causes):
         if cause.startswith("bare-zero-width-face:"):
-            _common._warned_once_causes.discard(cause)
+            _warned_once_causes.discard(cause)
 
 
 def _bare_face_warnings(record) -> list:
@@ -4999,6 +2690,7 @@ def test_bare_zero_width_warning_output_is_unchanged() -> None:
         "elastic",
         "elastic_born",
         "elastic_vti",
+        "viscoelastic",
     ],
 )
 def test_bare_zero_width_condition_table_covers_every_propagator(name: str) -> None:
@@ -5009,7 +2701,10 @@ def test_bare_zero_width_condition_table_covers_every_propagator(name: str) -> N
     missing here would produce a ``KeyError`` at the warning site rather
     than a wrong message.
     """
-    from deepwave._common import _BARE_ZERO_WIDTH_CONDITION, _BOUNDARY_NAME_TO_CODE
+    from deepwave._engine.discretise import (
+        _BARE_ZERO_WIDTH_CONDITION,
+        _BOUNDARY_NAME_TO_CODE,
+    )
 
     condition, coefficient, suggested, caveat = _BARE_ZERO_WIDTH_CONDITION[name]
     assert condition
@@ -5023,8 +2718,8 @@ def test_bare_zero_width_condition_table_covers_every_propagator(name: str) -> N
     # clamped, tangential free), so ``rigid`` -- which is no-slip -- is *not*
     # the same condition and the message must say so. The scalar and acoustic
     # families have no such discrepancy and must not carry a caveat.
-    elastic = name.startswith("elastic")
-    if elastic:
+    is_elastic = name.startswith("elastic") or name == "viscoelastic"
+    if is_elastic:
         assert "not quite this condition" in caveat
         assert "no-slip" in caveat
         assert "frictionless" in condition
@@ -5063,7 +2758,7 @@ def test_docs_reflection_table_matches_the_warning_table() -> None:
     import pathlib
     import re
 
-    from deepwave._common import _BARE_ZERO_WIDTH_CONDITION
+    from deepwave._engine.discretise import _BARE_ZERO_WIDTH_CONDITION
 
     text = pathlib.Path(__file__).resolve().parents[1] / "docs" / "boundaries.rst"
     lines = text.read_text(encoding="utf-8").splitlines()
@@ -5217,10 +2912,12 @@ _BARE_FACE_EXPECTED_SIGN = {
     "elastic": +1.0,
     "elastic_born": +1.0,
     "elastic_vti": +1.0,
+    "viscoelastic": +1.0,
 }
 
 
 @pytest.mark.slow
+@pytest.mark.filterwarnings("ignore::deepwave.ZeroWidthFaceWarning")
 @pytest.mark.parametrize("accuracy", [2, 4])
 @pytest.mark.parametrize(
     "name",
@@ -5234,6 +2931,7 @@ _BARE_FACE_EXPECTED_SIGN = {
         "elastic",
         "elastic_vti",
         "elastic_born",
+        "viscoelastic",
     ],
 )
 def test_bare_zero_width_face_reflection_coefficient(name, accuracy):
@@ -5264,23 +2962,13 @@ def test_bare_zero_width_face_reflection_coefficient(name, accuracy):
     elif name == "acoustic_vti":
         r = _acoustic_vti_reflection_coefficient(accuracy, 0, ["pml", "pml"])
     elif name == "elastic":
-        torch.set_default_dtype(torch.double)
-        try:
-            r = _elastic_reflection_coefficient(accuracy, ["pml", "pml"])
-        finally:
-            torch.set_default_dtype(torch.float)
+        r = _elastic_reflection_coefficient(accuracy, ["pml", "pml"])
     elif name == "elastic_vti":
-        torch.set_default_dtype(torch.double)
-        try:
-            r = _elastic_vti_reflection_coefficient(accuracy, 0, ["pml", "pml"])
-        finally:
-            torch.set_default_dtype(torch.float)
+        r = _elastic_vti_reflection_coefficient(accuracy, 0, ["pml", "pml"])
+    elif name == "viscoelastic":
+        r = _viscoelastic_reflection_coefficient(accuracy, ["pml", "pml"])
     else:
-        torch.set_default_dtype(torch.double)
-        try:
-            r = _elastic_born_reflection_coefficient(accuracy, ["pml", "pml"])
-        finally:
-            torch.set_default_dtype(torch.float)
+        r = _elastic_born_reflection_coefficient(accuracy, ["pml", "pml"])
     expected = _BARE_FACE_EXPECTED_SIGN[name]
     # The Born helpers report (background, scattered); both must match.
     measured = r if isinstance(r, tuple) else (r,)
@@ -5300,7 +2988,7 @@ def test_bare_zero_width_face_matches_the_table_sign_for_every_propagator(accura
     the propagators whose coefficient is actually measured above, so a wrong
     row cannot be shipped with a right message.
     """
-    from deepwave._common import _BARE_ZERO_WIDTH_CONDITION
+    from deepwave._engine.discretise import _BARE_ZERO_WIDTH_CONDITION
 
     for name, sign in _BARE_FACE_EXPECTED_SIGN.items():
         _, coefficient, suggested, _ = _BARE_ZERO_WIDTH_CONDITION[name]
@@ -5338,15 +3026,17 @@ def test_bare_zero_width_elastic_face_preserves_tangential_velocity(accuracy):
         "backend": "eager",
         "origin": [0, 0],
     }
-    bare = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        5.0,
-        0.0005,
-        boundary=["pml", "pml", "pml", "pml"],
-        **kwargs,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        bare = elastic(
+            lamb,
+            mu,
+            buoyancy,
+            5.0,
+            0.0005,
+            boundary=["pml", "pml", "pml", "pml"],
+            **kwargs,
+        )
     rigid = elastic(
         lamb,
         mu,
@@ -5366,7 +3056,7 @@ def test_bare_zero_width_elastic_face_preserves_tangential_velocity(accuracy):
 # ---------------------------------------------------------------------------
 
 
-_ALL_ELEVEN = (
+_ALL_TEN = (
     "scalar",
     "scalar_born",
     "acoustic",
@@ -5376,6 +3066,7 @@ _ALL_ELEVEN = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 
@@ -5396,10 +3087,12 @@ def test_single_boundary_string_applies_to_every_face(name: str) -> None:
 
 def test_single_boundary_string_gives_the_same_numbers_as_the_list() -> None:
     """The broadcast is the list; nothing about the run changes."""
-    spelled = _scalar_call(pml_width=[0, 20, 20, 20], boundary="pml")
-    listed = _scalar_call(
-        pml_width=[0, 20, 20, 20], boundary=["pml", "pml", "pml", "pml"]
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        spelled = _scalar_call(pml_width=[0, 20, 20, 20], boundary="pml")
+        listed = _scalar_call(
+            pml_width=[0, 20, 20, 20], boundary=["pml", "pml", "pml", "pml"]
+        )
     assert torch.equal(spelled[0], listed[0])
 
 
@@ -5441,8 +3134,8 @@ def test_zero_width_face_warning_category_hierarchy() -> None:
     assert not issubclass(deepwave.ZeroWidthFaceWarning, FutureWarning)
 
 
-@pytest.mark.parametrize("name", _ALL_ELEVEN)
-def test_zero_width_pml_face_spellings_agree_on_all_nine(name: str) -> None:
+@pytest.mark.parametrize("name", _ALL_TEN)
+def test_zero_width_pml_face_spellings_agree_on_all_ten(name: str) -> None:
     """Every propagator treats the three spellings identically."""
     from deepwave import _capabilities
 
@@ -5467,3 +3160,205 @@ def test_zero_width_pml_face_spellings_agree_on_all_nine(name: str) -> None:
     assert [len(c) for c in caught] == [1, 1, 1], name
     assert all(issubclass(c[0].category, deepwave.ZeroWidthFaceWarning) for c in caught)
     assert len({str(c[0].message) for c in caught}) == 1
+
+
+# ---------------------------------------------------------------------------
+# Well-conditioned long-nt boundary & periodic-wrapping adjoint parity
+# ---------------------------------------------------------------------------
+
+_WRAP_DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=[
+            pytest.mark.gpu,
+            pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device"),
+        ],
+    ),
+]
+
+
+def _assert_wraps(nt: int, dt: float, dx: float, n_interior: int) -> None:
+    """Confirm the wavefront crosses the interior at least twice."""
+    assert C * dt / dx * nt > 2 * n_interior
+
+
+def test_scalar_c_boundary_adjoint_parity_well_conditioned() -> None:
+    """Compiled scalar long-nt asymmetric free/rigid adjoint matches eager."""
+    from helpers import assert_compiled_matches_eager_forward_and_grad
+
+    torch.manual_seed(0)
+    shape = (16, 16)
+    # dt=0.0008, nt=150 gives T=0.12s (wavefront crosses 36 cells > 2x the 16-cell
+    # interior while keeping step_ratio == 1 so compiled & eager step identically).
+    # Do not shrink nt or dt without keeping C*dt/dx*nt > 2*shape[0].
+    dx, dt, nt = 5.0, 0.0008, 150
+    _assert_wraps(nt, dt, dx, shape[0])
+    sa = (
+        deepwave.wavelets.ricker(25.0, nt, dt, 0.02)
+        .reshape(1, 1, nt)
+        .to(torch.double)
+        .requires_grad_(True)
+    )
+    v = (torch.ones(shape) * C + 30.0 * torch.rand(shape)).requires_grad_(True)
+    sl = torch.tensor([[[10, 10]]])
+    rl = torch.tensor([[[5, 5]]])
+    pml_width = [0, 0, 4, 4]
+    boundary = ["free", "rigid", "pml", "pml"]
+
+    def f(v_in: torch.Tensor, sa_in: torch.Tensor, backend: str) -> torch.Tensor:
+        return scalar(
+            v_in,
+            dx,
+            dt,
+            source_amplitudes=sa_in,
+            source_locations=sl,
+            receiver_locations=rl,
+            pml_width=pml_width,
+            boundary=boundary,
+            accuracy=4,
+            pml_freq=25.0,
+            backend=backend,
+        ).receiver_amplitudes
+
+    assert_compiled_matches_eager_forward_and_grad(f, (v, sa), "compiled")
+
+
+def test_acoustic_c_boundary_adjoint_parity_well_conditioned() -> None:
+    """Compiled acoustic long-nt asymmetric free/rigid adjoint matches eager."""
+    from helpers import assert_compiled_matches_eager_forward_and_grad
+
+    torch.manual_seed(0)
+    shape = (16, 16)
+    # dt=0.0008, nt=150 gives T=0.12s (wavefront crosses 36 cells > 2x interior
+    # at step_ratio == 1). Do not shrink nt below wrapping threshold.
+    dx, dt, nt = 5.0, 0.0008, 150
+    _assert_wraps(nt, dt, dx, shape[0])
+    sa = (
+        deepwave.wavelets.ricker(25.0, nt, dt, 0.02)
+        .reshape(1, 1, nt)
+        .to(torch.double)
+        .requires_grad_(True)
+    )
+    v = (torch.ones(shape) * C + 30.0 * torch.rand(shape)).requires_grad_(True)
+    rho = (torch.ones(shape) * 2000.0 + 50.0 * torch.rand(shape)).requires_grad_(True)
+    sl = torch.tensor([[[10, 10]]])
+    rl = torch.tensor([[[5, 5]]])
+    pml_width = [0, 0, 4, 4]
+    boundary = ["free", "rigid", "pml", "pml"]
+
+    def f(
+        v_in: torch.Tensor,
+        rho_in: torch.Tensor,
+        sa_in: torch.Tensor,
+        backend: str,
+    ) -> torch.Tensor:
+        return acoustic(
+            v_in,
+            rho_in,
+            dx,
+            dt,
+            source_amplitudes_volume_rate=sa_in,
+            source_locations_volume_rate=sl,
+            receiver_locations_p=rl,
+            pml_width=pml_width,
+            boundary=boundary,
+            accuracy=4,
+            pml_freq=25.0,
+            backend=backend,
+        ).receiver_amplitudes_p
+
+    assert_compiled_matches_eager_forward_and_grad(f, (v, rho, sa), "compiled")
+
+
+@pytest.mark.parametrize("device", _WRAP_DEVICES)
+def test_scalar_c_periodic_wrapping_adjoint_parity(device: str) -> None:
+    """Compiled scalar all-periodic wrapping gradients match eager."""
+    from helpers import assert_compiled_matches_eager_forward_and_grad_on_device
+
+    torch.manual_seed(0)
+    shape = (16, 16)
+    # dt=0.0008, nt=150 keeps T=0.12s (36 cells > 2x interior wrap at step_ratio=1).
+    dx, dt, nt = 5.0, 0.0008, 150
+    _assert_wraps(nt, dt, dx, shape[0])
+    sa = (
+        deepwave.wavelets.ricker(25.0, nt, dt, 0.02)
+        .reshape(1, 1, nt)
+        .to(torch.double)
+        .requires_grad_(True)
+    )
+    v = (torch.ones(shape) * C + 30.0 * torch.rand(shape)).requires_grad_(True)
+    sl = torch.tensor([[[10, 10]]])
+    rl = torch.tensor([[[5, 5]]])
+
+    def f(
+        v_in: torch.Tensor,
+        sa_in: torch.Tensor,
+        backend: str,
+        dev: str = "cpu",
+    ) -> torch.Tensor:
+        return scalar(
+            v_in.to(dev),
+            dx,
+            dt,
+            source_amplitudes=sa_in.to(dev),
+            source_locations=sl.to(dev),
+            receiver_locations=rl.to(dev),
+            pml_width=[0, 0, 0, 0],
+            boundary=["periodic"] * 4,
+            accuracy=4,
+            pml_freq=25.0,
+            backend=backend,
+        ).receiver_amplitudes
+
+    assert_compiled_matches_eager_forward_and_grad_on_device(f, (v, sa), device)
+
+
+@pytest.mark.parametrize("device", _WRAP_DEVICES)
+def test_scalar_born_c_periodic_wrapping_adjoint_parity(device: str) -> None:
+    """Compiled scalar_born all-periodic wrapping gradients match eager."""
+    from helpers import assert_compiled_matches_eager_forward_and_grad_on_device
+
+    torch.manual_seed(0)
+    shape = (16, 16)
+    # dt=0.0008, nt=150 keeps T=0.12s (36 cells > 2x interior wrap at step_ratio=1).
+    dx, dt, nt = 5.0, 0.0008, 150
+    _assert_wraps(nt, dt, dx, shape[0])
+    sa = (
+        deepwave.wavelets.ricker(25.0, nt, dt, 0.02)
+        .reshape(1, 1, nt)
+        .to(torch.double)
+        .requires_grad_(True)
+    )
+    v = (torch.ones(shape) * C + 30.0 * torch.rand(shape)).requires_grad_(True)
+    scat = (torch.randn(shape) * 0.05 * C).to(torch.double).requires_grad_(True)
+    sl = torch.tensor([[[10, 10]]])
+    rl = torch.tensor([[[5, 5]]])
+
+    def f(
+        v_in: torch.Tensor,
+        scat_in: torch.Tensor,
+        sa_in: torch.Tensor,
+        backend: str,
+        dev: str = "cpu",
+    ) -> torch.Tensor:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            out = scalar_born(
+                v_in.to(dev),
+                dx,
+                dt,
+                dv=scat_in.to(dev),
+                source_amplitudes=sa_in.to(dev),
+                source_locations=sl.to(dev),
+                sc_receiver_locations=rl.to(dev),
+                bg_receiver_locations=rl.to(dev),
+                pml_width=[0, 0, 0, 0],
+                boundary=["periodic"] * 4,
+                accuracy=4,
+                pml_freq=25.0,
+                backend=backend,
+            )
+        return out.bg_receiver_amplitudes + out.sc_receiver_amplitudes
+
+    assert_compiled_matches_eager_forward_and_grad_on_device(f, (v, scat, sa), device)

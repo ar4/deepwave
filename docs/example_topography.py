@@ -82,7 +82,6 @@ out = elastic(
     source_locations_y=source_locations,
     receiver_locations_y=receiver_locations,
     surface_method="pm",
-    backend="eager",
     pml_freq=freq,
     max_vel=float(vp.max()) + 1.0,
 )

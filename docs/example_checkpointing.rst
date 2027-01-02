@@ -90,7 +90,7 @@ whose segments are 60 steps each, and fails at ``checkpoint_segments=7``,
 whose first segment is 43). The check is skipped when no model gradient will
 be computed, since there is then nothing for the interval to sample.
 
-The output is different to the previous example, but this is not because we used checkpointing (which should not affect the result), but rather because we only used the data up to 10 Hz.
+The recovered model differs from :doc:`example_fwi` only because this script uses data up to 10 Hz, not because of checkpointing (which preserves forward outputs and gradients to floating-point rounding).
 
 .. image:: example_checkpointing.jpg
 
@@ -101,56 +101,61 @@ time, and accumulate the gradient over them, as in :doc:`the RTM example
 <example_rtm>`; even then, :doc:`compression or disk storage
 <example_storage>` might be preferable.
 
-The general driver
-------------------
+The general driver and Revolve binomial checkpointing
+-----------------------------------------------------
 
-``checkpoint_segments=`` is a shorthand: it builds a
-:func:`deepwave.checkpointing.run_segments` call and returns its combined
-output. Reach for ``run_segments`` directly when you want something the
-shorthand cannot express -- segments of unequal length (``seg_lengths=``, for
-instance so that a boundary falls on a particular step), a
-``segment_callback`` that sees each segment's output as it completes, a purely
-streaming run that never retains the per-segment receiver traces
-(``combine=False``), or the segment auxiliary states parked on another device
-between segments (``checkpoint_device="cpu"``). This example's propagator
-call, written out longhand, is::
+``checkpoint_segments=`` is a shorthand for
+:func:`deepwave.checkpointing.run_segments`. Reach for ``run_segments``
+directly when you need unequal segment lengths (``seg_lengths=``), a
+``segment_callback`` at segment joins, streaming without retaining traces
+(``combine=False``), host-offloaded boundary states
+(``checkpoint_device="cpu"``), or optimal Griewank–Walther binomial
+checkpointing.
 
-    from deepwave.checkpointing import run_segments
+With uniform checkpointing (``checkpoint_segments=k``), storing ``k`` segment
+boundaries costs memory linear in ``k`` and roughly doubles forward compute.
+For very long propagations (e.g. 3-D FWI with thousands of time steps), call
+:func:`deepwave.checkpointing.revolve` (or
+``run_segments(..., schedule="revolve", max_checkpoints=c)``) — ``schedule=``
+and ``max_checkpoints=`` belong to ``run_segments`` / ``revolve``, not to
+individual propagators — to cap the number of live checkpoints to ``c``
+(typically 4–8) while keeping recomputation logarithmic in the number of
+segments::
 
-    out = run_segments(
+    from deepwave.checkpointing import revolve
+
+    out = revolve(
         scalar,
-        [v],
+        v,
         dx,
         dt,
-        {"source_amplitudes": source_amplitudes},
-        n_segments=n_segments,
-        checkpoint=True,
+        n_segments=16,
+        max_checkpoints=4,
+        source_amplitudes=source_amplitudes,
         source_locations=source_locations,
         receiver_locations=receiver_locations,
         pml_freq=freq,
         max_vel=max_vel,
     )
 
-Note the two spellings: ``checkpoint_segments`` on a propagator is the
-*number* of segments, while ``run_segments`` takes that number as
-``n_segments`` and a separate boolean ``checkpoint`` that decides whether to
-wrap the segments in ``torch.utils.checkpoint`` at all. Segmenting without
-checkpointing is useful in its own right (it is how
-:func:`deepwave.checkpointing.snapshots` and
-:func:`deepwave.wavefields.measure` work), but it saves no memory.
+``revolve`` takes the exact positional and keyword arguments of the propagator
+itself (models, ``grid_spacing``, ``dt``, and survey keywords — omit ``nt=``
+when supplying ``source_amplitudes``), matches an unsegmented run to
+floating-point rounding (both forward outputs and reverse-mode gradients,
+via either ``loss.backward()`` or ``torch.autograd.grad()``), handles
+whole-record CFL resampling automatically, and works with all ten
+propagators. It does not support second-order differentiation
+(``create_graph=True``) or repeated backward passes via
+``backward(retain_graph=True)`` (the second backward raises); use
+``checkpoint_segments=`` (or ``run_segments(..., schedule="uniform")``) for
+Hessian-vector products. By contrast, the
+lower-level :func:`~deepwave.checkpointing.run_segments` takes
+``(propagator, [model, ...], dx, dt, {"source_amplitudes": ...}, n_segments=...)``
+plus ``checkpoint=True`` (or ``schedule="revolve"``).
 
-The driver's generic calling convention -- models as a positional sequence,
-source amplitudes as a name-to-tensor mapping -- is what lets one
-implementation drive any propagator, and is also why it is the less
-comfortable of the two forms for an everyday inversion.
-
-If you need custom per-segment logic beyond that, you can drive the segments
-in your own loop, calling the propagator once per segment and wrapping each
-call in ``torch.utils.checkpoint.checkpoint`` yourself. In that case the
-resampling is yours to do, since no single segment's call can see the rest of
-the trace: upsample the source amplitudes before chunking them and downsample
-the assembled receiver amplitudes at the end, as shown in the
-:ref:`Gradient checkpointing <gradient-checkpointing>` section of the usage
-documentation.
+If you need custom per-segment logic beyond that, drive the segments in your
+own loop with ``torch.utils.checkpoint.checkpoint(..., use_reentrant=False)``;
+upsample the whole source record before chunking and downsample the assembled
+receiver trace afterwards (see :ref:`gradient-checkpointing`).
 
 `Full example code <https://github.com/ar4/deepwave/blob/master/docs/example_checkpointing.py>`_

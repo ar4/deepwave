@@ -94,8 +94,12 @@ In this system a 3 MHz tone burst in water resolves a 0.5 mm wavelength, and
 the Courant number on 0.1 mm cells with a 0.01 µs time step is
 :math:`1.5\times0.01/0.1 = 0.15`. The equivalent SI setup (metres, seconds,
 m/s, hertz) -- ``dx = 1e-4``, ``dt = 1e-8``, ``v = 1500``, ``pml_freq = 3e6``
--- is exactly as valid and is what the worked :doc:`example_photoacoustic`
-uses; pick whichever keeps *your* numbers readable.
+-- is mathematically identical in ``float64`` and is what the worked
+:doc:`example_photoacoustic` uses; however, for ``float32`` FWI at megahertz
+scales, prefer ``mm/µs/MHz`` (or run in ``float64``) because raw SI velocity
+gradients can be small enough that squared-gradient optimiser terms
+(``grad**2``) underflow ``float32``. Pick whichever keeps your numbers
+well-conditioned and readable.
 
 The example script opens by fixing that system once. It uses 0.05 mm cells
 rather than the table's 0.1 mm, buying ten cells per wavelength instead of

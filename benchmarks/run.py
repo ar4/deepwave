@@ -318,7 +318,7 @@ def write_results(
         "results": results,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2))
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def _default_label() -> str:
@@ -410,7 +410,7 @@ def cmd_thread_scaling(args: argparse.Namespace) -> int:
     print()
     print(format_table(results))
     base_time = None
-    for threads, r in zip(thread_counts, results):
+    for threads, r in zip(thread_counts, results, strict=True):
         if r.get("error"):
             continue
         t = r["timing"]["total_median_s"]
@@ -497,8 +497,18 @@ def cmd_storage_modes(args: argparse.Namespace) -> int:
     )
     mem_cap = resolve_mem_cap(args.mem_cap)
     results = []
-    for storage_mode in STORAGE_MODES:
-        case = dataclasses.replace(base_case, storage_mode=storage_mode)
+    variants: list[tuple[str, str | None, str]] = [
+        *((m, None, f"storage_mode={m}") for m in STORAGE_MODES),
+        ("device", "bfloat16", "storage_mode=device, dtype=bfloat16"),
+        ("cpu", "bfloat16", "storage_mode=cpu, dtype=bfloat16"),
+    ]
+    for storage_mode, storage_dtype, desc in variants:
+        case = dataclasses.replace(
+            base_case,
+            storage_mode=storage_mode,
+            storage_dtype=storage_dtype,
+            device=args.device,
+        )
         result = run_one_case(
             case,
             reps=args.reps,
@@ -509,7 +519,7 @@ def cmd_storage_modes(args: argparse.Namespace) -> int:
         )
         results.append(result)
         status = "ERROR" if result.get("error") else "ok"
-        print(f"  [{status}] storage_mode={storage_mode}")
+        print(f"  [{status}] {desc}")
 
     print()
     print(format_table(results))
@@ -708,8 +718,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     since host RSS does not track the CUDA caching allocator at all.
     """
     path_a, path_b = args.compare
-    payload_a = json.loads(Path(path_a).read_text())
-    payload_b = json.loads(Path(path_b).read_text())
+    payload_a = json.loads(Path(path_a).read_text(encoding="utf-8"))
+    payload_b = json.loads(Path(path_b).read_text(encoding="utf-8"))
     index_a = _case_result_index(payload_a)
     index_b = _case_result_index(payload_b)
 
@@ -949,6 +959,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--ops",
+        action="store_true",
+        help="Run the deepwave.ops native primitive microbenchmark report.",
+    )
+    parser.add_argument(
         "--threads-list",
         type=int,
         nargs="+",
@@ -956,6 +971,139 @@ def build_parser() -> argparse.ArgumentParser:
         help="Thread counts to use for --thread-scaling (default: 1 2 4).",
     )
     return parser
+
+
+def cmd_ops_bench(args: argparse.Namespace) -> int:
+    """Microbenchmark core ``deepwave.ops`` native stencil and Hicks primitives."""
+    import time
+
+    import torch
+
+    from deepwave import ops
+
+    torch.set_num_threads(args.threads)
+    device = torch.device(args.device)
+    is_cuda = device.type == "cuda"
+    ny, nx = (256, 256) if args.tier == "micro" else (512, 512)
+    dx, dt = 5.0, 0.001
+    pml_width = [10, 10, 10, 10]
+    u = torch.randn(1, ny, nx, dtype=torch.float32, device=device, requires_grad=True)
+    psi_y = torch.zeros_like(u)
+    psi_x = torch.zeros_like(u)
+    zeta_y = torch.zeros_like(u)
+    zeta_x = torch.zeros_like(u)
+    prof_reg = ops.cpml_profiles(
+        (ny, nx),
+        (dx, dx),
+        dt,
+        max_vel=1500.0,
+        pml_width=pml_width,
+        accuracy=4,
+        pml_freq=15.0,
+        grid="scalar",
+        device=device,
+    )
+    prof_half = ops.cpml_profiles(
+        (ny, nx),
+        (dx, dx),
+        dt,
+        max_vel=1500.0,
+        pml_width=pml_width,
+        accuracy=4,
+        pml_freq=15.0,
+        grid="staggered_half",
+        device=device,
+    )
+    prof_int = ops.cpml_profiles(
+        (ny, nx),
+        (dx, dx),
+        dt,
+        max_vel=1500.0,
+        pml_width=pml_width,
+        accuracy=4,
+        pml_freq=15.0,
+        grid="staggered_int",
+        device=device,
+    )
+    locs = torch.tensor(
+        [[[ny // 2, nx // 2], [ny // 2 + 10, nx // 2 + 10]]],
+        dtype=torch.long,
+        device=device,
+    )
+    amp = torch.ones(1, 2, dtype=torch.float32, device=device)
+
+    def _bench(name: str, fn: Any) -> dict[str, Any]:
+        for _ in range(args.warmup):
+            fn()
+        if is_cuda:
+            torch.cuda.synchronize()
+        times = []
+        for _ in range(args.reps):
+            t0 = time.perf_counter()
+            fn()
+            if is_cuda:
+                torch.cuda.synchronize()
+            times.append(time.perf_counter() - t0)
+        times.sort()
+        med = times[len(times) // 2]
+        mcells = (ny * nx) / med / 1e6 if med > 0 else 0.0
+        print(f"  {name:34s}  median={med * 1e3:7.3f} ms  ({mcells:7.1f} Mcells/s)")
+        return {"op": name, "median_s": med, "mcells_per_s": mcells}
+
+    print(
+        f"deepwave.ops microbenchmark ({ny}x{nx}, device={device.type}, "
+        f"reps={args.reps}, threads={args.threads}):"
+    )
+    ops_results = [
+        _bench(
+            "laplacian_cpml_fwd",
+            lambda: ops.laplacian_cpml(
+                u.detach(),
+                (dx, dx),
+                accuracy=4,
+                pml_profiles=prof_reg,
+                pml_width=pml_width,
+                psi=(psi_y, psi_x),
+                zeta=(zeta_y, zeta_x),
+            ),
+        ),
+        _bench(
+            "staggered_grad_cpml_fwd",
+            lambda: ops.staggered_grad_cpml(
+                u.detach(),
+                (dx, dx),
+                accuracy=4,
+                pml_profiles=prof_half,
+                pml_width=pml_width,
+                psi=(psi_y, psi_x),
+            ),
+        ),
+        _bench(
+            "staggered_div_cpml_fwd",
+            lambda: ops.staggered_div_cpml(
+                (u.detach(), u.detach()),
+                (dx, dx),
+                accuracy=4,
+                pml_profiles=prof_int,
+                pml_width=pml_width,
+                phi=(psi_y, psi_x),
+            ),
+        ),
+        _bench(
+            "scatter_add_fwd",
+            lambda: ops.scatter_add(u.detach(), amp, locs),
+        ),
+        _bench(
+            "gather_fwd",
+            lambda: ops.gather(u.detach(), locs),
+        ),
+    ]
+    label = args.label or _default_label()
+    out_path = Path(args.out_dir) / f"{label}_ops.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(ops_results, indent=2), encoding="utf-8")
+    print(f"\nResults written to {out_path}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -973,6 +1121,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_storage_modes(args)
     if args.backend_compare:
         return cmd_backend_compare(args)
+    if args.ops:
+        return cmd_ops_bench(args)
     return cmd_run(args)
 
 

@@ -29,7 +29,8 @@ _version_path = (
     / "_version.py"
 )
 _version_match = re.search(
-    r"""__version__ = ['"]([^'"]+)['"]""", _version_path.read_text()
+    r"""__version__ = ['"]([^'"]+)['"]""",
+    _version_path.read_text(encoding="utf-8"),
 )
 if _version_match is None:
     raise RuntimeError("Could not parse the version from _version.py")
@@ -146,6 +147,7 @@ linkcheck_anchors_ignore_for_url = [
 _AHEAD_OF_MASTER_EXAMPLES = [
     "example_acoustic_born",
     "example_boundary_faces",
+    "example_custom_pde",
     "example_elastic_born_recipe",
     "example_flagship_3d",
     "example_fwi_generated",
@@ -156,8 +158,10 @@ _AHEAD_OF_MASTER_EXAMPLES = [
     "example_source_encoding",
     "example_time_dispersion",
     "example_topography",
+    "example_tti_ops",
     "example_ultrasound",
     "example_viscoacoustic",
+    "example_viscoelastic",
     "example_vti",
 ]
 _GITHUB_BLOB = r"^https://github\.com/ar4/deepwave/blob/master/docs/"
@@ -213,7 +217,7 @@ def _write_capabilities_table(app: Any) -> None:
     generated_dir = pathlib.Path(__file__).resolve().parent / "_generated"
     generated_dir.mkdir(exist_ok=True)
     (generated_dir / "capabilities_table.rst").write_text(
-        capabilities.capabilities_rst()
+        capabilities.capabilities_rst(), encoding="utf-8"
     )
 
 
@@ -235,7 +239,7 @@ def _write_callback_names_table(app: Any) -> None:
     generated_dir = pathlib.Path(__file__).resolve().parent / "_generated"
     generated_dir.mkdir(exist_ok=True)
     (generated_dir / "callback_names_table.rst").write_text(
-        capabilities.callback_names_rst()
+        capabilities.callback_names_rst(), encoding="utf-8"
     )
 
 
@@ -256,7 +260,8 @@ def _write_points_per_wavelength_table(app: Any) -> None:
     # Private on purpose: rendering the table is a docs-build detail, not
     # part of the module's public API, and this is the docs build.
     (generated_dir / "points_per_wavelength_table.rst").write_text(
-        discretisation._points_per_wavelength_rst()  # noqa: SLF001
+        discretisation._points_per_wavelength_rst(),  # noqa: SLF001
+        encoding="utf-8",
     )
 
 
@@ -280,13 +285,16 @@ def setup(app: Any) -> None:
     # read this candidate's Python files, whether installed or editable.
     source_package = _version_path.parent
     installed_package = pathlib.Path(deepwave.__file__).resolve().parent
-    expected = {
-        path.name: path.read_bytes() for path in source_package.glob("*.py")
-    }
-    actual = {
-        path.name: path.read_bytes()
-        for path in installed_package.glob("*.py")
-    }
+
+    def _py_tree(root: pathlib.Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in root.rglob("*.py")
+            if "native" not in path.relative_to(root).parts
+        }
+
+    expected = _py_tree(source_package)
+    actual = _py_tree(installed_package)
     differing = sorted(
         name
         for name in expected.keys() | actual.keys()

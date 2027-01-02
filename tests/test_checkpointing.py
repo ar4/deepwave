@@ -453,15 +453,21 @@ def test_initial_state_continuation_grad_matches_device():
 
     ms = [v.clone().requires_grad_(True)]
     ss = {"source_amplitudes": src.clone().requires_grad_(True)}
-    out = scalar(
-        *ms,
-        dx,
-        dt,
-        **ss,
-        initial_state=warm,
-        storage_mode="device",
-        **kw,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*carry no gradient history.*",
+            category=UserWarning,
+        )
+        out = scalar(
+            *ms,
+            dx,
+            dt,
+            **ss,
+            initial_state=warm,
+            storage_mode="device",
+            **kw,
+        )
     loss(out).backward()
     gm_d = [m.grad for m in ms]
     gs_d = {k: t.grad for k, t in ss.items()}
@@ -593,203 +599,213 @@ def test_run_segments_tuc_allows_differentiable_initial_state():
 # ---------------------------------------------------------------------------
 
 
-def test_acoustic_grad_matches_device():
-    """Acoustic (two models, pressure source) gradients match device mode."""
+@pytest.mark.parametrize(
+    "prop_name",
+    [
+        "acoustic",
+        "elastic",
+        "scalar_born",
+        "viscoacoustic",
+        "acoustic_vti",
+        "elastic_vti",
+        "elastic_born",
+        "viscoelastic",
+    ],
+)
+def test_propagator_grad_matches_device(prop_name: str) -> None:
+    """Segmented checkpointing gradients match device mode across all families."""
     ny, nx = 30, 30
-    dx = 5.0
-    freq = 15.0
-    dt = 0.0005
-    nt = 70
-    v = torch.full((ny, nx), 1500.0, dtype=DTYPE)
-    rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
+    dx, freq, dt, nt = 5.0, 15.0, 0.0005, 70
     src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations_volume_rate": torch.tensor([[[15, 15]]]),
-        "receiver_locations_p": torch.tensor([[[4, 4], [24, 24]]]),
-        "pml_freq": freq,
-        "max_vel": 2000.0,
-    }
-    sources = {"source_amplitudes_volume_rate": src}
+    sl = torch.tensor([[[15, 15]]])
+    rl = torch.tensor([[[4, 4], [24, 24]]])
+    opt: dict[str, torch.Tensor] | None = None
+    n_seg = 7
+    tol = 1e-12
 
-    def loss(o):
-        return o.receiver_amplitudes_p.pow(2).sum() + 0.3 * o.pressure_0.pow(2).sum()
+    if prop_name == "acoustic":
+        fn = acoustic
+        models = [
+            torch.full((ny, nx), 1500.0, dtype=DTYPE),
+            torch.full((ny, nx), 2000.0, dtype=DTYPE),
+        ]
+        sources = {"source_amplitudes_volume_rate": src}
+        kw: dict = {
+            "source_locations_volume_rate": sl,
+            "receiver_locations_p": rl,
+            "pml_freq": freq,
+            "max_vel": 2000.0,
+        }
 
-    gm_d, gs_d, _ = _grad_device(acoustic, [v, rho], dx, dt, sources, kw, loss)
-    gm_c, gs_c, _ = _grad_tuc(acoustic, [v, rho], dx, dt, sources, kw, loss, 7)
-    assert _rel(gm_c[0], gm_d[0]) < 1e-12
-    assert _rel(gm_c[1], gm_d[1]) < 1e-12
-    assert (
-        _rel(
-            gs_c["source_amplitudes_volume_rate"], gs_d["source_amplitudes_volume_rate"]
-        )
-        < 1e-12
-    )
+        def loss(o):
+            return (
+                o.receiver_amplitudes_p.pow(2).sum() + 0.3 * o.pressure_0.pow(2).sum()
+            )
+    elif prop_name == "elastic":
+        fn = elastic
+        vp = torch.full((ny, nx), 1500.0, dtype=DTYPE)
+        vs = torch.full((ny, nx), 800.0, dtype=DTYPE)
+        rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
+        models = list(deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho))
+        sources = {"source_amplitudes_y": src}
+        kw = {
+            "source_locations_y": sl,
+            "receiver_locations_y": rl,
+            "pml_freq": freq,
+            "max_vel": 1600.0,
+        }
 
+        def loss(o):
+            return o.receiver_amplitudes_y.pow(2).sum()
+    elif prop_name == "scalar_born":
+        fn = scalar_born
+        dt = 0.001
+        src = _ricker(freq, nt, dt)
+        models = [torch.full((ny, nx), 1500.0, dtype=DTYPE)]
+        scatter = torch.zeros((ny, nx), dtype=DTYPE)
+        scatter[15, 15] = 100.0
+        opt = {"dv": scatter}
+        sources = {"source_amplitudes": src}
+        kw = {
+            "source_locations": sl,
+            "sc_receiver_locations": rl,
+            "pml_freq": freq,
+            "max_vel": 2000.0,
+        }
 
-def test_elastic_grad_matches_device():
-    """Elastic (three Lame models, y source) gradients match device mode."""
-    ny, nx = 30, 30
-    dx = 5.0
-    freq = 15.0
-    dt = 0.0005
-    nt = 70
-    vp = torch.full((ny, nx), 1500.0, dtype=DTYPE)
-    vs = torch.full((ny, nx), 800.0, dtype=DTYPE)
-    rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
-    lamb = (vp**2 - 2 * vs**2) * rho
-    mu = vs**2 * rho
-    buoyancy = 1.0 / rho
-    src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations_y": torch.tensor([[[15, 15]]]),
-        "receiver_locations_y": torch.tensor([[[4, 4], [24, 24]]]),
-        "pml_freq": freq,
-        "max_vel": 1600.0,
-    }
-    sources = {"source_amplitudes_y": src}
+        def loss(o):
+            return (
+                o.sc_receiver_amplitudes.pow(2).sum()
+                + o.bg_receiver_amplitudes.pow(2).sum()
+            )
+    elif prop_name == "viscoacoustic":
+        fn = viscoacoustic
+        models = [
+            torch.full((ny, nx), 1500.0, dtype=DTYPE),
+            torch.full((ny, nx), 2000.0, dtype=DTYPE),
+            torch.full((ny, nx), 30.0, dtype=DTYPE),
+        ]
+        sources = {"source_amplitudes_pressure_rate": src}
+        kw = {
+            "source_locations_pressure_rate": sl,
+            "receiver_locations_p": rl,
+            "pml_freq": freq,
+            "q_freq": freq,
+            "max_vel": 2000.0,
+        }
 
-    def loss(o):
-        return o.receiver_amplitudes_y.pow(2).sum()
+        def loss(o):
+            return o.receiver_amplitudes_p.pow(2).sum()
+    elif prop_name == "acoustic_vti":
+        fn = deepwave.acoustic_vti
+        models = [
+            torch.full((ny, nx), 4.5e9, dtype=DTYPE),
+            torch.full((ny, nx), 1.5e9, dtype=DTYPE),
+            torch.full((ny, nx), 3.8e9, dtype=DTYPE),
+            torch.full((ny, nx), 5e-4, dtype=DTYPE),
+        ]
+        sources = {"source_amplitudes_pressure_rate": src}
+        kw = {
+            "source_locations_pressure_rate": sl,
+            "receiver_locations_p": rl,
+            "pml_freq": freq,
+            "max_vel": 2000.0,
+        }
+        tol = 1e-10
 
-    gm_d, gs_d, _ = _grad_device(
-        elastic, [lamb, mu, buoyancy], dx, dt, sources, kw, loss
-    )
-    gm_c, gs_c, _ = _grad_tuc(
-        elastic, [lamb, mu, buoyancy], dx, dt, sources, kw, loss, 7
-    )
-    for a, b in zip(gm_c, gm_d):
-        assert _rel(a, b) < 1e-12
-    assert _rel(gs_c["source_amplitudes_y"], gs_d["source_amplitudes_y"]) < 1e-12
+        def loss(o):
+            return o.receiver_amplitudes_p.pow(2).sum()
+    elif prop_name == "elastic_vti":
+        fn = elastic_vti
+        n = 8
+        nt = 40
+        src = _ricker(freq, nt, dt)
+        vp = torch.full((n, n, n), 1500.0, dtype=DTYPE)
+        vs = torch.full((n, n, n), 800.0, dtype=DTYPE)
+        rho = torch.full((n, n, n), 2000.0, dtype=DTYPE)
+        lamb, mu, buoyancy = deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho)
+        models = [lamb + 2 * mu, lamb.clone(), lamb + 2 * mu, mu.clone(), buoyancy]
+        opt = {"c66": mu.clone()}
+        sources = {"source_amplitudes_x": src}
+        kw = {
+            "source_locations_x": torch.tensor([[[4, 4, 4]]]),
+            "receiver_locations_x": torch.tensor([[[2, 2, 2], [6, 6, 6]]]),
+            "pml_freq": freq,
+            "max_vel": 2200.0,
+            "pml_width": 3,
+        }
+        n_seg = 5
+        tol = 1e-10
 
+        def loss(o):
+            return o.receiver_amplitudes_x.pow(2).sum()
+    elif prop_name == "elastic_born":
+        fn = elastic_born
+        vp = torch.full((ny, nx), 1500.0, dtype=DTYPE)
+        vs = torch.full((ny, nx), 800.0, dtype=DTYPE)
+        rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
+        lamb, mu, buoyancy = deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho)
+        torch.manual_seed(4)
+        models = [lamb, mu, buoyancy]
+        opt = {
+            "dlamb": torch.randn((ny, nx), dtype=DTYPE) * lamb.mean().item() * 0.01,
+            "dmu": torch.randn((ny, nx), dtype=DTYPE) * mu.mean().item() * 0.01,
+            "dbuoyancy": (
+                torch.randn((ny, nx), dtype=DTYPE) * buoyancy.mean().item() * 0.01
+            ),
+        }
+        sources = {"source_amplitudes_y": src}
+        kw = {
+            "source_locations_y": sl,
+            "sc_receiver_locations_y": rl,
+            "bg_receiver_locations_y": rl,
+            "pml_freq": freq,
+            "max_vel": 1600.0,
+        }
+        n_seg = 3
+        tol = 1e-10
 
-def test_scalar_born_grad_matches_device():
-    """scalar_born (v + scatter, two receiver sets) gradients match device."""
-    ny, nx = 30, 30
-    dx = 5.0
-    freq = 15.0
-    dt = 0.001
-    nt = 70
-    v = torch.full((ny, nx), 1500.0, dtype=DTYPE)
-    scatter = torch.zeros((ny, nx), dtype=DTYPE)
-    scatter[15, 15] = 100.0
-    src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations": torch.tensor([[[15, 15]]]),
-        "sc_receiver_locations": torch.tensor([[[4, 4], [24, 24]]]),
-        "pml_freq": freq,
-        "max_vel": 2000.0,
-    }
-    sources = {"source_amplitudes": src}
+        def loss(o):
+            return (
+                o.sc_receiver_amplitudes_y.pow(2).sum()
+                + 0.5 * o.bg_receiver_amplitudes_y.pow(2).sum()
+            )
+    else:  # viscoelastic
+        fn = deepwave.viscoelastic
+        vp = torch.full((ny, nx), 1500.0, dtype=DTYPE)
+        vs = torch.full((ny, nx), 800.0, dtype=DTYPE)
+        rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
+        lamb, mu, buoyancy = deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho)
+        qk = torch.full((ny, nx), 35.0, dtype=DTYPE)
+        qs = torch.full((ny, nx), 25.0, dtype=DTYPE)
+        models = [lamb, mu, buoyancy, qk, qs]
+        sources = {"source_amplitudes_pressure_rate": src}
+        kw = {
+            "source_locations_pressure_rate": sl,
+            "receiver_locations_p": rl,
+            "pml_freq": freq,
+            "q_freq": freq,
+            "max_vel": 1800.0,
+        }
+        n_seg = 3
+        tol = 1e-10
 
-    def loss(o):
-        return (
-            o.sc_receiver_amplitudes.pow(2).sum()
-            + o.bg_receiver_amplitudes.pow(2).sum()
-        )
+        def loss(o):
+            return o.receiver_amplitudes_p.pow(2).sum()
 
     gm_d, gs_d, gom_d = _grad_device(
-        scalar_born, [v], dx, dt, sources, kw, loss, optional_model_args={"dv": scatter}
+        fn, models, dx, dt, sources, kw, loss, optional_model_args=opt
     )
     gm_c, gs_c, gom_c = _grad_tuc(
-        scalar_born,
-        [v],
-        dx,
-        dt,
-        sources,
-        kw,
-        loss,
-        7,
-        optional_model_args={"dv": scatter},
+        fn, models, dx, dt, sources, kw, loss, n_seg, optional_model_args=opt
     )
-    for a, b in zip(gm_c, gm_d):
-        assert _rel(a, b) < 1e-12
-    assert _rel(gs_c["source_amplitudes"], gs_d["source_amplitudes"]) < 1e-12
-    assert _rel(gom_c["dv"], gom_d["dv"]) < 1e-12
-
-
-def test_viscoacoustic_grad_matches_device():
-    """Viscoacoustic (v, rho, Q models, pressure source) gradients match device."""
-    ny, nx = 30, 30
-    dx = 5.0
-    freq = 15.0
-    dt = 0.0005
-    nt = 70
-    v = torch.full((ny, nx), 1500.0, dtype=DTYPE)
-    rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
-    q = torch.full((ny, nx), 30.0, dtype=DTYPE)
-    src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations_pressure_rate": torch.tensor([[[15, 15]]]),
-        "receiver_locations_p": torch.tensor([[[4, 4], [24, 24]]]),
-        "pml_freq": freq,
-        "q_freq": freq,
-        "max_vel": 2000.0,
-    }
-    sources = {"source_amplitudes_pressure_rate": src}
-
-    def loss(o):
-        return o.receiver_amplitudes_p.pow(2).sum()
-
-    gm_d, gs_d, _ = _grad_device(viscoacoustic, [v, rho, q], dx, dt, sources, kw, loss)
-    gm_c, gs_c, _ = _grad_tuc(viscoacoustic, [v, rho, q], dx, dt, sources, kw, loss, 7)
-    for a, b in zip(gm_c, gm_d):
-        assert _rel(a, b) < 1e-12
-    assert (
-        _rel(
-            gs_c["source_amplitudes_pressure_rate"],
-            gs_d["source_amplitudes_pressure_rate"],
-        )
-        < 1e-12
-    )
-
-
-def test_elastic_vti_grad_matches_device():
-    """elastic_vti (3-D VTI stiffnesses, x source) gradients match device mode.
-
-    Uses 3-D so ``c66`` is a real (required) tensor; ``c66`` is passed via
-    ``optional_model_args`` (the A4 keyword-only optional model tensor
-    convention), not ``model_args``.
-    """
-    n = 8
-    dx = 5.0
-    freq = 15.0
-    dt = 0.0005
-    nt = 40
-    torch.manual_seed(3)
-    vp = torch.full((n, n, n), 1500.0, dtype=DTYPE)
-    vs = torch.full((n, n, n), 800.0, dtype=DTYPE)
-    rho = torch.full((n, n, n), 2000.0, dtype=DTYPE)
-    lamb, mu, buoyancy = deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho)
-    c11 = lamb + 2 * mu
-    c13 = lamb.clone()
-    c33 = lamb + 2 * mu
-    c55 = mu.clone()
-    c66 = mu.clone()
-    src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations_x": torch.tensor([[[4, 4, 4]]]),
-        "receiver_locations_x": torch.tensor([[[2, 2, 2], [6, 6, 6]]]),
-        "pml_freq": freq,
-        "max_vel": 2200.0,
-        "pml_width": 3,
-    }
-    sources = {"source_amplitudes_x": src}
-
-    def loss(o):
-        return o.receiver_amplitudes_x.pow(2).sum()
-
-    model_args = [c11, c13, c33, c55, buoyancy]
-    opt = {"c66": c66}
-    gm_d, gs_d, gom_d = _grad_device(
-        elastic_vti, model_args, dx, dt, sources, kw, loss, optional_model_args=opt
-    )
-    gm_c, gs_c, gom_c = _grad_tuc(
-        elastic_vti, model_args, dx, dt, sources, kw, loss, 5, optional_model_args=opt
-    )
-    for a, b in zip(gm_c, gm_d):
-        assert _rel(a, b) < 1e-10
-    assert _rel(gs_c["source_amplitudes_x"], gs_d["source_amplitudes_x"]) < 1e-10
-    assert _rel(gom_c["c66"], gom_d["c66"]) < 1e-10
+    for a, b in zip(gm_c, gm_d, strict=True):
+        assert _rel(a, b) < tol
+    for k in sources:
+        assert _rel(gs_c[k], gs_d[k]) < tol
+    if opt is not None:
+        for k in opt:
+            assert _rel(gom_c[k], gom_d[k]) < tol
 
 
 def test_acoustic_born_forward_matches_device():
@@ -910,7 +926,7 @@ def test_acoustic_born_grad_matches_device(n_segments):
         n_segments,
         optional_model_args=opt,
     )
-    for a, b in zip(gm_c, gm_d):
+    for a, b in zip(gm_c, gm_d, strict=True):
         assert _rel(a, b) < 1e-10
     assert (
         _rel(
@@ -969,7 +985,7 @@ def test_acoustic_born_dv_only_grad_matches_device():
         3,
         optional_model_args=opt,
     )
-    for a, b in zip(gm_c, gm_d):
+    for a, b in zip(gm_c, gm_d, strict=True):
         assert _rel(a, b) < 1e-10
     assert (
         _rel(
@@ -978,79 +994,6 @@ def test_acoustic_born_dv_only_grad_matches_device():
         < 1e-10
     )
     assert _rel(gom_c["dv"], gom_d["dv"]) < 1e-10
-
-
-def test_elastic_born_grad_matches_device():
-    """elastic_born (three Lame scattering models, y source) gradients match.
-
-    Regression guard for A4.6: ``elastic_born`` was previously excluded from
-    the checkpointed recipe because its scattering models
-    (``dlamb``/``dmu``/``dbuoyancy``) are keyword-only, positioned after
-    ``grid_spacing``/``dt`` -- the same A4.4 convention ``scalar_born``'s
-    ``dv`` and ``acoustic_born``'s ``dv``/``drho`` follow. ``run_segments``
-    forwards them like any other keyword argument (unlike the deleted custom
-    ``checkpoint()``, it does not cross a ``torch.autograd.Function``
-    boundary of its own, so it needs no special-cased ``optional_model_args``
-    threading to keep them differentiable).
-    """
-    ny, nx = 30, 30
-    dx = 5.0
-    freq = 15.0
-    dt = 0.0005
-    nt = 70
-    vp = torch.full((ny, nx), 1500.0, dtype=DTYPE)
-    vs = torch.full((ny, nx), 800.0, dtype=DTYPE)
-    rho = torch.full((ny, nx), 2000.0, dtype=DTYPE)
-    lamb = (vp**2 - 2 * vs**2) * rho
-    mu = vs**2 * rho
-    buoyancy = 1.0 / rho
-    torch.manual_seed(4)
-    dlamb = torch.randn((ny, nx), dtype=DTYPE) * lamb.mean().item() * 0.01
-    dmu = torch.randn((ny, nx), dtype=DTYPE) * mu.mean().item() * 0.01
-    dbuoyancy = torch.randn((ny, nx), dtype=DTYPE) * buoyancy.mean().item() * 0.01
-    src = _ricker(freq, nt, dt)
-    kw = {
-        "source_locations_y": torch.tensor([[[15, 15]]]),
-        "sc_receiver_locations_y": torch.tensor([[[4, 4], [24, 24]]]),
-        "bg_receiver_locations_y": torch.tensor([[[4, 4], [24, 24]]]),
-        "pml_freq": freq,
-        "max_vel": 1600.0,
-    }
-    sources = {"source_amplitudes_y": src}
-
-    def loss(o):
-        return (
-            o.sc_receiver_amplitudes_y.pow(2).sum()
-            + 0.5 * o.bg_receiver_amplitudes_y.pow(2).sum()
-        )
-
-    opt = {"dlamb": dlamb, "dmu": dmu, "dbuoyancy": dbuoyancy}
-    gm_d, gs_d, gom_d = _grad_device(
-        elastic_born,
-        [lamb, mu, buoyancy],
-        dx,
-        dt,
-        sources,
-        kw,
-        loss,
-        optional_model_args=opt,
-    )
-    gm_c, gs_c, gom_c = _grad_tuc(
-        elastic_born,
-        [lamb, mu, buoyancy],
-        dx,
-        dt,
-        sources,
-        kw,
-        loss,
-        3,
-        optional_model_args=opt,
-    )
-    for a, b in zip(gm_c, gm_d):
-        assert _rel(a, b) < 1e-10
-    assert _rel(gs_c["source_amplitudes_y"], gs_d["source_amplitudes_y"]) < 1e-10
-    for name in ("dlamb", "dmu", "dbuoyancy"):
-        assert _rel(gom_c[name], gom_d[name]) < 1e-10
 
 
 # ---------------------------------------------------------------------------
@@ -1349,7 +1292,7 @@ def test_elastic_grad_step_ratio_gt_1_matches_device():
     gm_c, gs_c, _ = _grad_tuc(
         elastic, [lamb, mu, buoyancy], dx, dt, sources, kw, loss, 4
     )
-    for a, b in zip(gm_c, gm_d):
+    for a, b in zip(gm_c, gm_d, strict=True):
         assert _rel(a, b) < 1e-12
     assert _rel(gs_c["source_amplitudes_y"], gs_d["source_amplitudes_y"]) < 1e-12
 
@@ -1362,6 +1305,7 @@ def test_scalar_born_grad_step_ratio_gt_1_matches_device():
     resampling.
     """
     v, dx, dt, src, kw, _ = _substepping_scalar_problem(nt=60)
+    kw["sc_receiver_locations"] = kw.pop("receiver_locations")
     scatter = torch.zeros_like(v)
     scatter[15, 15] = 100.0
     sources = {"source_amplitudes": src}
@@ -1489,21 +1433,32 @@ def test_manual_outer_tuc_loop_composition():
     boundary_names = list(spec.auxiliary_state_names(_ndim_of([model], kw_dev)))
 
     def wrap(model_tensor, chunk, *state_tensors):
-        state = dict(zip(state_names, state_tensors)) if state_tensors else None
+        state = (
+            dict(zip(state_names, state_tensors, strict=True))
+            if state_tensors
+            else None
+        )
         if state is not None:
             folded = {n: state.pop(n) for n in boundary_names}
             state["auxiliary_state"] = AuxiliaryState._from_flat(folded)
-        out = run_segments(
-            scalar,
-            [model_tensor],
-            dx,
-            inner_dt,
-            {"source_amplitudes": chunk},
-            n_segments=1,
-            initial_state=state,
-            model_gradient_sampling_interval=r,
-            **kw_dev,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*auxiliary_state records no propagator.*",
+                category=UserWarning,
+            )
+            out = run_segments(
+                scalar,
+                [model_tensor],
+                dx,
+                inner_dt,
+                {"source_amplitudes": chunk},
+                n_segments=1,
+                initial_state=state,
+                origin=[0, 0],
+                model_gradient_sampling_interval=r,
+                **kw_dev,
+            )
         # A flat tuple of tensors: a reentrant checkpoint re-attaches only the
         # top-level Tensor elements of what the wrapped function returns, so
         # tensors returned inside an AuxiliaryState come back detached and the
@@ -1611,6 +1566,7 @@ def test_checkpoint_skip_is_bit_exact_with_the_wrapper(monkeypatch):
             {"source_amplitudes": src},
             n_segments=4,
             checkpoint=True,
+            use_reentrant=True,
             **kw,
         )
 
@@ -1705,6 +1661,7 @@ def test_checkpoint_wrapper_used_for_a_differentiable_initial_state(monkeypatch)
         n_segments=4,
         checkpoint=True,
         initial_state={"wavefield_0": start},
+        origin=[0, 0],
         **kw,
     )
     assert calls[0] == 3
@@ -1714,6 +1671,7 @@ def test_checkpoint_wrapper_used_for_a_differentiable_initial_state(monkeypatch)
 def test_checkpoint_wrapper_used_for_a_differentiable_optional_model(monkeypatch):
     """``optional_model_args`` is in the scanned set, models aside."""
     v, dx, dt, src, kw = _scalar_problem(nt=40, dt=0.001)
+    kw["sc_receiver_locations"] = kw.pop("receiver_locations")
     scatter = torch.zeros_like(v).requires_grad_(True)
     calls = _spy_on_checkpoint(monkeypatch)
     out = run_segments(
@@ -1789,6 +1747,7 @@ def test_checkpoint_device_requires_checkpoint():
 def test_checkpoint_rejects_differentiable_kwargs_tensor():
     """A requires_grad tensor in kwargs would silently get no gradient."""
     v, dx, dt, src, kw = _scalar_problem(nt=40, dt=0.001)
+    kw["sc_receiver_locations"] = kw.pop("receiver_locations")
     scatter = torch.zeros_like(v).requires_grad_(True)
     with pytest.raises(ValueError, match="optional_model_args"):
         run_segments(
@@ -1879,7 +1838,7 @@ def test_checkpointed_multi_mechanism_matches_direct(n_mechanisms, use_reentrant
     split, split_models, split_source = calculate(True)
     assert len(split.auxiliary_state) == len(direct.auxiliary_state)
     assert _rel(split.receiver_amplitudes_p, direct.receiver_amplitudes_p) < 1e-10
-    for actual, expected in zip(split_models, direct_models):
+    for actual, expected in zip(split_models, direct_models, strict=True):
         assert actual is not None
         assert expected is not None
         assert _rel(actual, expected) < 1e-7
@@ -2002,6 +1961,7 @@ def test_auxiliary_state_format_version_must_be_an_int():
 def test_optional_model_args_rejects_kwargs_collision():
     """The same optional model tensor must not be given twice."""
     v, dx, dt, src, kw = _scalar_problem(nt=40, dt=0.001)
+    kw["sc_receiver_locations"] = kw.pop("receiver_locations")
     scatter = torch.zeros_like(v)
     with pytest.raises(ValueError, match="both optional_model_args and kwargs"):
         run_segments(
@@ -2045,6 +2005,7 @@ def test_partial_initial_state_checkpoint_mode():
         {"source_amplitudes": src},
         n_segments=3,
         initial_state=partial,
+        origin=[0, 0],
         **kw,
     )
     checkpointed = run_segments(
@@ -2055,6 +2016,7 @@ def test_partial_initial_state_checkpoint_mode():
         {"source_amplitudes": src},
         n_segments=3,
         initial_state=partial,
+        origin=[0, 0],
         checkpoint=True,
         **kw,
     )
@@ -2093,7 +2055,7 @@ def test_checkpoint_mode_continuation_with_survey_pad_recovers_origin():
         dt,
         {"source_amplitudes": src},
         n_segments=3,
-        initial_state=warm,
+        initial_state=warm.detach(),
         **kw_no_pad,
     )
     checkpointed = run_segments(
@@ -2103,7 +2065,7 @@ def test_checkpoint_mode_continuation_with_survey_pad_recovers_origin():
         dt,
         {"source_amplitudes": src},
         n_segments=3,
-        initial_state=warm,
+        initial_state=warm.detach(),
         checkpoint=True,
         **kw_no_pad,
     )
@@ -2145,7 +2107,7 @@ def test_checkpoint_mode_origin_recovery_fires_when_origin_explicitly_none():
         dt,
         {"source_amplitudes": src},
         n_segments=3,
-        initial_state=warm,
+        initial_state=warm.detach(),
         **kw_no_pad,
     )
     checkpointed = run_segments(
@@ -2155,7 +2117,7 @@ def test_checkpoint_mode_origin_recovery_fires_when_origin_explicitly_none():
         dt,
         {"source_amplitudes": src},
         n_segments=3,
-        initial_state=warm,
+        initial_state=warm.detach(),
         checkpoint=True,
         origin=None,
         survey_pad=None,
@@ -2234,8 +2196,8 @@ def test_snapshots_equal_forward_callback_bitwise():
         assert torch.equal(snaps[s]["wavefield_0"], recorded[s]), s
 
 
-def test_snapshots_gradcheck_intermediate():
-    """A loss on an intermediate snapshot is differentiable (float64 FD)."""
+def test_snapshots_gradients_match_eager_intermediate():
+    """A loss on an intermediate snapshot matches eager autograd exactly."""
     ny, nx = 12, 12
     dx, dt, freq, nt = 5.0, 0.001, 15.0, 16
     v0 = torch.full((ny, nx), 1500.0, dtype=DTYPE)
@@ -2249,13 +2211,21 @@ def test_snapshots_gradcheck_intermediate():
     }
     steps = [7, nt]
 
-    def loss_fn(v, s):
-        _, snaps = snapshots(scalar, [v], dx, dt, {"source_amplitudes": s}, steps, **kw)
-        return (snaps[7]["wavefield_0"] ** 2).sum()
+    def run(backend: str) -> tuple[torch.Tensor, torch.Tensor]:
+        v = v0.clone().requires_grad_(True)
+        s = src.clone().requires_grad_(True)
+        _, snaps = snapshots(
+            scalar, [v], dx, dt, {"source_amplitudes": s}, steps, backend=backend, **kw
+        )
+        loss = (snaps[7]["wavefield_0"] ** 2).sum()
+        return torch.autograd.grad(loss, (v, s))
 
-    v = v0.clone().requires_grad_(True)
-    s = src.clone().requires_grad_(True)
-    assert torch.autograd.gradcheck(loss_fn, (v, s), eps=1e-6, atol=1e-6, rtol=1e-4)
+    gv_c, gs_c = run("compiled")
+    gv_e, gs_e = run("eager")
+    assert torch.allclose(gv_c, gv_e, rtol=1e-11, atol=1e-11)
+    assert torch.allclose(gs_c, gs_e, rtol=1e-11, atol=1e-11)
+    assert gv_c.abs().max() > 0
+    assert gs_c.abs().max() > 0
 
 
 def test_snapshots_step_ratio_gt_1():
@@ -2524,6 +2494,7 @@ def _slab_elastic_3d(nt=120, dt=0.0005, pml_width=5, n=16):
 def _slab_scalar_born_2d(nt=120, dt=0.001, pml_width=6, n=32):
     """A 2-D scalar_born problem (two full field sets) with a thin PML."""
     problem = _slab_scalar_2d(nt=nt, dt=dt, pml_width=pml_width, n=n)
+    problem["kw"]["sc_receiver_locations"] = problem["kw"].pop("receiver_locations")
     scatter = torch.zeros((n, n), dtype=DTYPE)
     scatter[n // 2, n // 2] = 100.0
     problem["propagator"] = scalar_born
@@ -2724,7 +2695,7 @@ def test_slab_bitwise_gradients(problem_name, use_reentrant):
     gm_off, gs_off, _ = _grad_tuc(propagator, slab_pml=False, **kwargs)
     gm_off2, gs_off2, _ = _grad_tuc(propagator, slab_pml=False, **kwargs)
     gm_on, gs_on, _ = _grad_tuc(propagator, slab_pml=True, **kwargs)
-    for i, (on, off_a, off_b) in enumerate(zip(gm_on, gm_off, gm_off2)):
+    for i, (on, off_a, off_b) in enumerate(zip(gm_on, gm_off, gm_off2, strict=True)):
         _assert_matches_within_backend_noise(on, off_a, off_b, f"model {i}")
     for name in gs_off:
         _assert_matches_within_backend_noise(
@@ -2763,14 +2734,17 @@ def test_slab_gates():
     assert plan_with(boundary=[0, 0, 0, 0]) is None
     # The invariant is a property of the compiled kernels.
     assert plan_with(backend="eager") is None
-    assert plan_with(python_backend="eager") is None
     # A propagator that does not declare pml_slab_axes gets no compression.
-    vti_spec = _get_spec(elastic_vti)
-    assert vti_spec.pml_slab_axes is None
+    import dataclasses
+
+    no_slab_spec = dataclasses.replace(spec, pml_slab_axes=None)
     assert (
-        _build_slab_plan(vti_spec, elastic_vti, 2, problem["kw"], state_names, state)
+        _build_slab_plan(no_slab_spec, elastic, 2, problem["kw"], state_names, state)
         is None
     )
+    # All 10 propagators (including elastic_vti) now declare pml_slab_axes.
+    vti_spec = _get_spec(elastic_vti)
+    assert vti_spec.pml_slab_axes is not None
 
 
 def test_slab_mpml_falls_back_bitwise():
@@ -2813,18 +2787,20 @@ def test_slab_zero_width_faces():
     def run(slab_pml):
         vv = v.clone().requires_grad_(True)
         ss = src.clone().requires_grad_(True)
-        out = run_segments(
-            scalar,
-            [vv],
-            problem["dx"],
-            problem["dt"],
-            {"source_amplitudes": ss},
-            n_segments=4,
-            checkpoint=True,
-            _slab_pml=slab_pml,
-            storage_mode="device",
-            **kw,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = run_segments(
+                scalar,
+                [vv],
+                problem["dx"],
+                problem["dt"],
+                {"source_amplitudes": ss},
+                n_segments=4,
+                checkpoint=True,
+                _slab_pml=slab_pml,
+                storage_mode="device",
+                **kw,
+            )
         (
             out.receiver_amplitudes.pow(2).sum()
             + out.auxiliary_state["psiy_m1"].pow(2).sum()
@@ -2868,18 +2844,20 @@ def test_slab_asymmetric_pml_width():
     def run(slab_pml):
         vv = v.clone().requires_grad_(True)
         ss = src.clone().requires_grad_(True)
-        out = run_segments(
-            scalar,
-            [vv],
-            problem["dx"],
-            problem["dt"],
-            {"source_amplitudes": ss},
-            n_segments=4,
-            checkpoint=True,
-            _slab_pml=slab_pml,
-            storage_mode="device",
-            **kw,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = run_segments(
+                scalar,
+                [vv],
+                problem["dx"],
+                problem["dt"],
+                {"source_amplitudes": ss},
+                n_segments=4,
+                checkpoint=True,
+                _slab_pml=slab_pml,
+                storage_mode="device",
+                **kw,
+            )
         # Include the PML memory variables of both axes in the loss: they are
         # exactly the fields the slab plan compresses, so a mis-cut slab shows
         # up here even when the receiver amplitudes barely move.
@@ -3101,6 +3079,7 @@ def test_slab_partial_initial_state():
         {"source_amplitudes": src},
         n_segments=3,
         initial_state=partial,
+        origin=[0, 0],
         **kw,
     )
     checkpointed = run_segments(
@@ -3111,6 +3090,7 @@ def test_slab_partial_initial_state():
         {"source_amplitudes": src},
         n_segments=3,
         initial_state=partial,
+        origin=[0, 0],
         checkpoint=True,
         _slab_pml=True,
         **kw,
@@ -3129,18 +3109,20 @@ def test_slab_at_step_ratio_gt_1():
     def run(slab_pml):
         vv = v.clone().requires_grad_(True)
         ss = src.clone().requires_grad_(True)
-        out = run_segments(
-            scalar,
-            [vv],
-            problem["dx"],
-            problem["dt"],
-            {"source_amplitudes": ss},
-            n_segments=4,
-            checkpoint=True,
-            _slab_pml=slab_pml,
-            storage_mode="device",
-            **kw,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = run_segments(
+                scalar,
+                [vv],
+                problem["dx"],
+                problem["dt"],
+                {"source_amplitudes": ss},
+                n_segments=4,
+                checkpoint=True,
+                _slab_pml=slab_pml,
+                storage_mode="device",
+                **kw,
+            )
         (
             out.receiver_amplitudes.pow(2).sum()
             + out.auxiliary_state["psiy_m1"].pow(2).sum()
@@ -3181,7 +3163,7 @@ def test_run_segments_no_slab_pml_parameter():
 
 
 def test_run_segments_public_reentrant_parameter():
-    """The public mode defaults to the memory-saving reentrant choice."""
+    """The public mode defaults to non-reentrant checkpointing."""
     v, dx, dt, src, kw = _scalar_problem(nt=40, dt=0.001)
     with pytest.raises(TypeError, match="checkpoint_use_reentrant"):
         run_segments(
@@ -3196,12 +3178,12 @@ def test_run_segments_public_reentrant_parameter():
             **kw,
         )
     assert "checkpoint_use_reentrant" not in _SEGMENT_DRIVER_RESERVED
-    assert inspect.signature(run_segments).parameters["use_reentrant"].default is True
+    assert inspect.signature(run_segments).parameters["use_reentrant"].default is False
     assert "_use_reentrant" not in inspect.signature(run_segments).parameters
 
 
 def test_run_segments_nonreentrant_supports_autograd_grad():
-    """The public mode permits gradients without calling backward()."""
+    """Default non-reentrant checkpointing supports torch.autograd.grad()."""
     v, dx, dt, src, kw = _scalar_problem(nt=40, dt=0.001)
     model = v.detach().clone().requires_grad_()
     source = src.detach().clone().requires_grad_()
@@ -3213,7 +3195,6 @@ def test_run_segments_nonreentrant_supports_autograd_grad():
         {"source_amplitudes": source},
         n_segments=2,
         checkpoint=True,
-        use_reentrant=False,
         **kw,
     )
     model_grad, source_grad = torch.autograd.grad(
@@ -3223,6 +3204,118 @@ def test_run_segments_nonreentrant_supports_autograd_grad():
     assert model_grad.abs().max() > 0
     assert source_grad.isfinite().all()
     assert source_grad.abs().max() > 0
+
+
+def test_nonreentrant_checkpoint_evicts_native_storage_history():
+    """Non-reentrant checkpointing and save_on_cpu manage StorageManager tensors.
+
+    Regression test: CompiledPropagatorForwardFunc must save StorageManager
+    buffers through ctx.save_for_backward(...) rather than pinning strong
+    references on ctx.storage_manager, so checkpoint_segments=k, default
+    run_segments(..., checkpoint=True), direct torch.utils.checkpoint(...,
+    use_reentrant=False), and torch.autograd.graph.save_on_cpu() all evict
+    or offload wavefield history cleanly while preserving exact gradients
+    (including retain_graph=True and torch.func.vmap(grad)).
+    """
+    import gc
+
+    v0, dx, dt, src0, kw = _scalar_problem(nt=80, dt=0.001)
+    v0 = v0.to(torch.float64)
+    src0 = src0.to(torch.float64)
+    v = v0.clone().requires_grad_(True)
+    kw_pinned = {**kw, "pml_freq": 25.0, "max_vel": 2000.0}
+
+    # Uncheckpointed baseline: count live 4-D native history tensors matching
+    # the padded shape of this run.
+    out_ref = scalar(v, dx, dt, source_amplitudes=src0, **kw_pinned)
+    pw = int(kw.get("pml_width", 20))
+    padded_tail = (
+        1,
+        v.shape[0] + 2 * (pw + 2),
+        v.shape[1] + 2 * (pw + 2),
+    )
+
+    def _live_history_bytes() -> int:
+        gc.collect()
+        total = 0
+        for obj in gc.get_objects():
+            if (
+                type(obj) is torch.Tensor
+                and obj.ndim == 4
+                and tuple(obj.shape[1:]) == padded_tail
+            ):
+                total += obj.numel() * obj.element_size()
+        return total
+
+    bytes_ref = _live_history_bytes()
+    assert bytes_ref > 0
+    (g_ref,) = torch.autograd.grad(out_ref.receiver_amplitudes.square().sum(), v)
+    del out_ref
+
+    # 1. Propagator checkpoint_segments=4 retains strictly 1/4 (the last segment).
+    out_cs = scalar(
+        v, dx, dt, source_amplitudes=src0, checkpoint_segments=4, **kw_pinned
+    )
+    bytes_cs = _live_history_bytes()
+    assert bytes_cs == bytes_ref // 4
+    (g_cs1,) = torch.autograd.grad(
+        out_cs.receiver_amplitudes.square().sum(), v, retain_graph=True
+    )
+    (g_cs2,) = torch.autograd.grad(out_cs.receiver_amplitudes.square().sum(), v)
+    del out_cs
+    torch.testing.assert_close(g_cs1, g_ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(g_cs2, g_ref, rtol=1e-12, atol=1e-12)
+
+    # 2. Direct run_segments(..., checkpoint=True) (default use_reentrant=False).
+    out_rs = run_segments(
+        scalar,
+        [v],
+        dx,
+        dt,
+        {"source_amplitudes": src0},
+        n_segments=4,
+        checkpoint=True,
+        **kw_pinned,
+    )
+    assert _live_history_bytes() == bytes_ref // 4
+    (g_rs,) = torch.autograd.grad(out_rs.receiver_amplitudes.square().sum(), v)
+    del out_rs
+    torch.testing.assert_close(g_rs, g_ref, rtol=1e-12, atol=1e-12)
+
+    # 3. Direct user torch.utils.checkpoint(..., use_reentrant=False) evicts 100%.
+    def _direct(v_in: torch.Tensor) -> torch.Tensor:
+        return scalar(
+            v_in, dx, dt, source_amplitudes=src0, **kw_pinned
+        ).receiver_amplitudes
+
+    out_uc = torch.utils.checkpoint.checkpoint(_direct, v, use_reentrant=False)
+    assert _live_history_bytes() == 0
+    (g_uc,) = torch.autograd.grad(out_uc.square().sum(), v)
+    del out_uc
+    torch.testing.assert_close(g_uc, g_ref, rtol=1e-12, atol=1e-12)
+
+    # 4. torch.autograd.graph.save_on_cpu() preserves exact gradients.
+    with torch.autograd.graph.save_on_cpu():
+        out_soc = scalar(v, dx, dt, source_amplitudes=src0, **kw_pinned)
+        (g_soc,) = torch.autograd.grad(out_soc.receiver_amplitudes.square().sum(), v)
+        del out_soc
+    torch.testing.assert_close(g_soc, g_ref, rtol=1e-12, atol=1e-12)
+
+    # 5. Nested functorch grad / vmap(grad) does not lose storage via multiple
+    #    setup_context invocations on the same forward output.
+    def _loss(v_in: torch.Tensor) -> torch.Tensor:
+        return (
+            scalar(v_in, dx, dt, source_amplitudes=src0, **kw_pinned)
+            .receiver_amplitudes.square()
+            .sum()
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        g_fg = torch.func.grad(_loss)(v0)
+        g_vm = torch.func.vmap(torch.func.grad(_loss))(torch.stack([v0, v0 * 1.05]))[0]
+    torch.testing.assert_close(g_fg, g_ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(g_vm, g_ref, rtol=1e-12, atol=1e-12)
 
 
 def test_segment_driver_reserved_is_exactly_the_public_checkpoint_parameters():
@@ -3237,6 +3330,8 @@ def test_segment_driver_reserved_is_exactly_the_public_checkpoint_parameters():
         "checkpoint",
         "checkpoint_device",
         "use_reentrant",
+        "schedule",
+        "max_checkpoints",
     )
 
 
@@ -3270,18 +3365,20 @@ def test_run_segments_without_pml_freq_matches_the_single_call_scalar():
     """
     v, dx, dt, src, kw = _scalar_problem(nt=100, dt=0.001)
     kw = {k: value for k, value in kw.items() if k != "pml_freq"}
-    full = scalar(v, dx, dt, source_amplitudes=src, **kw)
-    seen = []
-    segmented = run_segments(
-        scalar,
-        [v],
-        dx,
-        dt,
-        {"source_amplitudes": src},
-        n_segments=4,
-        segment_callback=_collect_pml_freq(seen),
-        **kw,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        full = scalar(v, dx, dt, source_amplitudes=src, **kw)
+        seen = []
+        segmented = run_segments(
+            scalar,
+            [v],
+            dx,
+            dt,
+            {"source_amplitudes": src},
+            n_segments=4,
+            segment_callback=_collect_pml_freq(seen),
+            **kw,
+        )
     assert full.info is not None
     assert seen == [full.info.pml_freq] * 4
     assert torch.equal(full.receiver_amplitudes, segmented.receiver_amplitudes)
@@ -3303,18 +3400,25 @@ def test_run_segments_without_pml_freq_matches_the_single_call_elastic():
         "receiver_locations_y": torch.tensor([[[4, c] for c in range(4, 28, 4)]]),
         "max_vel": 2500.0,
     }
-    full = elastic(lamb, mu, buoyancy, dx, dt, source_amplitudes_y=src, **kw)
-    seen = []
-    segmented = run_segments(
-        elastic,
-        [lamb, mu, buoyancy],
-        dx,
-        dt,
-        {"source_amplitudes_y": src},
-        n_segments=4,
-        segment_callback=_collect_pml_freq(seen),
-        **kw,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*At least six grid cells per wavelength.*",
+            category=UserWarning,
+        )
+        full = elastic(lamb, mu, buoyancy, dx, dt, source_amplitudes_y=src, **kw)
+        seen = []
+        segmented = run_segments(
+            elastic,
+            [lamb, mu, buoyancy],
+            dx,
+            dt,
+            {"source_amplitudes_y": src},
+            n_segments=4,
+            segment_callback=_collect_pml_freq(seen),
+            **kw,
+        )
     assert full.info is not None
     assert seen == [full.info.pml_freq] * 4
     assert torch.equal(full.receiver_amplitudes_y, segmented.receiver_amplitudes_y)
@@ -3334,23 +3438,30 @@ def test_run_segments_resolves_pml_freq_from_the_whole_record():
     low = _ricker(8.0, 200, dt)
     high = _ricker(40.0, 200, dt)
     src = low + torch.roll(high, 120, dims=-1)
-    whole = scalar(v, dx, dt, source_amplitudes=src, **kw)
-    first_quarter = scalar(v, dx, dt, source_amplitudes=src[..., :50], **kw)
-    assert whole.info is not None
-    assert first_quarter.info is not None
-    # Guard against a vacuous test: the two really do infer different values.
-    assert whole.info.pml_freq != first_quarter.info.pml_freq
-    seen = []
-    segmented = run_segments(
-        scalar,
-        [v],
-        dx,
-        dt,
-        {"source_amplitudes": src},
-        n_segments=4,
-        segment_callback=_collect_pml_freq(seen),
-        **kw,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message="At least six grid cells per wavelength is recommended",
+            category=UserWarning,
+        )
+        whole = scalar(v, dx, dt, source_amplitudes=src, **kw)
+        first_quarter = scalar(v, dx, dt, source_amplitudes=src[..., :50], **kw)
+        assert whole.info is not None
+        assert first_quarter.info is not None
+        # Guard against a vacuous test: the two really do infer different values.
+        assert whole.info.pml_freq != first_quarter.info.pml_freq
+        seen = []
+        segmented = run_segments(
+            scalar,
+            [v],
+            dx,
+            dt,
+            {"source_amplitudes": src},
+            n_segments=4,
+            segment_callback=_collect_pml_freq(seen),
+            **kw,
+        )
     assert seen == [whole.info.pml_freq] * 4
     assert torch.equal(whole.receiver_amplitudes, segmented.receiver_amplitudes)
 
@@ -3381,23 +3492,25 @@ def test_run_segments_segments_still_report_pml_freq_as_inferred():
     grid-cells-per-wavelength warning read as though the user had chosen the
     frequency.
     """
-    deepwave._common._warned_once_causes.discard("points_per_wavelength")
+    deepwave._engine._warned_once_causes.discard("points_per_wavelength")
     # A grid deliberately too coarse for the 40 Hz wavelet, so the warning fires.
     dt, nt, freq = 0.001, 100, 40.0
     v = torch.full((32, 32), 1500.0, dtype=DTYPE)
     src = _ricker(freq, nt, dt)
-    with pytest.warns(UserWarning, match="inferred from the source amplitudes"):
-        run_segments(
-            scalar,
-            [v],
-            60.0,
-            dt,
-            {"source_amplitudes": src},
-            n_segments=2,
-            source_locations=torch.tensor([[[16, 16]]]),
-            receiver_locations=torch.tensor([[[4, 4]]]),
-            max_vel=2000.0,
-        )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        with pytest.warns(UserWarning, match="inferred from the source amplitudes"):
+            run_segments(
+                scalar,
+                [v],
+                60.0,
+                dt,
+                {"source_amplitudes": src},
+                n_segments=2,
+                source_locations=torch.tensor([[[16, 16]]]),
+                receiver_locations=torch.tensor([[[4, 4]]]),
+                max_vel=2000.0,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -3584,6 +3697,7 @@ def test_segment_mgsi_check_sees_a_born_perturbation_model():
     the check on.
     """
     v, dx, dt, src, kw = _scalar_problem(nt=90, dt=0.001)
+    kw["sc_receiver_locations"] = kw.pop("receiver_locations")
     dv = torch.zeros_like(v).requires_grad_(True)
     for placement in ("optional_model_args", "kwargs"):
         extra = (
@@ -3664,22 +3778,12 @@ def test_uncheckpointed_segments_also_emit_no_origin_warning():
 
 
 def _future_warnings(record):
-    """The Deepwave deprecation warnings in a warning record."""
     return [w for w in record if issubclass(w.category, deepwave.DeepwaveFutureWarning)]
 
 
 @pytest.mark.parametrize("n_segments", [1, 4, 8])
 def test_deprecated_keyword_warns_once_per_call_not_once_per_segment(n_segments):
-    """A deprecated spelling warns once for the whole segmented call.
-
-    ``checkpoint_segments=`` delegates to the segment driver, which calls the
-    propagator once per segment. A deprecated keyword left in the delegated
-    arguments would therefore be re-announced by every segment -- and, worse,
-    attributed to Deepwave's own re-entry point rather than to the caller,
-    because the default ``FutureWarning`` filter deduplicates by location.
-    The propagator resolves the deprecated spellings before delegating, so
-    the segments only ever see the canonical keywords.
-    """
+    """A deprecated spelling warns once for the whole segmented call."""
     v, dx, dt, src, kw = _scalar_problem(nt=80, dt=0.001)
     rho = torch.full(v.shape, 2000.0, dtype=DTYPE)
     with warnings.catch_warnings(record=True) as caught:
@@ -3700,7 +3804,6 @@ def test_deprecated_keyword_warns_once_per_call_not_once_per_segment(n_segments)
     assert len(warned) == 2, [str(w.message) for w in warned]
     assert any("source_amplitudes_p" in str(w.message) for w in warned)
     assert any("source_locations_p" in str(w.message) for w in warned)
-    # Attributed to this call site, not to Deepwave's segment re-entry.
     assert all(w.filename == __file__ for w in warned), [w.filename for w in warned]
     canonical = acoustic(
         v,
@@ -3755,6 +3858,27 @@ def test_scalar_born_bare_receiver_locations_warns_once_per_segmented_call():
     )
     for name in _get_spec(scalar_born).output_names(v.ndim):
         assert elements_equal(getattr(deprecated, name), getattr(canonical, name)), name
+
+
+def test_run_segments_python_backend_warns_once():
+    """``run_segments(..., python_backend=...)`` warns once, not once per segment."""
+    v, dx, dt, src, kw = _scalar_problem(nt=24, dt=0.001)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_segments(
+            scalar,
+            [v],
+            dx,
+            dt,
+            {"source_amplitudes": src},
+            n_segments=3,
+            python_backend="eager",
+            **kw,
+        )
+    warned = _future_warnings(caught)
+    assert len(warned) == 1, [str(w.message) for w in warned]
+    assert "python_backend" in str(warned[0].message)
+    assert warned[0].filename == __file__
 
 
 def test_origin_is_carried_by_the_threaded_auxiliary_state():
@@ -4035,7 +4159,7 @@ def test_run_segments_nt_applies_to_whole_record(nt, dt, checkpoint):
             assert torch.count_nonzero(source.grad[..., nt:]) == 0
         return out.receiver_amplitudes, out.wavefield_0, model.grad, source.grad
 
-    for actual, expected in zip(evaluate(True), evaluate(False)):
+    for actual, expected in zip(evaluate(True), evaluate(False), strict=True):
         assert expected.norm() > 0
         assert _rel(actual, expected) < 1e-8
 
@@ -4140,7 +4264,12 @@ def test_checkpoint_segments_accepts_the_mapping_call_form() -> None:
     the driver already reads.
     """
     v, flat, mapping = _segment_scalar_survey()
-    common = {"pml_width": 5, "max_vel": 1500.0, "checkpoint_segments": 3}
+    common = {
+        "pml_width": 5,
+        "pml_freq": 15.0,
+        "max_vel": 1500.0,
+        "checkpoint_segments": 3,
+    }
     from_flat = deepwave.scalar(v, 4.0, 0.004, **flat, **common)
     from_mapping = deepwave.scalar(v, 4.0, 0.004, **mapping, **common)
     assert torch.equal(from_flat.receiver_amplitudes, from_mapping.receiver_amplitudes)
@@ -4149,7 +4278,12 @@ def test_checkpoint_segments_accepts_the_mapping_call_form() -> None:
 def test_checkpoint_segments_mapping_form_gradients_match() -> None:
     """The resolved mapping reaches the caller's own tensors, so grads match."""
     v, flat, mapping = _segment_scalar_survey()
-    common = {"pml_width": 5, "max_vel": 1500.0, "checkpoint_segments": 3}
+    common = {
+        "pml_width": 5,
+        "pml_freq": 15.0,
+        "max_vel": 1500.0,
+        "checkpoint_segments": 3,
+    }
     grads = []
     for survey in (flat, mapping):
         model = v.clone().requires_grad_()
@@ -4162,7 +4296,7 @@ def test_checkpoint_segments_mapping_form_gradients_match() -> None:
 def test_run_segments_accepts_the_mapping_call_form() -> None:
     """``run_segments`` takes the mapping form too, not only its own mapping."""
     v, flat, mapping = _segment_scalar_survey()
-    common = {"pml_width": 5, "max_vel": 1500.0}
+    common = {"pml_width": 5, "pml_freq": 15.0, "max_vel": 1500.0}
     expected = deepwave.scalar(v, 4.0, 0.004, **flat, **common, checkpoint_segments=3)
     got = run_segments(
         deepwave.scalar,
@@ -4187,7 +4321,7 @@ def _segment_elastic_survey():
         torch.full((n, n), 1.0 / 2200.0, dtype=torch.float64),
     )
     amplitudes = (
-        deepwave.wavelets.ricker(15, 60, 0.0005, 0.06).double().reshape(1, 1, -1) * 1e6
+        deepwave.wavelets.ricker(15, 60, 0.0005, 0.015).double().reshape(1, 1, -1) * 1e6
     )
     source_locations = torch.tensor([[[8, 8]]])
     receiver_locations = torch.tensor([[[20, 20]]])
@@ -4256,7 +4390,7 @@ def test_checkpoint_segments_mapping_form_on_a_multichannel_propagator() -> None
     mu = torch.full((n, n), 1.0e9, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2200.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15, 60, 0.0005, 0.06).double().reshape(1, 1, -1) * 1e6
+        deepwave.wavelets.ricker(15, 60, 0.0005, 0.015).double().reshape(1, 1, -1) * 1e6
     )
     source_locations = torch.tensor([[[8, 8]]])
     receiver_locations = torch.tensor([[[20, 20]]])
@@ -4290,3 +4424,186 @@ def test_checkpoint_segments_mapping_form_on_a_multichannel_propagator() -> None
     assert torch.equal(
         from_flat.receiver_amplitudes_y, from_mapping.receiver_amplitudes_y
     )
+
+
+@pytest.mark.parametrize("check_inputs", [True, False])
+def test_revolve_with_max_vel_runinfo_contracts(check_inputs: bool) -> None:
+    """Revolve with explicit max_vel preserves Storage, stride, and lossy RunInfo."""
+    v = torch.full((12, 12), 1500.0, dtype=torch.float64)
+    src = torch.randn(1, 1, 8, dtype=torch.float64, requires_grad=True)
+    sl = torch.tensor([[[6, 6]]])
+    rl = torch.tensor([[[6, 7]]])
+
+    # 1. Only source requires_grad -> model_gradient_stride is None, storage is Storage,
+    #    bfloat16 reports lossy_compression_used=False (matches direct runner.py).
+    out_bf16 = deepwave.checkpointing.revolve(
+        deepwave.scalar,
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+        n_segments=2,
+        check_inputs=check_inputs,
+        storage=deepwave.Storage(mode="device", dtype=torch.bfloat16),
+    )
+    assert isinstance(out_bf16.info.storage, deepwave.Storage)
+    assert out_bf16.info.storage.mode == "device"
+    assert out_bf16.info.storage.dtype is torch.bfloat16
+    assert out_bf16.info.model_gradient_stride is None
+    assert out_bf16.info.lossy_compression_used is False
+
+    # 2. mode="none" with source-only grad reports lossy_compression_used=False
+    #    and storage.mode == "none".
+    deepwave._engine._warned_once_causes.discard("storage_compression_ignored")
+    with pytest.warns(UserWarning, match=r"ignored when mode='none'"):
+        st_none = deepwave.Storage(mode="none", lossy_compression=True)
+    out_none = deepwave.checkpointing.revolve(
+        deepwave.scalar,
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+        n_segments=2,
+        check_inputs=check_inputs,
+        storage=st_none,
+    )
+    assert isinstance(out_none.info.storage, deepwave.Storage)
+    assert out_none.info.storage.mode == "none"
+    assert out_none.info.lossy_compression_used is False
+    assert out_none.info.model_gradient_stride is None
+
+    # 3. Model requires_grad -> model_gradient_stride is positive int matching direct.
+    v_rg = v.clone().requires_grad_(True)
+    out_rg = deepwave.checkpointing.revolve(
+        deepwave.scalar,
+        v_rg,
+        10.0,
+        0.0005,
+        source_amplitudes=src.detach(),
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+        n_segments=2,
+        check_inputs=check_inputs,
+        model_gradient_sampling_interval=2,
+        storage=deepwave.Storage(mode="device", lossy_compression=True),
+    )
+    assert isinstance(out_rg.info.storage, deepwave.Storage)
+    assert out_rg.info.lossy_compression_used is True
+    assert out_rg.info.model_gradient_stride == 2
+
+
+def test_checkpoint_segments_zero_shots_preserves_receiver_shape() -> None:
+    """n_shots=0 with checkpoint_segments>1 preserves (0, n_rec, nt) shape."""
+    v = torch.full((12, 12), 1500.0, dtype=torch.float32)
+    src = torch.zeros((0, 1, 6), dtype=torch.float32)
+    sl = torch.zeros((0, 1, 2), dtype=torch.long)
+    rl = torch.zeros((0, 3, 2), dtype=torch.long)
+    direct = deepwave.scalar(
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+    )
+    segmented = deepwave.scalar(
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        checkpoint_segments=2,
+    )
+    assert direct.receiver_amplitudes.shape == (0, 3, 6)
+    assert segmented.receiver_amplitudes.shape == direct.receiver_amplitudes.shape
+
+
+def test_checkpoint_segments_check_output_finite_false_masks_ignored_slot() -> None:
+    """IGNORE_LOCATION and source_mask=False NaN slots are masked before validation."""
+    v = torch.full((12, 12), 1500.0, dtype=torch.float64)
+    src = torch.ones((1, 2, 6), dtype=torch.float64)
+    src[:, 1, :] = float("nan")
+    rl = torch.tensor([[[6, 7]]])
+
+    # 1. IGNORE_LOCATION sentinel
+    sl_ign = torch.tensor(
+        [[[6, 6], [deepwave.IGNORE_LOCATION, deepwave.IGNORE_LOCATION]]]
+    )
+    out_ign = deepwave.scalar(
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl_ign,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        checkpoint_segments=2,
+        check_output_finite=False,
+    )
+    assert torch.isfinite(out_ign.receiver_amplitudes).all()
+
+    # 2. source_mask=False
+    sl_real = torch.tensor([[[6, 6], [6, 8]]])
+    mask = torch.tensor([[True, False]])
+    out_mask = deepwave.scalar(
+        v,
+        10.0,
+        0.0005,
+        source_amplitudes=src,
+        source_locations=sl_real,
+        source_mask=mask,
+        receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        checkpoint_segments=2,
+        check_output_finite=False,
+    )
+    assert torch.allclose(
+        out_mask.receiver_amplitudes, out_ign.receiver_amplitudes, rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("bad_mgsi", [True, False, 1.5, 2.9])
+def test_checkpointing_rejects_bool_and_float_mgsi(bad_mgsi: object) -> None:
+    """Both checkpoint_segments and run_segments reject bool/float mgsi upfront."""
+    v, dx, dt, src, kw, _ = _substepping_scalar_problem(nt=12)
+    with pytest.raises(deepwave.DeepwaveTypeError, match="int"):
+        scalar(
+            v,
+            dx,
+            dt,
+            source_amplitudes=src,
+            checkpoint_segments=2,
+            model_gradient_sampling_interval=bad_mgsi,  # type: ignore[arg-type]
+            **kw,
+        )
+    with pytest.raises(deepwave.DeepwaveTypeError, match="int"):
+        run_segments(
+            scalar,
+            [v],
+            dx,
+            dt,
+            {"source_amplitudes": src},
+            n_segments=2,
+            model_gradient_sampling_interval=bad_mgsi,  # type: ignore[arg-type]
+            **kw,
+        )

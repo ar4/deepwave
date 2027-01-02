@@ -13,7 +13,7 @@ refactor. Nothing else in the suite would notice.
    stops new provenance language ("work package", "campaign") arriving with
    them.
 
-2. **Every model argument states its shape.** All nine propagators and their
+2. **Every model argument states its shape.** All ten propagators and their
    ``Module`` classes, every model tensor, one byte-identical sentence, so a
    reader learns from any of them that a leading dimension batches over shots.
 
@@ -25,8 +25,8 @@ refactor. Nothing else in the suite would notice.
 Two mechanics worth knowing before editing this file. Docstrings are
 hard-wrapped, so every comparison here is against whitespace-collapsed text --
 the sentence breaks across lines differently in each entry and only the
-collapsed form is byte-identical. And ``_common.inherit_args`` splices a
-functional's ``Args:`` entries onto the matching ``Module.forward`` at import
+collapsed form is byte-identical. And ``_engine.propagator`` composes each
+functional and ``Module`` docstring from its ``PropagatorSpec`` at import
 time, so a class's text is ``getdoc(cls) + getdoc(cls.forward)``; the classes
 have no ``Returns:`` section of their own.
 """
@@ -208,6 +208,7 @@ MODEL_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "elastic": ("lamb", "mu", "buoyancy"),
     "elastic_born": ("lamb", "mu", "buoyancy", "dlamb", "dmu", "dbuoyancy"),
     "elastic_vti": ("c11", "c13", "c33", "c55", "c66", "buoyancy"),
+    "viscoelastic": ("lamb", "mu", "buoyancy", "q_k", "q_s"),
 }
 
 
@@ -217,7 +218,7 @@ def _module_class_name(functional: str) -> str:
 
 
 def _symbol_names() -> list[str]:
-    """The 18 public propagator symbols: nine functionals and nine classes."""
+    """The 20 public propagator symbols: ten functionals and ten classes."""
     names: list[str] = []
     for functional in MODEL_ARGUMENTS:
         names.append(functional)
@@ -362,7 +363,7 @@ def _leads_entry(entry: str, lead: str) -> bool:
 
 @pytest.mark.parametrize("symbol", _symbol_names())
 def test_every_model_argument_states_its_shape(symbol: str) -> None:
-    """All 62 model-argument entries carry the batched-shape sentence."""
+    """All 72 model-argument entries carry the batched-shape sentence."""
     functional = symbol if symbol in MODEL_ARGUMENTS else None
     if functional is None:
         functional = next(
@@ -379,16 +380,16 @@ def test_every_model_argument_states_its_shape(symbol: str) -> None:
     )
 
 
-def test_the_shape_sweep_covers_sixty_two_entries() -> None:
-    """62 real entries carry the sentence, counted in the docstrings.
+def test_the_shape_sweep_covers_seventy_two_entries() -> None:
+    """72 real entries carry the sentence, counted in the docstrings.
 
-    The registry's own arithmetic is a tautology -- it would still say 62
+    The registry's own arithmetic is a tautology -- it would still say 72
     with every sentence deleted from ``src/``. What is worth asserting is
-    that reading the 18 live docstrings finds 62 entries that carry the
+    that reading the 20 live docstrings finds 72 entries that carry the
     sentence, and that no *other* argument of those symbols has picked it up
     (which would mean the count was made up of the wrong entries).
     """
-    assert len(_symbol_names()) == 18
+    assert len(_symbol_names()) == 20
     carrying = 0
     strays: list[str] = []
     for symbol in _symbol_names():
@@ -410,7 +411,7 @@ def test_the_shape_sweep_covers_sixty_two_entries() -> None:
                 else:
                     strays.append(f"{symbol}.{argument}")
     assert not strays, f"the batched-shape sentence is on non-model arguments: {strays}"
-    assert carrying == 62, carrying
+    assert carrying == 72, carrying
 
 
 def test_the_shape_sentence_is_not_vacuous() -> None:
@@ -443,9 +444,11 @@ ELASTIC_FAMILY = (
     "elastic",
     "elastic_vti",
     "elastic_born",
+    "viscoelastic",
     "Elastic",
     "ElasticVti",
     "ElasticBorn",
+    "Viscoelastic",
 )
 
 #: The acoustic family, which genuinely records a pressure or a stress and is
@@ -526,10 +529,12 @@ BUOYANCY_SYMBOLS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
     "AcousticVti",
     "Elastic",
     "ElasticBorn",
     "ElasticVti",
+    "Viscoelastic",
     "vpvsrho_to_lambmubuoyancy",
     "lambmubuoyancy_to_vpvsrho",
 )

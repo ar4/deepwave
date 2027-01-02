@@ -14,24 +14,32 @@ only as ``deepwave.common.*``; that spelling still works but is deprecated
 """
 
 import math
-from typing import Any, Callable, NamedTuple, Optional, Union
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
-from deepwave._common import _DEFAULT_COURANT_NUMBER
-from deepwave._common import _critical_courant_number as _critical_courant_number
-from deepwave._common import (
+from deepwave._engine.discretise import (
+    _DEFAULT_COURANT_NUMBER,
+)
+from deepwave._engine.discretise import (
+    _critical_courant_number as _critical_courant_number,
+)
+from deepwave._engine.discretise import (
     cfl_condition as cfl_condition,
 )
-from deepwave._common import (
+from deepwave._engine.discretise import (
     cfl_condition_n as cfl_condition_n,
 )
-from deepwave._common import (
+from deepwave._engine.discretise import (
     cosine_taper_end as cosine_taper_end,
 )
-from deepwave._common import (
+from deepwave._engine.discretise import (
     downsample as downsample,
 )
-from deepwave._common import (
+from deepwave._engine.discretise import (
     upsample as upsample,
+)
+from deepwave._engine.validation import (
+    _is_bool as _is_bool,
 )
 from deepwave._exceptions import (
     DeepwaveTypeError as _DeepwaveTypeError,
@@ -53,39 +61,34 @@ __all__ = [
     "upsample",
 ]
 
-#: The Courant number Deepwave targets when ``courant_number`` is not given.
-#:
-#: Every propagator, and :func:`deepwave.discretisation.cfl_condition_n`,
-#: uses this value to choose the internal time step when the caller leaves
-#: ``courant_number=None``. It is deliberately conservative -- the same
-#: number for every ``accuracy`` order and every dimensionality, well below
-#: the critical Courant number :func:`critical_courant_number` reports for
-#: any of them -- because it is the value Deepwave has always used, and a run
-#: that does not set ``courant_number`` is reproduced bit-for-bit by passing
-#: this constant explicitly.
-#:
-#: It is exported so that the default can be named rather than hard-coded:
-#: ``courant_number=1.2 * deepwave.DEFAULT_COURANT_NUMBER`` says what it
-#: means, and ``RunInfo.courant_number`` can be compared against it to tell
-#: a defaulted run from an explicit one. Raising ``courant_number`` above it
-#: permits a larger internal time step (fewer steps, faster) at the cost of
-#: stability margin; the value is validated against
-#: :func:`critical_courant_number` and rejected if it would be unstable.
+#: Default Courant number targeted when ``courant_number`` is omitted.
 #:
 #: Stability: stable (see :doc:`/stability`).
 DEFAULT_COURANT_NUMBER = _DEFAULT_COURANT_NUMBER
 
-# Documented and supported here, so they report this module rather than the
-# private file the definitions sit in.
 for _fn in (cfl_condition, cfl_condition_n, cosine_taper_end, downsample, upsample):
     _fn.__module__ = "deepwave.discretisation"
 del _fn
+
+_ORDERS: tuple[_Accuracy, ...] = (2, 4, 6, 8)
+_DISPERSION_ERRORS: tuple[float, ...] = (0.01, 0.001)
+_MIN_POINTS_PER_WAVELENGTH: dict[bool, dict[float, dict[_Accuracy, float]]] = {
+    False: {
+        0.01: {2: 12.8, 4: 5.3, 6: 3.9, 8: 3.4},
+        0.001: {2: 40.6, 4: 9.6, 6: 6.0, 8: 4.8},
+    },
+    True: {
+        0.01: {2: 12.8, 4: 5.1, 6: 3.8, 8: 3.3},
+        0.001: {2: 40.6, 4: 9.2, 6: 5.8, 8: 4.6},
+    },
+}
+_RESOLUTION_CHECK_POINTS_PER_WAVELENGTH = 6.0
 
 
 def critical_courant_number(
     accuracy: _Accuracy,
     *,
-    propagator: Optional[Union[str, Callable[..., Any], type]] = None,
+    propagator: str | Callable[..., Any] | type | None = None,
 ) -> float:
     """Returns the maximum stable Courant number for a leapfrog scheme.
 
@@ -97,7 +100,10 @@ def critical_courant_number(
     ``v_max`` must cover that conservative bound for heterogeneous models.
 
     The critical number depends on whether the propagator uses a staggered
-    grid, so name the propagator and let Deepwave answer that::
+    grid, so name the propagator and let Deepwave answer that. It does not
+    take ``ndim`` because ``C_crit`` is a dimensionless stencil constant;
+    dimensionality enters the CFL condition only through
+    ``sqrt(sum_i 1/dx_i^2)``::
 
         >>> import deepwave
         >>> deepwave.discretisation.critical_courant_number(
@@ -121,11 +127,8 @@ def critical_courant_number(
         DeepwaveTypeError: If ``propagator`` does not name a propagator.
 
     """
-    resolved: Optional[bool] = None
+    resolved: bool | None = None
     if propagator is not None:
-        # Imported here rather than at module scope: ``introspection`` pulls
-        # in the engine, and this module is imported from ``deepwave``'s own
-        # ``__init__``.
         from deepwave.introspection import _resolve_spec
 
         resolved = _resolve_spec(propagator).staggered
@@ -144,54 +147,6 @@ def critical_courant_number(
     return _critical_courant_number(accuracy, resolved)
 
 
-# ---------------------------------------------------------------------------
-# Grid and time-step suggestion
-# ---------------------------------------------------------------------------
-
-_ORDERS: tuple[_Accuracy, ...] = (2, 4, 6, 8)
-
-# The dispersion-error targets the points-per-wavelength table is tabulated
-# at. Anything else would need the phase-velocity curves re-solved, so these
-# two are what ``dispersion_error`` accepts.
-_DISPERSION_ERRORS: tuple[float, ...] = (0.01, 0.001)
-
-# Minimum points per wavelength for axial propagation, keyed by
-# ``staggered`` -> dispersion-error target -> accuracy order.
-#
-# These are the numbers in :doc:`/discretisation`'s "Minimum
-# points-per-wavelength (axial)" table, and that table is generated from this
-# constant (see ``_points_per_wavelength_rst`` below and ``docs/conf.py``), so
-# there is one copy of them. They are the smallest points-per-wavelength G at
-# which the axial phase-velocity error |v_num/v - 1| of the scheme's own
-# stencil first falls to the target and stays there, tabulated to the nearest
-# 0.1; ``tests/test_discretisation.py`` re-derives them from the stencil
-# coefficients.
-_MIN_POINTS_PER_WAVELENGTH: dict[bool, dict[float, dict[_Accuracy, float]]] = {
-    False: {
-        0.01: {2: 12.8, 4: 5.3, 6: 3.9, 8: 3.4},
-        0.001: {2: 40.6, 4: 9.6, 6: 6.0, 8: 4.8},
-    },
-    True: {
-        0.01: {2: 12.8, 4: 5.1, 6: 3.8, 8: 3.3},
-        0.001: {2: 40.6, 4: 9.2, 6: 5.8, 8: 4.6},
-    },
-}
-
-# The points-per-wavelength floor that Deepwave's own runtime resolution check
-# imposes: ``check_points_per_wavelength`` warns whenever a propagator is
-# given fewer than six cells per wavelength. It is a single accuracy-agnostic
-# number, calibrated for the default ``accuracy=4``, so for orders 4, 6 and 8
-# it is stricter than the 1% dispersion criterion above.
-# ``tests/test_discretisation.py`` pins it against the check's real behaviour.
-_RESOLUTION_CHECK_POINTS_PER_WAVELENGTH = 6.0
-
-# The largest trial time step that is certainly at or below the CFL limit for
-# any grid Deepwave is used on, and the factor the search grows it by. See
-# ``_cfl_limited_dt``.
-_DT_SEARCH_START = 1e-9
-_DT_SEARCH_BISECTIONS = 60
-
-
 class Discretisation(NamedTuple):
     """What :func:`suggest_discretisation` returns.
 
@@ -203,8 +158,9 @@ class Discretisation(NamedTuple):
             straight to a propagator's ``grid_spacing``.
         accuracy: The spatial finite-difference order the suggestion is for
             (the one that was requested, or the one that was chosen).
-        dt: The largest time step, in seconds, that satisfies the CFL
-            condition on this grid at ``courant_number``.
+        dt: The largest time step, in your chosen time unit (e.g. seconds for
+            Hz, microseconds for MHz), that satisfies the CFL condition on
+            this grid at ``courant_number``.
         points_per_wavelength: Cells per shortest wavelength that
             ``grid_spacing`` actually achieves.
         courant_number: The Courant number ``dt`` was computed at.
@@ -222,9 +178,18 @@ class Discretisation(NamedTuple):
 
 
 def _positive_float(name: str, value: Any) -> float:
-    """Validates one of the positive scalar arguments of the suggestion."""
+    if _is_bool(value) or isinstance(value, (str, bytes)):
+        raise _DeepwaveTypeError(
+            f"suggest_discretisation's {name} must be a number, not "
+            f"{type(value).__name__}."
+        )
     try:
         out = float(value)
+    except OverflowError as e:
+        raise _DeepwaveValueError(
+            f"suggest_discretisation's {name} must be a finite positive "
+            f"number, but got {value!r}."
+        ) from e
     except (TypeError, ValueError) as e:
         raise _DeepwaveTypeError(
             f"suggest_discretisation's {name} must be a number, but got "
@@ -239,65 +204,62 @@ def _positive_float(name: str, value: Any) -> float:
 
 
 def _relative_cost_per_cell(accuracy: _Accuracy, ndim: int) -> float:
-    """A rough relative cost of one cell-update at this accuracy order.
-
-    A regular-grid second-derivative stencil of order ``a`` reads ``a``
-    neighbours (``a/2`` on each side) along each of ``ndim`` axes, plus the
-    centre cell and the two time levels the leapfrog combines, so an update
-    costs roughly ``ndim * a + 3`` multiply-adds. Normalised so that the
-    default ``accuracy=4`` costs 1. This counts arithmetic only: it knows
-    nothing about cache behaviour, vector width or the halo the wider stencil
-    needs, all of which make the high orders relatively dearer in practice.
-    """
     return (ndim * accuracy + 3) / (ndim * 4 + 3)
 
 
 def _cfl_limited_dt(
     grid_spacing: tuple[float, ...], max_vel: float, courant_number: float
 ) -> float:
-    """The largest time step obeying the CFL condition, from ``cfl_condition_n``.
-
-    :func:`deepwave.discretisation.cfl_condition_n` answers "given this ``dt``,
-    what internal step obeys the CFL condition"; a suggestion needs the
-    reverse. Rather than
-    keeping a second copy of the CFL arithmetic here, the limit is found by
-    using ``cfl_condition_n`` itself as the oracle: a trial step that comes
-    back with ``step_ratio == 1`` was at or below the limit, one that comes
-    back with a larger ratio was above it. The search grows a certainly-small
-    trial step until it is first rejected and then bisects, so no trial ever
-    reaches the ``step_ratio`` at which ``cfl_condition_n`` offers its
-    reduce-your-``dt`` advice -- that advice is for a real propagator call,
-    and firing it from a probe would spend the once-per-process budget that
-    the user's own call needs.
-    """
-
-    def obeys(trial: float) -> bool:
-        return (
-            cfl_condition_n(
-                grid_spacing, trial, max_vel, courant_number=courant_number
-            )[1]
-            == 1
+    # Factor out min_dx before squaring/inverting so tiny valid spacings
+    # (e.g. 1e-200) do not underflow dx * dx to 0 and raise ZeroDivisionError.
+    min_dx = min(grid_spacing)
+    if not math.isfinite(min_dx) or min_dx <= 0.0:
+        raise _DeepwaveValueError(
+            "Cannot compute a finite CFL time step for the given "
+            f"grid_spacing={grid_spacing} and max_vel={max_vel}."
         )
-
-    low = _DT_SEARCH_START
-    while not obeys(low):
-        # Only reachable for a grid so fine, or a velocity so large, that the
-        # stable step is under a nanosecond. Kept as a loop rather than an
-        # error so that such a case still gets an answer.
-        low /= 1024.0
-    high = low * 2.0
-    while obeys(high):
-        low = high
-        high *= 2.0
-    for _ in range(_DT_SEARCH_BISECTIONS):
-        middle = (low + high) / 2
-        if middle <= low or middle >= high:
-            break
-        if obeys(middle):
-            low = middle
-        else:
-            high = middle
-    return low
+    scaled_inv_norm = math.hypot(*(min_dx / dx for dx in grid_spacing))
+    # Compute (courant_number / scaled_inv_norm) * (min_dx / max_vel) via
+    # scaled ratio to avoid intermediate overflow on huge/tiny scales.
+    denom = max_vel * scaled_inv_norm
+    if not math.isfinite(denom) or denom <= 0.0:
+        dt_lim = (courant_number / scaled_inv_norm) * (min_dx / max_vel)
+    else:
+        dt_lim = (courant_number * min_dx) / denom
+    if not math.isfinite(dt_lim):
+        raise _DeepwaveValueError(
+            "Cannot compute a finite CFL time step for the given "
+            f"grid_spacing={grid_spacing} and max_vel={max_vel}."
+        )
+    if dt_lim == 0.0:
+        return 0.0
+    if (
+        cfl_condition_n(grid_spacing, dt_lim, max_vel, courant_number=courant_number)[1]
+        == 1
+    ):
+        for _ in range(64):
+            nxt = math.nextafter(dt_lim, math.inf)
+            if (
+                not math.isfinite(nxt)
+                or cfl_condition_n(
+                    grid_spacing, nxt, max_vel, courant_number=courant_number
+                )[1]
+                != 1
+            ):
+                break
+            dt_lim = nxt
+    else:
+        for _ in range(64):
+            dt_lim = math.nextafter(dt_lim, 0.0)
+            if (
+                dt_lim == 0.0
+                or cfl_condition_n(
+                    grid_spacing, dt_lim, max_vel, courant_number=courant_number
+                )[1]
+                == 1
+            ):
+                break
+    return dt_lim
 
 
 def _points_per_wavelength_rst() -> str:
@@ -334,11 +296,11 @@ def suggest_discretisation(
     min_vel: float,
     max_freq: float,
     ndim: int,
-    accuracy: Optional[_Accuracy] = None,
+    accuracy: _Accuracy | None = None,
     *,
-    propagator: Optional[Union[str, Callable[..., Any], type]] = None,
-    courant_number: Optional[float] = None,
-    max_vel: Optional[float] = None,
+    propagator: str | Callable[..., Any] | type | None = None,
+    courant_number: float | None = None,
+    max_vel: float | None = None,
     dispersion_error: float = 0.01,
     min_points_per_wavelength: float = _RESOLUTION_CHECK_POINTS_PER_WAVELENGTH,
 ) -> Discretisation:
@@ -400,11 +362,12 @@ def suggest_discretisation(
     ratio between their estimates, are reported in ``note``.
 
     Args:
-        min_vel: The slowest (non-zero) wavespeed in the model, in the same
-            length unit as the grid spacing you want back, per second.
-        max_freq: The highest frequency, in Hz, that must be propagated
-            without excessive dispersion. This is the top of the wavelet's
-            significant band, not its dominant frequency.
+        min_vel: The slowest (non-zero) wavespeed in the model, in your
+            consistent length/time unit (e.g. m/s, or mm/µs for ultrasound).
+        max_freq: The highest frequency, in the reciprocal of your time unit
+            (e.g. Hz for seconds, MHz for microseconds), that must be
+            propagated without excessive dispersion. This is the top of the
+            wavelet's significant band, not its dominant frequency.
         ndim: The number of spatial dimensions (1, 2 or 3).
         accuracy: The spatial finite-difference order (2, 4, 6 or 8), or
             ``None`` (the default) to choose the cheapest by the cost model
@@ -422,8 +385,8 @@ def suggest_discretisation(
             the critical Courant number for the order is rejected; when
             ``accuracy`` is ``None``, orders whose critical number it exceeds
             are simply not considered.
-        max_vel: The fastest wavespeed in the model, in the same length unit
-            per second as ``min_vel``, which is what the CFL condition is set
+        max_vel: The fastest wavespeed in the model, in the same length/time
+            unit as ``min_vel``, which is what the CFL condition is set
             by. Defaults to ``min_vel``, i.e. to assuming a
             homogeneous model -- **pass it** for any model with faster
             material in it, or the suggested ``dt`` will be too large for the
@@ -466,11 +429,13 @@ def suggest_discretisation(
     """
     min_vel = _positive_float("min_vel", min_vel)
     max_freq = _positive_float("max_freq", max_freq)
-    if not isinstance(ndim, int) or isinstance(ndim, bool) or ndim not in (1, 2, 3):
+    if not isinstance(ndim, int) or _is_bool(ndim) or ndim not in (1, 2, 3):
         raise _DeepwaveValueError(
             f"suggest_discretisation's ndim must be 1, 2 or 3, but got {ndim!r}."
         )
-    if accuracy is not None and accuracy not in _ORDERS:
+    if accuracy is not None and (
+        _is_bool(accuracy) or not isinstance(accuracy, int) or accuracy not in _ORDERS
+    ):
         raise _DeepwaveValueError(
             "suggest_discretisation's accuracy must be 2, 4, 6, 8 or None "
             f"(to choose one), but got {accuracy!r}."
@@ -479,11 +444,22 @@ def suggest_discretisation(
         raise _DeepwaveValueError(
             "suggest_discretisation's dispersion_error must be 0.01 (1%) or "
             f"0.001 (0.1%), the two targets the points-per-wavelength table "
-            f"in the documentation is computed at, but got "
-            f"{dispersion_error!r}."
+            f"in the documentation is computed at, but got {dispersion_error!r}."
+        )
+    if _is_bool(min_points_per_wavelength) or isinstance(
+        min_points_per_wavelength, (str, bytes)
+    ):
+        raise _DeepwaveTypeError(
+            "suggest_discretisation's min_points_per_wavelength must be a "
+            f"number, not {type(min_points_per_wavelength).__name__}."
         )
     try:
         floor = float(min_points_per_wavelength)
+    except OverflowError as e:
+        raise _DeepwaveValueError(
+            "suggest_discretisation's min_points_per_wavelength must be a "
+            f"finite non-negative number, but got {min_points_per_wavelength!r}."
+        ) from e
     except (TypeError, ValueError) as e:
         raise _DeepwaveTypeError(
             "suggest_discretisation's min_points_per_wavelength must be a "
@@ -496,50 +472,41 @@ def suggest_discretisation(
             f"finite non-negative number, but got {min_points_per_wavelength!r}."
         )
     if max_vel is None:
-        fastest = min_vel
-        assumed_max_vel = True
+        fastest, assumed_max_vel = min_vel, True
     else:
-        fastest = _positive_float("max_vel", max_vel)
-        assumed_max_vel = False
+        fastest, assumed_max_vel = _positive_float("max_vel", max_vel), False
         if fastest < min_vel:
             raise _DeepwaveValueError(
                 f"suggest_discretisation was given max_vel={fastest} below "
                 f"min_vel={min_vel}; max_vel is the fastest wavespeed in the "
                 "model and cannot be slower than the slowest."
             )
-    if courant_number is None:
-        courant = DEFAULT_COURANT_NUMBER
-    else:
-        courant = _positive_float("courant_number", courant_number)
+    courant = (
+        DEFAULT_COURANT_NUMBER
+        if courant_number is None
+        else _positive_float("courant_number", courant_number)
+    )
 
-    staggered: Optional[bool] = None
-    propagator_name: Optional[str] = None
+    staggered: bool | None = None
+    propagator_name: str | None = None
     if propagator is not None:
-        # Imported here rather than at module scope for the same reason as in
-        # ``critical_courant_number``: ``introspection`` pulls in the engine,
-        # and this module is imported from ``deepwave``'s own ``__init__``.
         from deepwave.introspection import _resolve_spec
 
         spec = _resolve_spec(propagator)
-        staggered = spec.staggered
-        propagator_name = spec.name
+        staggered, propagator_name = spec.staggered, spec.name
         if ndim not in spec.ndims:
             raise _DeepwaveValueError(
                 f"suggest_discretisation was given ndim={ndim} for "
                 f"propagator {spec.name!r}, which supports "
                 f"{', '.join(str(n) for n in spec.ndims)} dimensions."
             )
-    # With the propagator unknown, take the conservative side of each table:
-    # the regular-grid scheme needs marginally more points per wavelength,
-    # and the staggered scheme has the marginally lower critical Courant
-    # number, so neither answer can be too generous for the other scheme.
     dispersion_table = _MIN_POINTS_PER_WAVELENGTH[bool(staggered)][dispersion_error]
     courant_staggered = True if staggered is None else staggered
 
     def target(order: _Accuracy) -> float:
         return max(dispersion_table[order], floor)
 
-    candidates = [
+    candidates: list[_Accuracy] = [
         order
         for order in _ORDERS
         if courant <= _critical_courant_number(order, courant_staggered)
@@ -556,13 +523,13 @@ def suggest_discretisation(
     if accuracy is None:
         ranked = sorted(
             candidates,
-            key=lambda order: (
-                target(order) ** (ndim + 1) * _relative_cost_per_cell(order, ndim),
-                order,
+            key=lambda o: (
+                target(o) ** (ndim + 1) * _relative_cost_per_cell(o, ndim),
+                o,
             ),
         )
         chosen = ranked[0]
-        runner_up: Optional[_Accuracy] = ranked[1] if len(ranked) > 1 else None
+        runner_up: _Accuracy | None = ranked[1] if len(ranked) > 1 else None
     else:
         if accuracy not in candidates:
             raise _DeepwaveValueError(
@@ -573,18 +540,27 @@ def suggest_discretisation(
                 "propagation would be unstable. Lower courant_number, or "
                 "lower accuracy."
             )
-        chosen = accuracy
-        runner_up = None
+        chosen, runner_up = accuracy, None
 
     points_per_wavelength = target(chosen)
     grid_spacing = ((min_vel / max_freq) / points_per_wavelength,) * ndim
+    if any(not math.isfinite(s) or s <= 0.0 for s in grid_spacing):
+        raise _DeepwaveValueError(
+            "Cannot compute a representable positive grid_spacing for "
+            f"min_vel={min_vel} and max_freq={max_freq}; rescale your units."
+        )
     dt = _cfl_limited_dt(grid_spacing, fastest, courant)
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise _DeepwaveValueError(
+            "Cannot compute a representable positive CFL time step for "
+            f"grid_spacing={grid_spacing} and max_vel={fastest}; rescale your units."
+        )
 
     parts = []
     if accuracy is None:
         cost = {
-            order: target(order) ** (ndim + 1) * _relative_cost_per_cell(order, ndim)
-            for order in candidates
+            o: target(o) ** (ndim + 1) * _relative_cost_per_cell(o, ndim)
+            for o in candidates
         }
         if runner_up is None:
             parts.append(f"accuracy={chosen} is the only stable candidate order")
@@ -625,13 +601,11 @@ def suggest_discretisation(
             f"for {propagator_name}, a "
             f"{'staggered' if staggered else 'regular'}-grid propagator"
         )
-    note = "; ".join(parts) + "."
-
     return Discretisation(
         grid_spacing=grid_spacing,
         accuracy=chosen,
         dt=dt,
         points_per_wavelength=points_per_wavelength,
         courant_number=courant,
-        note=note,
+        note="; ".join(parts) + ".",
     )

@@ -28,7 +28,6 @@ documentation cannot overstate it.
 import ast
 import builtins
 import pathlib
-from typing import Optional
 
 import pytest
 import torch
@@ -74,7 +73,7 @@ def _modules() -> list[pathlib.Path]:
     return paths
 
 
-def _raised_name(node: ast.Raise) -> Optional[str]:
+def _raised_name(node: ast.Raise) -> str | None:
     """The identifier a ``raise`` statement names, if it names a plain one."""
     if node.exc is None:
         return None  # a bare ``raise`` re-raises; it introduces no new type.
@@ -152,7 +151,7 @@ def test_each_class_inherits_both(deepwave_name: str, builtin: type) -> None:
 
 def test_a_rejected_call_raises_a_deepwave_error() -> None:
     """A real validation failure is catchable as both spellings."""
-    v = torch.ones(10, 10)
+    v = torch.full((10, 10), 1500.0)
     with pytest.raises(deepwave.DeepwaveError):
         deepwave.scalar(
             v,

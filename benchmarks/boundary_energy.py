@@ -214,7 +214,7 @@ import numpy.typing as npt
 import torch
 
 import deepwave
-from deepwave._common import unchecked_boundary_faces
+from deepwave._engine.survey_prep import unchecked_boundary_faces
 
 # ---------------------------------------------------------------------------
 # Tolerances and fixed choices
@@ -278,6 +278,7 @@ VELOCITY_STRESS = (
     "elastic_born",
     "elastic_vti",
     "viscoacoustic",
+    "viscoelastic",
 )
 REGULAR_GRID = ("scalar", "scalar_born")
 ALL_PROPAGATORS = (
@@ -290,6 +291,7 @@ ALL_PROPAGATORS = (
     "acoustic_born",
     "elastic_born",
     "viscoacoustic",
+    "viscoelastic",
 )
 
 #: The propagators whose state this script reduces to a background operator by
@@ -297,7 +299,7 @@ ALL_PROPAGATORS = (
 BORN = ("scalar_born", "acoustic_born", "elastic_born")
 
 #: The propagators whose attenuation this script switches off with Q = 1e30.
-VISCOUS = ("viscoacoustic",)
+VISCOUS = ("viscoacoustic", "viscoelastic")
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +414,8 @@ def model_arguments(propagator: str, medium: Medium) -> dict[str, torch.Tensor]:
         return {"v": vp, "rho": rho, "dv": zero, "drho": zero}
     if propagator == "viscoacoustic":
         return {"v": vp, "rho": rho, "q": q}
+    if propagator == "viscoelastic":
+        return {"lamb": lamb, "mu": mu, "buoyancy": buoyancy, "q_k": q, "q_s": q}
     if propagator == "elastic":
         return {"lamb": lamb, "mu": mu, "buoyancy": buoyancy}
     if propagator == "elastic_born":
@@ -581,7 +585,8 @@ def call(
         "accuracy": case.accuracy,
         "pml_width": 0,
         "pml_freq": fastest / (10 * case.dx),
-        "max_vel": fastest,
+        # Omit max_vel so Deepwave derives the conservative staggered
+        # density-weighted speed bound on heterogeneous elastic/acoustic media.
     }
     if case.propagator in VISCOUS:
         # Required with one relaxation mechanism; irrelevant at Q = 1e30.
@@ -968,6 +973,7 @@ def _stress_blocks(
     if propagator in (
         "elastic",
         "elastic_born",
+        "viscoelastic",
     ):
         lamb = rho * (vp**2 - 2 * vs**2)
         mu = rho * vs**2
@@ -1569,7 +1575,7 @@ def solve_weights(operator: Operator, metric: Metric) -> npt.NDArray[Any] | None
     design = np.zeros((len(rows), unknowns))
     target = np.zeros(len(rows))
     usable = np.ones(len(rows), dtype=bool)
-    for k, (i, j) in enumerate(zip(rows, columns)):
+    for k, (i, j) in enumerate(zip(rows, columns, strict=True)):
         if left[i, j] == 0 or right[i, j] == 0 or left[i, j] * right[i, j] <= 0:
             usable[k] = False
             continue
@@ -1820,9 +1826,10 @@ def control_cases(
         if propagator in (
             "elastic",
             "elastic_born",
+            "viscoelastic",
         ):
             cases.append(case(propagator, "homogeneous", "rigid", 2))
-        if propagator in ("elastic", "elastic_vti", "elastic_born"):
+        if propagator in ("elastic", "elastic_vti", "elastic_born", "viscoelastic"):
             cases.extend(
                 case(propagator, "vacuum", "pml", accuracy) for accuracy in accuracies
             )
@@ -2355,7 +2362,9 @@ def main(argv: list[str] | None = None) -> int:
     n = arguments.n or (8 if ndim == 3 else 12)
     steps = arguments.steps
     accuracies = tuple(arguments.accuracy) or (2, 4, 6, 8)
-    propagators = tuple(arguments.propagator) or ALL_PROPAGATORS
+    propagators = tuple(arguments.propagator) or tuple(
+        name for name in ALL_PROPAGATORS if ndim in deepwave.spec(name).ndims
+    )
     media = tuple(arguments.medium) or ("homogeneous", "heterogeneous")
     if arguments.quick:
         n = arguments.n or (6 if ndim == 3 else 8)

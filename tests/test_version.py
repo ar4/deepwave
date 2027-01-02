@@ -16,7 +16,7 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def _canonical_version() -> str:
     """The single source of truth: src/deepwave/_version.py."""
-    text = (_REPO_ROOT / "src" / "deepwave" / "_version.py").read_text()
+    text = (_REPO_ROOT / "src" / "deepwave" / "_version.py").read_text(encoding="utf-8")
     match = re.search(r"""__version__ = ['"]([^'"]+)['"]""", text)
     assert match is not None, "Could not parse __version__ from _version.py"
     return match.group(1)
@@ -25,7 +25,7 @@ def _canonical_version() -> str:
 def test_citation_version_matches_source() -> None:
     """The version in CITATION.cff must match the canonical version."""
     canonical = _canonical_version()
-    citation_text = (_REPO_ROOT / "CITATION.cff").read_text()
+    citation_text = (_REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
     match = re.search(r"^version:\s*(\S+)\s*$", citation_text, re.MULTILINE)
     assert match is not None, "Could not find a version field in CITATION.cff"
     citation_version = match.group(1).strip("'\"")

@@ -22,7 +22,278 @@ by name and continue with `initial_state=out`. If you pin Deepwave in a
 downstream project, consult this changelog before upgrading, especially for
 changes to gradients or boundary conditions.
 
+## [0.2.0]
+
+### Added
+
+- **Compiled 2-D plane-strain and 3-D constant-Q viscoelastic propagator**
+  (`deepwave.viscoelastic` / `deepwave.Viscoelastic`) implementing the Carcione
+  `K_3D-mu` bulk/deviatoric GSLS rheology with single- and multi-mechanism
+  constant-Q fitting, `deepwave.attenuation.qpqs_to_qkqs` passivity conversion,
+  and exact CPU/CUDA reverse-mode gradients with respect to `lamb`, `mu`,
+  `buoyancy`, `q_k`, `q_s`, sources, and initial wavefields.
+- **Unified declarative `nn.Module` propagators** across all ten typed
+  subclasses (`Scalar`, `ScalarBorn`, `Acoustic`, `AcousticBorn`,
+  `Viscoacoustic`, `AcousticVti`, `Elastic`, `ElasticBorn`, `ElasticVti`,
+  `Viscoelastic`), all generated from one declarative `@_engine.propagator` +
+  `PropagatorSpec` definition with single-sourced signatures, annotations, and
+  Google-style docstrings.
+- **Source-zone tapering for `acoustic_vti`**: added
+  `deepwave.anisotropy.isotropic_source_taper` (recommended for standard
+  isotropic `pressure_rate` sources, following Duveneck et al. 2008) and
+  `deepwave.anisotropy.elliptical_source_taper` (explicit name for elliptical
+  eigenvector injection, replacing deprecated `source_taper`).
+- **Zero-synchronisation GPU execution mode (`check_inputs=False`)**: passing
+  explicit `max_vel=`, `pml_freq=`, `check_inputs=False`, and
+  `check_output_finite=False` eliminates every host–device synchronisation on
+  CUDA forward and backward passes (verified under
+  `torch.cuda.set_sync_debug_mode("error")` across all ten propagators, cutting
+  `nt=1` CUDA host latency by **3.4x**).
+- **Composable differentiable operators (`deepwave.ops`)** exposing Deepwave's
+  native C/CUDA spatial operators (`laplacian_cpml`, `staggered_grad_cpml`,
+  `staggered_div_cpml`, `stress_divergence_cpml`, `symmetric_strain_rate_cpml`),
+  PML profile builder (`cpml_profiles`), guard-ring boundary fills
+  (`apply_boundary`, supporting all five grid modes: `"scalar"`,
+  `"staggered_p"`, `"staggered_v"`, `"elastic_s"`, `"elastic_v"`), integer-index
+  sparse survey scatter/gather (`scatter_add`, `gather`), and optimal
+  Griewank–Walther binomial checkpointing (`revolve_time_loop`) for building
+  custom differentiable PDEs.
+- **Compiled native support for 3-D `elastic(surface_method="pm")`** (including
+  together with `boundary=` and `mpml_fraction > 0` in 2-D and 3-D) and
+  **compiled `elastic_born(mpml_fraction > 0)`** on both CPU and CUDA.
+- **Fused native `bfloat16` checkpoint storage (`Storage(dtype=torch.bfloat16)`)**:
+  halves backward checkpoint snapshot memory in `"device"`, `"cpu"`, and `"disk"`
+  modes with fused on-the-fly conversion inside the native storage engine (zero
+  FP32 decompression spike), automatic full-resolution derivative storage to
+  prevent finite-difference quantisation noise, and full compatibility with
+  `torch.compile(fullgraph=True)`.
+- **Compact live per-axis C-PML slabs (`DwPmlSlab`)**: C-PML memory variables
+  are allocated and stepped strictly on their active boundary slabs across all
+  ten compiled propagators in 2-D and 3-D, with lazy differentiable expansion
+  on `AuxiliaryState` access and full cross-backend continuation compatibility.
+- **Non-default CUDA stream safety, CUDA Graphs, and multi-GPU context isolation**:
+  all CUDA kernel parameters are passed by value (no `__constant__` device
+  globals), the caller's active CUDA context is saved and restored across native
+  calls, and all ten compiled propagators (forward and backward) plus
+  `deepwave.ops` capture and replay cleanly under `torch.cuda.CUDAGraph` (with
+  explicit `max_vel=`, `pml_freq=`, `check_inputs=False`,
+  `check_output_finite=False`, and `"device"`/`"none"` storage).
+- **Runtime x86-64 ISA dispatch** (portable baseline, `arch=x86-64-v3`
+  AVX2+FMA, and AVX-512) so prebuilt x86-64 wheels run on any x86-64 CPU
+  without requiring AVX2 while automatically dispatching AVX2+FMA / AVX-512
+  kernels where available.
+
+### Performance
+
+- **Compact live C-PML slabs, minimal exact storage carriers & fused `bfloat16`
+  storage**: live 3-D wavefield VRAM drops by **40–56%** (`scalar` -55.7%,
+  `acoustic` -40.1%, `elastic` -49.2%); lossless `float32` 3-D forward+backward
+  peak VRAM drops by **27–39%** (`scalar` -33.7%, `acoustic` -39.2%, `elastic`
+  -27.0%), with `Storage(dtype=torch.bfloat16)` halving snapshot storage
+  footprint directly on CPU, GPU, and disk.
+- **CPU throughput (+1.13x–1.94x vs prior wheel across 2-D scalar, acoustic,
+  and elastic)**: 220 `arch=x86-64-v3` (AVX2+FMA) and AVX-512 `target_clones`
+  multiversioned kernels across all wave and constitutive engines, L1d
+  row-tiled O(D) CPU PML loops, and scoped per-thread `float32` FTZ/DAZ
+  (cached MXCSR mask; `float64` untouched).
+- **CUDA throughput, binary size, and zero-sync host overhead**: 1.09x–2.06x
+  faster across 2-D and 3-D scalar, acoustic, and elastic forward/adjoint
+  benchmarks (including fused 3-D viscoelastic backward prep and hoisted
+  `CUfunction` handles); uncompressed CUDA fatbin bundle (`deepwave_cuda.dwfb`)
+  cut **-64.0%** (from 46.4 MB to 15.92 MiB / 16.69 MB, with zero NVCC
+  compression and portable `compute_50` + `compute_80` PTX fallback);
+  `check_inputs=False` cuts `nt=1` CUDA host overhead **3.41x**
+  (`8.94 ms -> 2.62 ms`).
+
+### Changed
+
+- **Minimum Python version raised to Python 3.10+** (dropping Python 3.9;
+  minimum PyTorch remains 2.4).
+- **Non-reentrant checkpointing default on `deepwave.checkpointing.run_segments`
+  (provisional)**: `run_segments` now defaults to `use_reentrant=False`
+  (matching `checkpoint_segments=` and PyTorch's recommendation) so
+  `loss.backward()`, `torch.autograd.grad()`, and `create_graph=True` work
+  out of the box; explicit `use_reentrant=True` remains supported.
+- **Factored 4-layer native engine (`src/deepwave/native/`)**: physics-named
+  engines (`dw_nodal`, `dw_acoustic`, `dw_elastic`), shared `dw_boundary`,
+  SymPy-verified constitutive physics (`dw_constitutive` +
+  `scripts/generate_physics.py`), and `dw_storage`, behind one 6-symbol flat
+  C-struct ABI (`dw_abi.h`) with `DT_NEEDED = [libgomp.so.1, libc.so.6]` (zero
+  `libtorch`/`libpython`/`libcudart`/`libstdc++` linkage).
+- **Declarative, physics-first Python engine (`src/deepwave/_engine/` and
+  `src/deepwave/_physics/`)**: all ten propagators declare only their unique
+  physics via `@_engine.propagator` and `PropagatorSpec` (cutting `src/` by
+  **~47%** vs v0.1.0, from 138.1k to ~72.8k lines including generated SymPy
+  constitutive headers), while honouring v0.1.0 interface stability guarantees
+  cleanly in `_compat.py` and five thin lazy compatibility shims (deprecated
+  with `DeepwaveFutureWarning`, scheduled for removal in 0.4.0).
+- **Principled verification & analytical physics**: replaced external Fortran
+  ASCII Lamb reference files (`Ux_file_ascii`, `Uz_file_ascii`) with a
+  self-contained analytical Cagniard–de Hoop 2-D Lamb's problem suite (verifying
+  exact absolute amplitudes across IVM/PM, accuracies 2–8, all four
+  orientations, and Rayleigh wave speed/ellipticity), added closed-box
+  heterogeneous discrete energy conservation (`< 1e-12` over 1,000 steps),
+  10-propagator heterogeneous reciprocity, convergence-order, and 7-regime
+  extreme long-time stability suites, and distilled ~41.7k lines of redundant
+  test boilerplate.
+- **Documentation & examples**: restored an example-first homepage listing all
+  examples directly on `docs/index.rst`, clarified physical units, Nyquist
+  snapshot subsampling (`step_ratio`), and API conventions (audited across 18
+  independent docs-only reader tasks), added figures for every example that
+  previously lacked one (`example_flagship_3d`, `example_storage`,
+  `example_distributed`, plus new `example_viscoelastic` and
+  `example_custom_pde`), and removed outdated v0.1 restrictions.
+- **CI & release automation**: consolidated into standard, Dependabot-friendly
+  `ci.yml`, `publish.yml`, and `scheduled.yml` workflows with one-command
+  tag-triggered PyPI publishing and automatic GitHub Release / Zenodo creation.
+
+### Deprecated
+
+- **`backend="torch_compile"`** (provisional execution mode, scheduled for
+  removal in `0.4.0` alongside `python_backend=`): emits
+  `DeepwaveFutureWarning`. Use outer `torch.compile(..., fullgraph=True)`
+  around the compiled C/CUDA propagators (`backend="auto"`), or around
+  `backend="eager"` for eager-only transforms.
+- **`deepwave.anisotropy.source_taper`** (provisional helper, scheduled for
+  removal in `0.4.0`): emits `DeepwaveFutureWarning`. Use
+  `deepwave.anisotropy.isotropic_source_taper` for standard isotropic
+  `pressure_rate` sources, or `deepwave.anisotropy.elliptical_source_taper`
+  when injecting along the elliptical qP eigenvector.
+
+### Fixed
+
+- Fixed all 38 missing `encoding="utf-8"` file reads/writes so the entire test
+  suite and scripts pass cleanly under `LC_ALL=C PYTHONUTF8=0`.
+- Fixed a `ZeroDivisionError` and zero-shot receiver shape mismatch when
+  `n_shots == 0` in both eager and compiled engines.
+- Fixed a multi-GPU CUDA context leak where executing on a secondary GPU left
+  the caller's current CUDA device changed.
+- Fixed `RunInfo` parity in `deepwave.survey()` under microbatching and mixed
+  on-node/off-node floating-point locations, and preserved offending parameter
+  names on invalid location types.
+- Rejected forward-mode `torch.func.jvp` on compiled `elastic(surface_method="pm")`
+  with `DeepwaveNotImplementedError` directing callers to `backend="eager"`,
+  instead of silently differentiating the IVM stress update.
+- Fixed Clang Release builds with `target_clones` multiversioning, guarded
+  `float32` and `float64` block decompression against subnormal underflow and
+  direct `float64 → bfloat16` rounding against double rounding, switched all
+  native stencil bounds checks to unsigned arithmetic, closed C ABI compact-slab
+  and carrier validation gaps (bumping `DW_ABI_VERSION` to 2), and hardened
+  CUDA storage error cleanup against partial DMA failures.
+- Updated `estimate_memory` to reflect the single staging buffer used by the
+  new storage engine and eliminated spurious warnings across the test suite.
+- Disabled raw pressure/velocity carriers when `Storage(dtype=torch.bfloat16)`
+  is active so finite-difference stencils do not amplify `bfloat16`
+  quantisation noise in 2-D/3-D acoustic and elastic gradients.
+- Fixed elastic-core M-PML shear `auxiliary_state` masking and reverse-mode
+  gradients in `elastic`, `elastic_born`, `elastic_vti`, and `viscoelastic`
+  (2-D and 3-D, CPU and CUDA).
+- Fixed local elastic CFL speed estimation (`elastic_stability_speed`) so
+  high-contrast separated media (such as steel and air in NDT) no longer
+  collapse to the global `max(stiffness) * max(buoyancy)` bound.
+- Fixed `CallbackState` during `forward_callback`: `available_roles` now
+  returns `("forward",)`, `has_forward_wavefield` is `True`,
+  `get_wavefield(..., role="forward")` returns the forward wavefield, and
+  `role="adjoint"` raises `DeepwaveValueError` (if a `forward_callback`
+  previously passed `role="adjoint"` as a workaround, switch to `role="forward"`
+  or omit `role`).
+- Fixed eager `scalar(..., backward_callback=...)` skipping `step=0` under
+  `torch.autograd.grad()` and `loss.backward(inputs=...)`.
+- Fixed `checkpoint_segments=` (both directly and via `deepwave.survey()`),
+  `run_segments(..., use_reentrant=False)`, direct
+  `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`, and
+  `torch.autograd.graph.save_on_cpu()` by saving compiled `StorageManager`
+  buffers through `ctx.save_for_backward(...)` so non-reentrant checkpointing
+  evicts per-segment wavefield history immediately instead of retaining all
+  segments' native buffers across the forward pass; also fixed
+  `torch.compile(fullgraph=True)` multi-segment continuation and
+  list-constructed `AuxiliaryState` metadata.
+- Fixed elastic CFL wraparound in `elastic_stability_speed` (removing
+  unsupported `"periodic"` wraparound on air-over-rock models that previously
+  caused unnecessary sub-stepping), hardened `merge_point_sources` integer
+  dtype/promotion validation, rejected mixing padded-domain and unpadded-model
+  bare initial wavefields, tightened `ops.cpml_profiles` interior-cell / 1-D
+  M-PML / shape checks, hardened C ABI array/direction/rheology validation,
+  kept `TypeVar` private in `deepwave.types`, and fixed extreme-scale
+  `float32` anisotropy/converter/viscoelastic `L=3` compile/PML-cache edge
+  cases.
+- Hardened `deepwave.ops.revolve_time_loop` (rejecting non-pytree containers
+  and closures holding `requires_grad=True` tensors, supporting inference-mode
+  initial states, and guarding `retain_graph=True`), `deepwave.misfits.envelope`
+  (scale-free conditioning for subnormal/large finite `float32` traces and
+  stride-0 oneMKL CPU tensors), `deepwave.to_cells(..., snap=True)`
+  (straight-through gradients on grid nodes and non-finite rejection),
+  zero-synchronisation CUDA Graph capture for multi-mechanism GSLS (`L >= 2`),
+  `acoustic_born`, and pre-constructed `Hicks` interpolators, small-aperture
+  symmetry in `disc_element`/`bowl_element`, and input/output finiteness
+  validation across propagators and utility submodules.
+- Fixed negative time-step (`dt < 0`) time-reversal handling across all ten
+  propagators (including GSLS pole stability checks, `AuxiliaryState`
+  continuation with `abs(internal_dt)`, and `ops.cpml_profiles`), masked
+  ignored sources prior to FFT/gather to prevent `NaN` gradient poisoning, and
+  hardened `float32` small-scale reciprocal/harmonic density averages against
+  underflow.
+- Fixed `Hicks` interpolation under `torch.func.jvp` and
+  `differentiable=True`, `RunningDFT(on="<wavefield>")` phase alignment and
+  `t=0` initial state, `normalised_cross_correlation` second-order `NaN` on
+  zero traces, `acoustic_vti` coincident sources, elastic PM overhang/bottom
+  vacuum classification, `nt=0` eager boundary fills, `vmap` empty-batch
+  handling, Born `sc_only` backward callback keys, and differentiable
+  locations through `checkpoint_segments`.
+- Fixed compiled `acoustic_vti` M-PML + `rigid` boundary guard-ring adjoint
+  folds (2-D and 3-D, CPU and CUDA), `scalar` / `scalar_born` thin-domain
+  (`dim < 2*fd_pad - 1`) mixed BC+PML guard-ring adjoints, `elastic_born`
+  trace-only CPU backward guards, and `viscoacoustic` homogeneous-Q `ar_is_1d`
+  dispatch, while deduplicating native CUDA/C++ GSLS, PML, collar, and
+  boundary-axis helpers.
+- Fixed CPU oneMKL FFT stride-0 `grad_output` backward failures in
+  `time_dispersion`, `discretisation`, and `transducers`; `Hicks` second-order
+  on-node monopole/dipole derivatives, large-coordinate shift-invariance,
+  reflecting-surface folding, and `vmap` rejection; `ops.revolve_time_loop`
+  in-place state mutation gradients and `torch.func` transforms;
+  `misfits.normalised_cross_correlation` `NaN`/`Inf` propagation against zero
+  targets; `reciprocal_vacuum_safe` `NaN`/`Inf` handling; eager/compiled
+  zero-axis (`n_shots=0`, `nt=0`) autograd parity; `survey()` device
+  validation and truncated-`nt` `pml_freq` parity; live `PropagatorModule`
+  storage properties; and strict non-physical/type/overflow validation across
+  all ten propagators and public utility submodules.
+- Fixed compiled `elastic(surface_method="pm")` gradients under `torch.func.grad`,
+  `vjp`, and `jacrev` (previously `pm_c` lost `requires_grad` inside
+  `setup_context` / backward dispatch, silently zeroing `lamb` gradients);
+  fixed `viscoacoustic(q_n_mechanisms > 1)` mixed batched `v`/`rho` with
+  unbatched `q` broadcast failures and `RunInfo.model_batched`; fixed
+  `n_shots == 0` compact-PML slab continuation and `checkpoint_segments`
+  backward; enabled `ops.revolve_time_loop` under `torch.compile(fullgraph=True)`;
+  fixed `storage_mode="none"` error attribution to report only user models with
+  `requires_grad=True`; and enforced `step_ratio > 100_000` rejection prior to
+  source upsampling to prevent runaway memory allocation on huge `dt`.
+- Hardened numerical scale-invariance across extreme parameter regimes
+  (`pressure_stability_speed` and `elastic_stability_speed` at `1e-25..1e30`,
+  `pm_normal_stiffness`, `transducers`, `float16`
+  `normalised_cross_correlation`, subnormal `float32` `Q=1e-40`
+  `qpqs_to_qkqs`/`qkqs_to_qpqs`, and `anisotropy.thomsen_to_cij`/`cij_to_thomsen`),
+  closed native C ABI/storage/CUDA-context hardening gaps (overflow checks,
+  multi-channel bounds, disk-storage `start_t`, and thread-safe CUDA module
+  loading), enabled strict `clang-tidy` across all C, C++, and CUDA sources,
+  and strengthened test coverage with per-zone local parity checks, thin-domain
+  `accuracy=8` tests, 3-D PM corner parity, viscoelastic parity across all
+  cross-propagator suites, and extended real-world and long-time adjoint
+  stability regimes.
+
 ## [0.1.1]
+
+### Deprecated
+
+- **`backend="torch_compile"`** (provisional execution mode, scheduled for
+  removal in `0.4.0` alongside `python_backend=`): emits
+  `DeepwaveFutureWarning`. Use outer `torch.compile(..., fullgraph=True)`
+  around the compiled C/CUDA propagators (`backend="auto"`), or around
+  `backend="eager"` for eager-only transforms.
+- **`deepwave.anisotropy.source_taper`** (provisional helper, scheduled for
+  removal in `0.4.0`): emits `DeepwaveFutureWarning`. Use
+  `deepwave.anisotropy.isotropic_source_taper` for standard isotropic
+  `pressure_rate` sources, or `deepwave.anisotropy.elliptical_source_taper`
+  when injecting along the elliptical qP eigenvector.
 
 ### Fixed
 
@@ -257,6 +528,19 @@ clauses keep working for the corresponding errors; `DeepwaveWarning`,
 distinct filter categories. Every public module defines `__all__`. Repeated
 run reproducibility depends on a fixed build, device, configuration and
 thread count; see `docs/what_deepwave_calculates.rst`.
+
+### Deprecated
+
+- **`backend="torch_compile"`** (provisional execution mode, scheduled for
+  removal in `0.4.0` alongside `python_backend=`): emits
+  `DeepwaveFutureWarning`. Use outer `torch.compile(..., fullgraph=True)`
+  around the compiled C/CUDA propagators (`backend="auto"`), or around
+  `backend="eager"` for eager-only transforms.
+- **`deepwave.anisotropy.source_taper`** (provisional helper, scheduled for
+  removal in `0.4.0`): emits `DeepwaveFutureWarning`. Use
+  `deepwave.anisotropy.isotropic_source_taper` for standard isotropic
+  `pressure_rate` sources, or `deepwave.anisotropy.elliptical_source_taper`
+  when injecting along the elliptical qP eigenvector.
 
 ### Fixed
 

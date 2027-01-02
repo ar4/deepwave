@@ -36,10 +36,12 @@ kernels; it absorbed the earlier SeisTorch project, which is now in
 maintenance mode. As of mid-2026 SWEEP is pre-release and still maturing.
 **Prefer SWEEP over Deepwave** if you need 3-D TTI anisotropy today, and can
 tolerate a younger, less-tested codebase, or if you want a JAX backend
-option. Deepwave supports VTI anisotropy (:mod:`deepwave.elastic_vti`), DAS
-receivers (:mod:`deepwave.das`), and viscoacoustic attenuation
-(:mod:`deepwave.viscoacoustic`, constant-Q single-SLS). TTI and viscoelastic
-propagation are not currently supported.
+option. Deepwave supports VTI anisotropy (:mod:`deepwave.elastic_vti`,
+:mod:`deepwave.acoustic_vti`), DAS receivers (:mod:`deepwave.das`),
+multi-mechanism constant-Q GSLS viscoacoustic attenuation
+(:mod:`deepwave.viscoacoustic`), and 2-D/3-D constant-Q GSLS viscoelastic
+propagation (:mod:`deepwave.viscoelastic`); TTI/HTI anisotropy is not yet
+supported.
 
 .. note::
 
@@ -87,11 +89,12 @@ uses a k-space pseudospectral method rather than finite differences, natively
 supports power-law frequency-dependent absorption (the standard model for
 soft-tissue attenuation), and provides ``kWaveArray`` for modelling realistic
 transducer element geometries. **k-Wave is not differentiable** — it has no
-gradient or inversion capability. Deepwave has a constant-Q, single-mechanism
-SLS attenuation propagator (:mod:`deepwave.viscoacoustic`) and transducer-array
-helpers (:mod:`deepwave.transducers`), but not k-Wave's power-law
-frequency-dependent absorption model (a multi-SLS fit to a measured power law
-is the honest bridge, and remains future work). **Prefer k-Wave over Deepwave**
+gradient or inversion capability. Deepwave provides constant-Q GSLS
+attenuation propagators (:mod:`deepwave.viscoacoustic` and
+:mod:`deepwave.viscoelastic`, supporting single- and multi-mechanism fits
+across a frequency band) and transducer-array helpers
+(:mod:`deepwave.transducers`), but not k-Wave's power-law frequency-dependent
+absorption model. **Prefer k-Wave over Deepwave**
 if you need power-law tissue absorption specifically, or its more mature
 k-space numerics for a given points-per-wavelength budget, and do not need
 gradients.
@@ -140,19 +143,18 @@ Deepwave is a good fit when you want:
   :doc:`example_parameterisation` for a worked impedance/velocity and
   slowness/velocity FWI recipe, built from plain PyTorch with no dedicated
   "impedance equation" needed.
-- A tested, single-workstation-to-single-GPU workflow for constant/variable-
-  density acoustic, elastic and viscoacoustic modelling, elastic VTI and
-  pseudo-acoustic VTI (:mod:`deepwave.acoustic_vti`, Duveneck et al. 2008)
-  wave equations (including Born/linearised modelling), rather than a
-  multi-node HPC deployment.
+- A tested, single-workstation-to-single-GPU workflow for ten compiled
+  1-D/2-D/3-D wave equations — scalar, variable-density acoustic, isotropic
+  elastic, Born linearisations, pseudo-acoustic and elastic VTI, and
+  multi-mechanism constant-Q GSLS viscoacoustic and viscoelastic — plus
+  :mod:`deepwave.ops` for prototyping custom differentiable PDEs.
 
 Deepwave is currently **not** the right choice if you need, today:
 
-- TTI or HTI (tilted or horizontal transverse isotropy) anisotropy, or
-  viscoelastic propagation;
+- TTI or HTI (tilted or horizontal transverse isotropy) anisotropy;
 - k-Wave-style power-law frequency-dependent tissue absorption (Deepwave's
-  :mod:`deepwave.viscoacoustic` is a
-  constant-Q GSLS models, not a power-law fit);
+  :mod:`deepwave.viscoacoustic` and :mod:`deepwave.viscoelastic` use
+  constant-Q GSLS models rather than a power-law dispersion fit);
 - multi-node distributed-memory 3-D propagation (Deepwave parallelises
   over shots on a single machine, not via MPI domain decomposition); or
 - mesh conformance to topography or curved interfaces, or unstructured
@@ -189,7 +191,7 @@ finite differences of the gradient.
    * - Deepwave
      - Yes
      - Yes (hand-derived adjoints)
-     - Acoustic/elastic (const. + variable density), VTI, viscoacoustic, DAS
+     - Acoustic/elastic (const. + variable density), VTI, GSLS viscoacoustic & viscoelastic, DAS, custom ``ops``
      - No (shot-parallel, single machine)
      - Yes
      - Yes (scalar, acoustic, elastic)

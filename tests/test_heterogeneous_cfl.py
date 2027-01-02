@@ -1,12 +1,15 @@
 """Independent weighted-operator CFL checks at sharp density interfaces."""
 
 import math
+import warnings
 
 import pytest
 import torch
 
 import deepwave
-from deepwave import _common, _gsls, _staggered_grid
+from deepwave._engine import discretise as _common
+from deepwave._physics import gsls as _gsls
+from deepwave._physics import stencils as _staggered_grid
 
 
 def _periodic_operator(speed, density, spacing, accuracy):
@@ -62,7 +65,13 @@ def test_weighted_heterogeneous_operator_is_below_resolved_cfl(
     eigenvalue = float(torch.linalg.svdvals(operator)[0].square())
     bound = _staggered_grid.pressure_stability_speed(speed, density, accuracy, spacing)
     user_dt = 0.6 / (float(speed.max()) * math.sqrt(sum(dx**-2 for dx in spacing)))
-    internal_dt, _ = _common.cfl_condition_n(spacing, user_dt, bound)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        internal_dt, _ = _common.cfl_condition_n(spacing, user_dt, bound)
     assert internal_dt**2 * eigenvalue < 4
     # The previous pointwise bound really is unsafe for higher-order stencils.
     if accuracy > 2 and mechanisms == 0:
@@ -98,17 +107,25 @@ def test_sharp_density_interface_stays_bounded_and_rejects_underbound_max_vel(
         origin=[0],
         **options,
     )
-    with pytest.raises(deepwave.DeepwaveValueError, match="max_vel"):
-        propagator(*models, 1.0, 0.3, max_vel=2.0, **kwargs)
-    output = propagator(*models, 1.0, 0.3, **kwargs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        with pytest.raises(deepwave.DeepwaveValueError, match="max_vel"):
+            propagator(*models, 1.0, 0.3, max_vel=2.0, **kwargs)
+        output = propagator(*models, 1.0, 0.3, **kwargs)
     assert output.info.step_ratio > 2
     assert float(output.pressure_0.abs().max()) < 5
 
 
-@pytest.mark.parametrize("family", ["elastic", "elastic_vti", "acoustic_vti"])
+@pytest.mark.parametrize(
+    "family", ["elastic", "elastic_vti", "acoustic_vti", "viscoelastic"]
+)
 @pytest.mark.parametrize("backend", ["eager", "compiled"])
 def test_elastic_fluid_limit_at_sharp_density_interface(family, backend):
-    """The three velocity/stress families retain the stable fluid reduction."""
+    """The velocity/stress families retain the stable fluid reduction."""
     density = torch.ones(12, 16, dtype=torch.float64)
     density[:, 8] = 1e6
     initial = torch.zeros(1, 12, 16, dtype=density.dtype)
@@ -117,6 +134,10 @@ def test_elastic_fluid_limit_at_sharp_density_interface(family, backend):
     if family == "elastic":
         models = [density, zero, density.reciprocal()]
         seeds = {"sigmayy_0": initial, "sigmaxx_0": initial}
+    elif family == "viscoelastic":
+        q = torch.full_like(density, 100.0)
+        models = [density, zero, density.reciprocal(), q, q]
+        seeds = {"sigmayy_0": initial, "sigmaxx_0": initial, "q_freq": 0.1}
     elif family == "elastic_vti":
         models = [density, density, density, zero, density.reciprocal()]
         seeds = {"sigmayy_0": initial, "sigmaxx_0": initial}
@@ -133,9 +154,16 @@ def test_elastic_fluid_limit_at_sharp_density_interface(family, backend):
         **seeds,
     )
     propagator = getattr(deepwave, family)
-    with pytest.raises(deepwave.DeepwaveValueError, match="max_vel"):
-        propagator(*models, 1.0, 0.06, max_vel=2.0, **kwargs)
-    output = propagator(*models, 1.0, 0.06, **kwargs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        with pytest.raises(deepwave.DeepwaveValueError, match="max_vel"):
+            propagator(*models, 1.0, 0.06, max_vel=2.0, **kwargs)
+        output = propagator(*models, 1.0, 0.06, **kwargs)
     assert output.info.step_ratio > 1
     field = output.sigma_v_0 if family == "acoustic_vti" else output.sigmaxx_0
     assert float(field.abs().max()) < 5
@@ -163,20 +191,22 @@ def test_uniform_elastic_uses_directional_speed_bound(ndim, accuracy):
             )
             == 1.0
         )
-        out = deepwave.elastic(
-            lamb,
-            mu,
-            buoyancy,
-            1.0,
-            0.1,
-            nt=4,
-            accuracy=accuracy,
-            max_vel=1.0,
-            pml_width=0,
-            pml_freq=0.1,
-            vy_0=torch.zeros((1, *shape), dtype=density.dtype),
-            origin=[0] * ndim,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            out = deepwave.elastic(
+                lamb,
+                mu,
+                buoyancy,
+                1.0,
+                0.1,
+                nt=4,
+                accuracy=accuracy,
+                max_vel=1.0,
+                pml_width=0,
+                pml_freq=0.05,
+                vy_0=torch.zeros((1, *shape), dtype=density.dtype),
+                origin=[0] * ndim,
+            )
         assert out.info.max_vel == 1.0
         assert out.info.step_ratio == 1
 
@@ -185,7 +215,7 @@ def test_uniform_elastic_uses_directional_speed_bound(ndim, accuracy):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_density_staggering_avoids_overflow_of_representable_mean(ndim, dtype):
     """Finite high densities retain a finite nonzero inverse at every edge."""
-    from deepwave._staggered_grid import stagger_density_arithmetic_mean
+    from deepwave._physics.stencils import stagger_density_arithmetic_mean
 
     density = torch.full((3,) * ndim, torch.finfo(dtype).max * 0.75, dtype=dtype)
     expected = density.reciprocal()
@@ -261,9 +291,15 @@ def test_actual_pressure_boundary_operator_respects_cfl(ndim, accuracy, low_face
     assert maximum > 0
     assert float(eigenvalues.imag.abs().max()) < 1e-8 * maximum
     requested_dt = 0.6 / math.sqrt(sum(dx**-2 for dx in spacing))
-    internal_dt, _ = _common.cfl_condition_n(
-        spacing, requested_dt, pressure_seed.info.max_vel
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        internal_dt, _ = _common.cfl_condition_n(
+            spacing, requested_dt, pressure_seed.info.max_vel
+        )
     assert internal_dt**2 * maximum < 4
 
 
@@ -292,25 +328,27 @@ def test_automatic_segmented_cfl_preserves_whole_record(backend, checkpoint):
     outputs, gradients = [], []
     for segmented in (False, True):
         leaves = [value.clone().requires_grad_() for value in (speed, density, amp)]
-        if segmented:
-            out = deepwave.checkpointing.run_segments(
-                deepwave.acoustic,
-                leaves[:2],
-                1.0,
-                0.06,
-                {"source_amplitudes_volume_rate": leaves[2]},
-                2,
-                checkpoint=checkpoint,
-                **kwargs,
-            )
-        else:
-            out = deepwave.acoustic(
-                *leaves[:2],
-                1.0,
-                0.06,
-                source_amplitudes_volume_rate=leaves[2],
-                **kwargs,
-            )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            if segmented:
+                out = deepwave.checkpointing.run_segments(
+                    deepwave.acoustic,
+                    leaves[:2],
+                    1.0,
+                    0.06,
+                    {"source_amplitudes_volume_rate": leaves[2]},
+                    2,
+                    checkpoint=checkpoint,
+                    **kwargs,
+                )
+            else:
+                out = deepwave.acoustic(
+                    *leaves[:2],
+                    1.0,
+                    0.06,
+                    source_amplitudes_volume_rate=leaves[2],
+                    **kwargs,
+                )
         assert out.info.step_ratio == 3
         loss = out.receiver_amplitudes_p.square().sum() * 1e12
         assert float(loss.detach()) > 1
@@ -321,7 +359,7 @@ def test_automatic_segmented_cfl_preserves_whole_record(backend, checkpoint):
         assert torch.allclose(
             getattr(outputs[0], name), getattr(outputs[1], name), rtol=1e-11, atol=1e-14
         )
-    for direct, segmented in zip(*gradients):
+    for direct, segmented in zip(*gradients, strict=True):
         assert direct is not None
         assert segmented is not None
         assert float(direct.norm()) > 0
@@ -363,3 +401,54 @@ def test_segmented_measure_checks_actual_weighted_cfl(family):
             n_segments=2,
             **kwargs,
         )
+
+
+def test_elastic_air_over_rock_has_no_periodic_wraparound_overbound():
+    """Air-on-top / rock-on-bottom must not wrap bottom shear into top air."""
+    ny, nx = 24, 24
+    vp = torch.full((ny, nx), 4000.0, dtype=torch.float64)
+    vs = torch.full((ny, nx), 2300.0, dtype=torch.float64)
+    rho = torch.full((ny, nx), 2500.0, dtype=torch.float64)
+    vp[:8] = 340.0
+    vs[:8] = 0.0
+    rho[:8] = 1.2
+    lamb, mu, buoyancy = deepwave.vpvsrho_to_lambmubuoyancy(vp, vs, rho)
+    sa = torch.zeros(1, 1, 10, dtype=torch.float64)
+    sl = torch.tensor([[[12, 12]]])
+    rl = torch.tensor([[[12, 16]]])
+
+    # At accuracy=2 (2-cell stencil), air-over-rock has no far-stencil jump and
+    # must stay at vp.max() == 4000 (previously inflated to ~32244 by periodic wrap).
+    p2 = deepwave.plan(
+        deepwave.elastic,
+        lamb,
+        mu,
+        buoyancy,
+        10.0,
+        0.001,
+        accuracy=2,
+        source_amplitudes_y=sa,
+        source_locations_y=sl,
+        receiver_locations_y=rl,
+        pml_width=0,
+        pml_freq=10.0,
+    )
+    assert p2.info.max_vel == pytest.approx(4000.0, rel=1e-9)
+
+    # At accuracy=4, the bound still reflects the internal air/rock interface
+    # contrast (~7000) rather than an ~8-10x periodic wraparound (~39000).
+    p4 = deepwave.plan(
+        deepwave.elastic,
+        lamb,
+        mu,
+        buoyancy,
+        10.0,
+        0.001,
+        accuracy=4,
+        source_amplitudes_y=sa,
+        source_locations_y=sl,
+        receiver_locations_y=rl,
+        pml_width=0,
+        pml_freq=10.0,
+    )
+    assert p4.info.max_vel < 10000.0

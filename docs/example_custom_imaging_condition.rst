@@ -36,14 +36,68 @@ We will implement a simple source-side illumination compensation using callbacks
         with torch.no_grad():
             v.grad /= illumination + 1e-3 * illumination.max()
 
-The forward callback accumulates squared wavefields over shots and callback times, using ``view="inner"`` so the map matches the model shape. The final scaling runs after ``.backward()``, when source-related contributions and the derivative of model padding have reached ``v.grad``. An internal backward callback, even at ``state.step == 0``, sees an intermediate accumulator and cannot implement this complete-gradient operation. For an automatic transformation during autograd, use the standard PyTorch tensor gradient hooks.
+The forward callback accumulates squared wavefields over shots and callback times, using ``view="inner"`` so the map matches the model shape (``CallbackState.get_wavefield(name, view=...)`` accepts ``"inner"`` for the model region alone, ``"pml"`` for model + PML, or ``"full"`` for model + PML + FD halo). The final scaling runs after ``.backward()``, when source-related contributions and the derivative of model padding have reached ``v.grad``. An internal backward callback, even at ``state.step == 0``, sees an intermediate accumulator and cannot implement this complete-gradient operation. For an automatic transformation during autograd, use the standard PyTorch tensor gradient hooks.
 
 True forward x adjoint imaging conditions
 -----------------------------------------
 
-The illumination example above only needs the *forward* wavefield (recorded in the forward callback) and the completed model gradient. A true imaging condition -- reverse-time migration (RTM), a Poynting-vector image, or any energy norm -- needs the forward wavefield and the adjoint wavefield *at the same time step*, combined inside the backward pass.
+The illumination example above only needs the *forward* wavefield (recorded in
+the forward callback) and the completed model gradient. A true imaging
+condition -- reverse-time migration (RTM), a Poynting-vector image, or any
+energy norm -- needs the forward wavefield and the adjoint wavefield *at the
+same time step*, combined inside the backward pass.
 
-``scalar`` can provide this on both its backends, but only when you ask: pass ``backward_callback_needs_forward_wavefield=True``. The default compiled C/CUDA backend does not normally retain the raw forward wavefield -- to keep the backward pass cheap it stores the pre-multiplied gradient-correlation kernel ``2*v*dt**2*laplacian(forward)`` and correlates that with the adjoint field instead -- and the flag opts it into allocating a second, full checkpoint buffer that reconstructs the raw forward wavefield during backward. That roughly doubles the compiled backend's backward-pass storage cost (see :doc:`/troubleshooting`'s memory section for how ``storage_mode``/``storage_compression`` reduce it; note that ``storage_compression=True`` makes the forward field the callback sees a dequantised approximation rather than the propagated field), which is why it is opt-in rather than automatic: a callback that only inspects the adjoint field should not pay for a field it never reads. Without the flag, ``role="forward"`` raises a ``NotImplementedError`` naming it, and ``state.has_forward_wavefield`` is ``False``.
+**Only** :func:`deepwave.scalar` accepts
+``backward_callback_needs_forward_wavefield=True`` and supports
+``state.get_wavefield(..., role="forward")`` inside a ``backward_callback``;
+passing ``backward_callback_needs_forward_wavefield`` to ``acoustic``,
+``elastic``, or any other propagator raises ``TypeError``. On those
+propagators, record detached ``view="inner"`` snapshots in a
+``forward_callback`` keyed by ``state.step`` and read them back by
+``state.step`` in ``backward_callback`` (both callbacks use the same
+forward-time step index; see :doc:`callback_names` for each propagator's
+internal wavefield names)::
+
+        fwd_p = {}
+        image = torch.zeros(ny, nx)
+
+        def save_fwd(state):
+            fwd_p[state.step] = state.get_wavefield("pressure_0", view="inner").detach().clone()
+
+        def correlate_bwd(state):
+            if state.step in fwd_p:
+                adj_p = state.get_wavefield("pressure_0", view="inner")
+                image.add_((fwd_p.pop(state.step) * adj_p).sum(dim=0))
+
+        v = v.detach().clone().requires_grad_(True)
+        out = deepwave.acoustic(
+            v, rho, dx, dt,
+            source_amplitudes_volume_rate=source_amplitudes,
+            source_locations_volume_rate=source_locations,
+            receiver_locations_p=receiver_locations,
+            forward_callback=save_fwd,
+            backward_callback=correlate_bwd,
+            callback_frequency=1,
+            pml_freq=freq,
+        )
+        out.receiver_amplitudes_p.pow(2).sum().backward()
+
+On ``scalar``, ``backward_callback_needs_forward_wavefield=True`` avoids that
+Python dictionary by reconstructing the forward field inside the backend. The
+default compiled C/CUDA backend does not normally retain the raw forward
+wavefield -- to keep the backward pass cheap it stores the pre-multiplied
+gradient-correlation kernel ``2*v*dt**2*laplacian(forward)`` and correlates
+that with the adjoint field instead -- and the flag opts it into allocating a
+second, full checkpoint buffer that reconstructs the raw forward wavefield
+during backward. That roughly doubles the compiled backend's backward-pass
+storage cost (see :doc:`/troubleshooting`'s memory section for how
+``storage_mode``/``storage_compression`` reduce it; note that
+``storage_compression=True`` makes the forward field the callback sees a
+dequantised approximation rather than the propagated field), which is why it
+is opt-in rather than automatic: a callback that only inspects the adjoint
+field should not pay for a field it never reads. Without the flag,
+``role="forward"`` raises a ``NotImplementedError`` naming it, and
+``state.has_forward_wavefield`` is ``False``.
 
 The pure-PyTorch eager backend (``backend="eager"``) reaches it by a different route: it obtains the time-coincident adjoint field for free (it is the autograd gradient w.r.t. each step's wavefield tensor) and, with the same flag, retains the forward field alongside it. The retention is not cheaper there -- its snapshot covers every wavefield, the absorbing boundary's memory variables included -- so the flag costs more on the eager backend than on the compiled one. In a ``backward_callback`` you get the adjoint field from ``state.get_wavefield(name)`` and the forward field from ``state.get_wavefield(name, role="forward")``, on either backend::
 

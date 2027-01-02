@@ -212,12 +212,8 @@ Every name in the ``deprecated`` tier, with its earliest removal release:
    * - ``scalar_born``'s ``scatter=`` argument
      - ``0.4.0``
    * - ``ScalarBorn``'s ``scatter=`` and ``scatter_requires_grad=``
-       constructor arguments
-     - ``0.4.0``
-   * - ``ScalarBorn.scatter`` property
-     - ``0.4.0``
-   * - The ``scatter`` key in a ``ScalarBorn`` ``state_dict`` (remapped to
-       ``dv`` on load)
+       constructor arguments, ``ScalarBorn.scatter`` property, and
+       ``"scatter"`` ``state_dict`` key
      - ``0.4.0``
    * - ``CallbackState.get_model("scatter")`` and
        ``CallbackState.get_gradient("scatter")``
@@ -227,27 +223,23 @@ Every name in the ``deprecated`` tier, with its earliest removal release:
    * - ``python_backend=`` (the four propagators shipped in ``v0.0.27``)
      - ``0.4.0``
    * - ``"p"`` as a *source* channel name on ``acoustic`` and ``elastic``:
-       the ``sources=`` key and ``source_amplitudes_p`` /
-       ``source_locations_p`` keywords. Use ``"volume_rate"`` on
-       ``acoustic`` and ``"pressure_rate"`` on ``elastic``. The ``"p"``
-       receiver channel remains valid
+       ``sources={"p": ...}`` and ``source_{amplitudes,locations}_p``
      - ``0.4.0``
-   * - ``scalar_born``'s bare ``receiver_locations=`` argument, the spelling
-       ``v0.0.27`` shipped. Use ``sc_receiver_locations=``, which matches
-       the order of the returned tuple and the other two Born propagators
+   * - ``scalar_born``'s bare ``receiver_locations=`` argument
      - ``0.4.0``
-   * - The five module spellings ``v0.0.27`` exposed that are now private:
-       ``deepwave.common``, ``deepwave.location_interpolation``,
-       ``deepwave.backend_utils``, ``deepwave.regular_grid`` and
-       ``deepwave.staggered_grid``. Each is a shim whose every attribute
-       access warns and names the canonical spelling
+   * - The five v0.0.27 compatibility shims: ``deepwave.common``,
+       ``deepwave.location_interpolation``, ``deepwave.backend_utils``,
+       ``deepwave.regular_grid``, and ``deepwave.staggered_grid``
      - ``0.4.0``
-
-Each of these keeps working, unchanged, through ``0.3`` and emits
-a warning naming its replacement (``dv`` for ``scatter``,
-``dv_requires_grad`` for ``scatter_requires_grad``, ``backend`` for
-``python_backend``, ``nt`` for ``length``, and the private module for each
-shim).
+   * - ``backend="torch_compile"`` (deprecated in ``0.2.0``; provisional
+       execution mode — use outer ``torch.compile(..., fullgraph=True)`` with
+       ``backend="auto"`` or ``backend="eager"``)
+     - ``0.4.0``
+   * - ``deepwave.anisotropy.source_taper`` (deprecated in ``0.2.0``;
+       provisional helper — use ``isotropic_source_taper`` for standard
+       ``pressure_rate`` sources or ``elliptical_source_taper`` for
+       eigenvector injection)
+     - ``0.4.0``
 
 Removed in ``0.1.0``
 --------------------
@@ -309,12 +301,12 @@ The propagators, both the function and its ``nn.Module`` form:
        properties. Signature, channel names, output field names and output
        tuple layout follow the stable compatibility policy.
    * - ``acoustic_born``, ``acoustic_vti``, ``viscoacoustic``,
-       ``elastic_born``, ``elastic_vti``,
+       ``elastic_born``, ``elastic_vti``, ``viscoelastic``,
        and their ``nn.Module`` forms ``AcousticBorn``, ``AcousticVti``,
-       ``Viscoacoustic``, ``ElasticBorn``, ``ElasticVti``
+       ``Viscoacoustic``, ``ElasticBorn``, ``ElasticVti``, ``Viscoelastic``
      - experimental
-     - Never released before ``0.1.0``. The same as the row above: the label
-       records that ``0.1.0`` is their first exposure to real use, not a
+     - First released in ``0.1.0`` (``viscoelastic`` in ``0.2.0``). The same as
+       the row above: the label records shorter history of external use, not a
        weaker promise. Each is expected to be relabelled ``stable`` in a
        later release, which changes nothing about how it behaves.
 
@@ -345,22 +337,28 @@ Their arguments and returns, which are shared:
      - stable
      - May gain fields as more resolved configuration becomes worth
        reporting. Existing fields follow the stable compatibility policy.
-   * - :class:`deepwave.Storage`
+   * - :class:`deepwave.Storage` (including ``dtype=torch.bfloat16``)
      - provisional
      - May gain fields. The individual ``storage_mode`` / ``storage_path`` /
        ``storage_compression`` arguments it is an alternative spelling
        for are **stable** and are not deprecated, and so is ``storage=``
        itself when what you pass it is one of the plain mode strings. It is
-       the object, and its field set, that is provisional.
+       the object, and its field set (including ``dtype=torch.bfloat16``),
+       that is provisional.
+   * - ``check_inputs=`` on the propagators
+     - provisional
+     - Opt-out of data-dependent host-synchronising input checks for
+       zero-synchronisation GPU loops and CUDA Graph capture.
    * - ``checkpoint_segments=`` on the propagators
      - provisional
      - The argument's name and its division of labour with
        :func:`deepwave.checkpointing.run_segments` have had no external use
        yet, so a second spelling may be added alongside it. What it computes
        is not provisional at all: see :ref:`segmented-runs`.
-   * - ``backward_callback_needs_forward_wavefield=`` on the propagators
+   * - ``scalar(backward_callback_needs_forward_wavefield=...)``
      - provisional
-     - Exposed only by ``scalar`` today. A later release may implement it on
+     - Exposed only by ``scalar`` today (passing it to other propagators
+       raises ``TypeError``). A later release may implement it on
        other propagators. The name is provisional
        because a backend that could reconstruct the forward wavefield
        without a second stored history would leave nothing to opt into.
@@ -372,15 +370,18 @@ Their arguments and returns, which are shared:
        characteristics are still being mapped. ``surface_method="ivm"`` (the
        default) is stable. The value ``"pm"`` keeps working and keeps its
        meaning.
-   * - The Python execution modes of ``backend`` (``"eager"``,
-       ``"torch_compile"``)
+   * - The Python execution modes of ``backend`` (``"eager"``;
+       ``"torch_compile"`` deprecated in ``0.2.0`` for removal in ``0.4.0``)
      - provisional
      - Which Python execution modes exist, and what each one supports, may
-       grow, because it follows PyTorch's own moving parts. The compiled
-       C/CUDA backend is the production path and is stable.
-       ``backend="auto"`` selects it except for the documented elastic-Born
-       M-PML fallback; it does not search for an implementation of every
-       option combination. ``backend="compiled"`` requires native execution.
+       grow, because it follows PyTorch's own moving parts. ``"torch_compile"``
+       is deprecated in ``0.2.0`` (removal ``0.4.0``) now that outer
+       ``torch.compile(fullgraph=True)`` works directly on all ten compiled
+       propagators. The compiled C/CUDA backend is the production path and is
+       stable.
+       ``backend="auto"`` selects native C/CUDA execution for all ten
+       propagators; it does not negotiate autodiff transforms.
+       ``backend="compiled"`` requires native execution.
        ``out.info.backend`` reports which backend ran; see :doc:`backends`.
 
 The helper modules and functions:
@@ -417,12 +418,17 @@ The helper modules and functions:
        and check them against your own problem. Like any other result they
        change only as a defect fix. That a grid spacing and time step can be
        suggested from a velocity and a frequency does not change.
-   * - :mod:`deepwave.checkpointing` (``run_segments``, ``snapshots``,
-       ``SnapshotResult``)
+   * - :mod:`deepwave.checkpointing` (``revolve``, ``run_segments``,
+       ``snapshots``, ``SnapshotResult``)
      - provisional
      - May gain functions and optional keywords. ``SnapshotResult``'s fields
        are fixed, as a ``NamedTuple``'s are. The exactness promise in
        :ref:`segmented-runs` is not provisional.
+   * - :func:`deepwave.survey`
+     - provisional
+     - Single-process multi-GPU and auto-microbatched differentiable survey
+       driver introduced in ``0.2.0``. May gain optional keywords; exact
+       gradient parity with monolithic execution is fixed.
    * - :mod:`deepwave.wavefields` (``measure``, ``record_boundary``,
        ``reinject_boundary``, ``boundary_surface_locations``,
        ``merge_point_sources``, ``source_field_to_sources``,
@@ -451,11 +457,12 @@ The helper modules and functions:
    * - :func:`deepwave.spec`, :class:`deepwave.PropagatorSpec` and the
        ``deepwave.introspection`` module they live in
      - provisional
-     - The spec may gain fields and methods as more of a propagator's
-       interface becomes worth publishing. Existing fields and methods, and
-       what they return for a given propagator, follow the provisional rule.
+     - Machine-readable propagator specifications. The spec may gain fields
+       and methods as more of a propagator's interface becomes worth publishing.
+       Existing fields and methods, and what they return for a given propagator,
+       follow the provisional rule.
        :meth:`deepwave.PropagatorSpec.channel_aliases`
-       is reserved and empty on all nine propagators: every channel has
+       is reserved and empty on all ten propagators: every channel has
        exactly one spelling today, and any entry added later would be
        documented.
    * - ``Hicks(differentiable=True)``
@@ -480,11 +487,20 @@ The helper modules and functions:
      - May gain functions and optional keywords. These are the helpers a
        ``v0.0.27`` script already calls, or that name a propagator's own
        outputs, so they follow the stable compatibility policy.
+   * - :mod:`deepwave.ops`
+     - provisional
+     - Composable differentiable spatial, boundary, survey, and checkpointing
+       primitives introduced in ``0.2.0``. May gain operators and optional
+       keywords; existing operator semantics and exact adjoints are fixed.
    * - :mod:`deepwave.misfits`, :mod:`deepwave.anisotropy`,
        :mod:`deepwave.das`, :mod:`deepwave.time_dispersion`,
        :func:`deepwave.boundaries`, :func:`deepwave.check_finite`
      - provisional
-     - May gain functions and optional keywords. Each arrived with
+     - May gain functions and optional keywords (for example,
+       :func:`deepwave.anisotropy.isotropic_source_taper` and
+       :func:`deepwave.anisotropy.elliptical_source_taper` were added in
+       ``0.2.0``, deprecating ``source_taper`` for removal in ``0.4.0``). Each
+       arrived with
        ``0.1.0``: a set of misfit functions, of anisotropy conversions, of
        DAS helpers, a dispersion correction, a boundary-condition builder
        and a finiteness check, none of which has met a user yet. What they
@@ -597,7 +613,7 @@ rather than exemptions, and both listed under "Deprecated today" above:
 ``source_{amplitudes,locations}_p`` on the two released propagators whose scalar
 source channel is ``"volume_rate"`` or ``"pressure_rate"``, and
 ``scalar_born``'s bare ``receiver_locations``. The table of departures is
-closed. A test asserts that every flat keyword on all nine propagators is
+closed. A test asserts that every flat keyword on all ten propagators is
 either derived by the rule or one of those two.
 
 .. _output-layout:
@@ -664,7 +680,7 @@ Continuing a run: the auxiliary state
 Every propagator returns a :class:`deepwave.AuxiliaryState` as
 ``out.auxiliary_state``. What is promised:
 
-* that it exists on all nine, as one element of the returned tuple;
+* that it exists on all ten propagators, as one element of the returned tuple;
 * that it is a read-only mapping from name to tensor (``names``, ``keys``,
   ``values``, ``items``, ``as_dict``) with the documented helpers (``to``,
   ``detach``, ``compatible_with``) and the recorded run parameters it
@@ -718,11 +734,14 @@ keywords and propagator callbacks are not supported by
 ``segment_callback`` for observations at segment boundaries. Unsupported
 combinations raise before propagation.
 
-A checkpointed segmented run uses re-entrant ``torch.utils.checkpoint`` by
-default, which retains less native wavefield history. Pass
-``use_reentrant=False`` to :func:`deepwave.checkpointing.run_segments` when
-``torch.autograd.grad`` is needed; that mode can retain a history buffer per
-segment and use substantially more memory.
+Propagator-level ``checkpoint_segments=`` (including via
+:func:`deepwave.survey`) and :func:`deepwave.checkpointing.run_segments`
+(whose provisional ``use_reentrant`` default switched to ``False`` in
+``0.2.0``) both use non-reentrant checkpointing by default so
+``loss.backward()``, ``torch.autograd.grad()``, and ``create_graph=True``
+all work transparently while retaining only one segment's native wavefield
+history at a time. Explicit ``use_reentrant=True`` remains supported on
+``run_segments``.
 
 If you wrap a propagator in ``torch.utils.checkpoint`` yourself, pass
 ``use_reentrant=False``. Under the re-entrant mode the return degrades to a
@@ -747,12 +766,16 @@ every internal step, so their model gradients can differ materially. Source
 and initial-state gradients still use every internal step; see
 :ref:`gradient-guarantees` and :doc:`backends`.
 
-``backend="auto"`` selects native C/CUDA execution except for the documented
-elastic-Born M-PML fallback to eager. It does not negotiate transform support
-or retry failed calls. Select ``backend="eager"`` explicitly when the
-native implementation lacks the transform or boundary combination you need;
-see :doc:`backends` and :doc:`capabilities`. ``out.info.backend`` records
-which backend ran. ``backend="compiled"`` requires native execution.
+``backend="auto"`` selects native C/CUDA execution for all ten propagators,
+including outer ``torch.compile(fullgraph=True)`` and compiled
+``torch.func.vmap``, ``grad``, ``vjp``, ``jacrev``, and ``vmap(grad)``, as well
+as compiled ``jvp`` and double-backward on ``scalar``, ``acoustic``, and
+``elastic`` (with ``surface_method="ivm"``). Select ``backend="eager"``
+explicitly only for transforms not implemented on the compiled backend (such as
+``jvp`` or double-backward on the other seven propagators, or on ``elastic``
+with ``surface_method="pm"``); see :doc:`backends` and :doc:`capabilities`.
+``out.info.backend`` records which backend ran. ``backend="compiled"`` requires
+native execution.
 
 ``max_vel`` is the one argument a transform can make mandatory. Deepwave
 infers it, detached, from the model values, which are unreadable when
@@ -831,7 +854,7 @@ What that leaves accepted in ``0.1.0``:
   ``viscoacoustic`` and ``acoustic_vti``;
 * ``"free"`` on those three isotropic acoustic propagators at the beginning
   of an axis at every accuracy, and on either face at ``accuracy=2``;
-* ``"rigid"`` on ``elastic``, ``elastic_vti`` and ``elastic_born`` at the beginning of an axis at every
+* ``"rigid"`` on ``elastic``, ``elastic_vti``, ``elastic_born``, and ``viscoelastic`` at the beginning of an axis at every
   accuracy, and on either face at ``accuracy=2``.
 
 Everything else -- ``"periodic"`` anywhere but the two regular-grid
@@ -848,7 +871,7 @@ A zero-width ``"pml"`` face is the one case that needs a word here, because
 face -- it is ``v0.0.27``'s ``pml_width=0`` idiom -- and it never raises,
 because ``"pml"`` is the spelled-out default. It is exactly a Dirichlet
 (zero-exterior) truncation, which on ``scalar`` acts as a free surface and on
-``elastic`` as a frictionless wall. On all nine it warns
+``elastic`` as a frictionless wall. On all ten propagators it warns
 :class:`deepwave.ZeroWidthFaceWarning`, which is also the way to silence it;
 where a ``boundary=`` code means the same condition, the warning names that
 code, and naming the face explicitly is silent -- and, at accuracy above 2,
@@ -947,7 +970,7 @@ That page is the scope: nothing wider is promised here.
 * Repeated runs of one build of the compiled backend, on one device and at
   one call configuration, give bitwise-reproducible gradients.
 * Compiled-backend CPU results -- forward outputs and gradients alike -- are
-  invariant to ``torch.get_num_threads()``, on the nine propagators that have
+  invariant to ``torch.get_num_threads()``, on all ten propagators that have
   a compiled CPU backend.
 
 Neither says anything about two devices, two builds, two backends or two
@@ -999,12 +1022,11 @@ something of your own on the assumption that they will stay free:
   ``Propagator``, in the ``deepwave`` namespace. Deepwave defines none of
   them today.
 
-``0.1.0`` publishes the nine propagator functions and their ``nn.Module``
-forms, and nothing above them. Should a later release add a container type or
-a single ``propagate()`` entry point, it would be an addition beside those
-eighteen, which follow the deprecation policy above, and it would arrive with its own
-documentation. No naming grammar for such a thing is published here, because
-committing to one would be committing to the design.
+Deepwave publishes the ten propagator functions and their ``nn.Module`` forms
+(plus :func:`deepwave.survey` for single-process multi-GPU / microbatched
+surveys). Should a later release add container types or a single
+``propagate()`` entry point, it would be an addition beside those twenty,
+following the deprecation policy above.
 
 Supporting both ``v0.0.27`` and ``0.1.0``
 -----------------------------------------

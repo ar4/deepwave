@@ -1565,7 +1565,7 @@ def _rearm_once_per_process_warnings() -> None:
     """
     import deepwave
 
-    for module_name in ("_common", "_engine"):
+    for module_name in ("_engine",):
         module = getattr(deepwave, module_name, None)
         causes = getattr(module, "_warned_once_causes", None)
         if causes is not None:

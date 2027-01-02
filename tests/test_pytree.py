@@ -102,11 +102,12 @@ def test_flattened_order_is_the_positional_return_order() -> None:
     expected: list[torch.Tensor] = []
     for value in out:
         if isinstance(value, AuxiliaryState):
-            expected.extend(value.values())
+            expected.extend(value._tensors.values())
         else:
             expected.append(value)
     assert len(leaves) == len(expected)
-    assert all(a is b for a, b in zip(leaves, expected))
+    assert all(a is b for a, b in zip(leaves, expected, strict=True))
+    assert not out.auxiliary_state._expanded_cache
 
 
 def test_round_trip_restores_the_names_info_and_auxiliary_state() -> None:
@@ -121,7 +122,9 @@ def test_round_trip_restores_the_names_info_and_auxiliary_state() -> None:
     assert isinstance(rebuilt, PropagatorOutput)
     assert rebuilt.names == out.names
     assert rebuilt.info == out.info
-    assert all(a is b for a, b in zip(rebuilt, out) if isinstance(a, torch.Tensor))
+    assert all(
+        a is b for a, b in zip(rebuilt, out, strict=True) if isinstance(a, torch.Tensor)
+    )
     state = rebuilt.auxiliary_state
     assert isinstance(state, AuxiliaryState)
     assert state.names == out.auxiliary_state.names
@@ -205,22 +208,43 @@ def test_vmap_over_a_model_returns_a_batched_output() -> None:
     )
 
 
-def test_vmap_over_source_amplitudes_is_refused_for_its_own_reason() -> None:
-    """Mapping a non-model input is a separate, pre-existing limitation.
-
-    It is refused by the propagator before the output is built, so it says
-    nothing about whether the output is a pytree.
-    """
+def test_vmap_over_source_amplitudes_produces_batched_pytree() -> None:
+    """Mapping over source amplitudes succeeds on both compiled and eager."""
     amplitudes = torch.stack([_source(), 2 * _source()])
-    with pytest.raises(NotImplementedError, match="Only property models"):
+    for backend in ("compiled", "eager"):
+        out = torch.func.vmap(
+            lambda a, _bk=backend: deepwave.scalar(
+                _velocity(),
+                DX,
+                DT,
+                source_amplitudes=a,
+                source_locations=torch.tensor([[[15, 15]]]),
+                receiver_locations=torch.tensor([[[20, 20]]]),
+                pml_width=3,
+                pml_freq=FREQ,
+                backend=_bk,
+                max_vel=2000.0,
+            )
+        )(amplitudes)
+        assert isinstance(out, PropagatorOutput)
+        assert out.receiver_amplitudes.shape[0] == 2
+        assert torch.allclose(
+            out.receiver_amplitudes[1], 2 * out.receiver_amplitudes[0], atol=1e-10
+        )
+
+
+def test_vmap_over_locations_is_refused() -> None:
+    """Mapping integer source locations is explicitly refused."""
+    locs = torch.stack([torch.tensor([[[15, 15]]]), torch.tensor([[[16, 15]]])])
+    with pytest.raises(NotImplementedError, match="location"):
         torch.func.vmap(
-            lambda a: (
+            lambda loc: (
                 deepwave.scalar(
                     _velocity(),
                     DX,
                     DT,
-                    source_amplitudes=a,
-                    source_locations=torch.tensor([[[15, 15]]]),
+                    source_amplitudes=_source(),
+                    source_locations=loc,
                     receiver_locations=torch.tensor([[[20, 20]]]),
                     pml_width=3,
                     pml_freq=FREQ,
@@ -228,7 +252,7 @@ def test_vmap_over_source_amplitudes_is_refused_for_its_own_reason() -> None:
                     max_vel=2000.0,
                 ).receiver_amplitudes
             )
-        )(amplitudes)
+        )(locs)
 
 
 def test_jacrev_can_carry_the_whole_output_as_its_auxiliary_value() -> None:
@@ -284,11 +308,12 @@ def test_torch_compile_returns_a_propagator_output() -> None:
 
 
 def test_auxiliary_state_children_are_its_tensors() -> None:
-    """The leaves are the tensors, in the order the state holds them."""
+    """The leaves are the stored tensors in order without eagerly expanding slabs."""
     state = _run(_velocity()).auxiliary_state
     leaves = pytree.tree_leaves(state)
     assert len(leaves) == len(state) > 0
-    assert all(a is b for a, b in zip(leaves, state.values()))
+    assert all(a is b for a, b in zip(leaves, state._tensors.values(), strict=True))
+    assert not state._expanded_cache
 
 
 def test_auxiliary_state_round_trip_preserves_every_recorded_parameter() -> None:
@@ -333,7 +358,9 @@ def test_auxiliary_state_torch_save_round_trip_still_works() -> None:
     assert loaded.names == state.names
     assert loaded.format_version == state.format_version
     assert loaded.compatible_with(state)
-    assert all(torch.equal(a, b) for a, b in zip(loaded.values(), state.values()))
+    assert all(
+        torch.equal(a, b) for a, b in zip(loaded.values(), state.values(), strict=True)
+    )
 
 
 def test_auxiliary_state_unflatten_rejects_a_wrong_number_of_tensors() -> None:
@@ -373,7 +400,7 @@ def test_importing_deepwave_emits_no_warning() -> None:
 
     The supported PyTorch registration API should not warn during import.
     """
-    result = subprocess.run(  # noqa: S603 - current interpreter, fixed code
+    result = subprocess.run(
         [
             sys.executable,
             "-c",

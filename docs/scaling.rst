@@ -16,28 +16,30 @@ instead of arithmetic projections, and points at
 The four levers, composed
 --------------------------
 
-- **DDP shot-splitting.** :class:`torch.nn.parallel.DistributedDataParallel`
-  divides the shots between the two GPUs of the machine measured below,
-  halving every per-GPU term
-  below.
-- **Shot batching.** Within a rank's shots, propagate a smaller group at a
-  time and accumulate the gradient over groups (as in :doc:`example_rtm`),
-  scaling the per-call cost down further.
-- **``storage_mode``/``storage_compression``.** Offload the sampled
-  wavefield history kept for the model gradient to host memory
-  (``storage_mode="cpu"``) and/or compress it. Compression is lossy in the
-  model gradient; see :func:`deepwave.scalar` for what it costs.
-- **``checkpoint_segments``.** Every propagator takes this argument: it
-  splits the time axis into that many segments and checkpoints all but the
-  last, bounding backward-pass memory to roughly one segment's history plus
-  the segment auxiliary states instead of the whole trace's history, at the
-  cost of one extra forward pass per checkpointed segment. It is shorthand
-  for a :func:`deepwave.checkpointing.run_segments` call, which spells the
-  same thing as ``n_segments=`` plus a separate boolean ``checkpoint=True``.
-  The two names are not interchangeable: ``checkpoint_segments`` is a segment
-  *count* on a propagator, ``checkpoint`` is a *boolean* on the driver. This
-  page says ``checkpoint_segments`` throughout, and ``n_segments`` only where
-  it means the driver's argument.
+- **Multi-GPU shot-splitting.** Use :func:`deepwave.survey` with
+  ``devices="auto"`` for one-line single-process multi-GPU execution (with
+  optional ``max_shots_per_batch=`` microbatching), or
+  :class:`torch.nn.parallel.DistributedDataParallel` for multi-process runs.
+  Splitting shots across two GPUs halves every per-GPU term below.
+- **Shot batching.** Within each GPU's shots, propagate smaller groups at a
+  time (either via ``deepwave.survey(..., max_shots_per_batch=...)`` or a
+  manual accumulation loop as in :doc:`example_rtm`).
+- **``storage`` / ``storage_mode`` / ``storage_compression``.** Offload the
+  sampled wavefield history to host memory (``storage_mode="cpu"``) or disk
+  (``storage_mode="disk"``), store forward snapshots in half-precision
+  ``bfloat16`` (``storage=deepwave.Storage(mode="device", dtype=torch.bfloat16)``,
+  halving FP32 storage footprint and quartering FP64 with ~0.1–0.4% typical
+  gradient change and zero FP32 decompression spike), or apply lossy 8-bit
+  block compression (``storage_compression=True``). Both ``bfloat16`` and 8-bit
+  compression compose with ``"device"``, ``"cpu"``, and ``"disk"`` modes.
+- **Checkpointing (``checkpoint_segments`` or Revolve).** Pass
+  ``checkpoint_segments=k`` on any propagator to split the time axis into ``k``
+  uniformly checkpointed segments (bounding backward history to ~1/k at the
+  cost of one extra forward pass), or use :func:`deepwave.checkpointing.revolve`
+  (or ``run_segments(..., schedule="revolve", max_checkpoints=c)``) for optimal
+  Griewank–Walther binomial checkpointing when ``k`` is large. Note that
+  ``checkpoint_segments`` on a propagator is a segment *count*, while
+  ``run_segments`` takes ``n_segments`` plus ``checkpoint=True``.
 
 Each lever is independently useful, but they compose: DDP and shot batching
 shrink the *shot* dimension a call sees, ``checkpoint_segments`` shrinks the

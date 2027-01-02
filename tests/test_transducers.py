@@ -111,23 +111,68 @@ def test_line_element_negative_length_raises() -> None:
         td.line_element(centre, direction, length=-5.0, dtype=torch.float64)
 
 
-def test_element_builders_thread_centre_device() -> None:
-    """Element builders place their tensors on the centre argument's device.
-
-    On a CPU-only box this at least confirms the device is threaded through
-    (no hard-coded CPU construction that would mismatch a CUDA centre); on the
-    maintainer's GPU it exercises the CUDA path.
-    """
-    dev = torch.device("cpu")
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"]
+    + (
+        [pytest.param("cuda", marks=pytest.mark.gpu)]
+        if torch.cuda.is_available()
+        else []
+    ),
+)
+def test_element_builders_thread_centre_device(device: str) -> None:
+    """Element builders place their tensors on the centre argument's device."""
+    dev = torch.device(device)
     centre2 = torch.tensor([5.0, 5.0], dtype=torch.float64, device=dev)
     loc, wts = td.line_element(
-        centre2, torch.tensor([1.0, 0.0]), length=6.0, dtype=torch.float64
+        centre2, torch.tensor([1.0, 0.0], device=dev), length=6.0, dtype=torch.float64
     )
-    assert loc.device == dev
-    assert wts.device == dev
+    assert loc.device.type == dev.type
+    assert wts.device.type == dev.type
     loc_a, wts_a = td.arc_element(centre2, 8.0, (-0.5, 0.5), dtype=torch.float64)
-    assert loc_a.device == dev
-    assert wts_a.device == dev
+    assert loc_a.device.type == dev.type
+    assert wts_a.device.type == dev.type
+
+    centre3 = torch.tensor([10.0, 10.0, 10.0], dtype=torch.float64, device=dev)
+    loc_d, wts_d = td.disc_element(
+        centre3,
+        radius=4.0,
+        normal=torch.tensor([1.0, 0.0, 0.0], device=dev),
+        spacing=2.0,
+        dtype=torch.float64,
+    )
+    assert loc_d.device.type == dev.type
+    assert wts_d.device.type == dev.type
+    loc_b, wts_b = td.bowl_element(
+        centre3,
+        radius=20.0,
+        diameter=8.0,
+        focus=torch.tensor([30.0, 10.0, 10.0], device=dev),
+        spacing=2.0,
+        dtype=torch.float64,
+    )
+    assert loc_b.device.type == dev.type
+    assert wts_b.device.type == dev.type
+
+
+def test_small_aperture_disc_and_bowl_remain_symmetric() -> None:
+    """Small-aperture disc_element and bowl_element keep weighted centroid on axis."""
+    centre = torch.tensor([10.0, 10.0, 10.0], dtype=torch.float64)
+    normal = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64)
+    # Tight ring spacing where naive int(2*pi*r/spacing) could produce 1 or 2 points.
+    loc_d, wts_d = td.disc_element(
+        centre, radius=1.2, normal=normal, spacing=4.0, dtype=torch.float64
+    )
+    centroid_d = (loc_d * wts_d.unsqueeze(-1)).sum(dim=0) / wts_d.sum()
+    assert torch.allclose(centroid_d, centre, atol=1e-12)
+
+    focus = torch.tensor([30.0, 10.0, 10.0], dtype=torch.float64)
+    loc_b, wts_b = td.bowl_element(
+        centre, radius=20.0, diameter=2.4, focus=focus, spacing=4.0, dtype=torch.float64
+    )
+    centroid_b = (loc_b * wts_b.unsqueeze(-1)).sum(dim=0) / wts_b.sum()
+    # Lateral (y, z) centroid must stay strictly centred on axis (10.0, 10.0).
+    assert torch.allclose(centroid_b[1:], centre[1:], atol=1e-12)
 
 
 def test_disc_element_in_plane_and_within_radius() -> None:
@@ -854,3 +899,46 @@ def test_focus_and_delays_must_be_finite(value):
         td.delays_to_focus(locations * value, [3.0, 2.0], 1.0)
     with pytest.raises(ValueError, match="finite"):
         td.apply_delays(torch.ones(8), torch.tensor([value]), 0.1)
+
+
+def test_apply_delays_extreme_float32_phase_and_higher_order_grad() -> None:
+    """Extreme delay/dt ratios in float32 stay finite with finite 1st/2nd grads."""
+    w32 = torch.randn(32, dtype=torch.float32)
+    # 1. Extreme phase ratio (delay/dt = 1e40): forward and 1st grad stay finite
+    #    (2nd grad scales as 1/dt^2 = 1e60 > float32.max, so test 2nd grad below).
+    d32_ext = torch.tensor([1e10], dtype=torch.float32, requires_grad=True)
+    out32_ext = td.apply_delays(w32, d32_ext, 1e-30)
+    assert torch.isfinite(out32_ext).all()
+    (g1_ext,) = torch.autograd.grad(out32_ext.pow(2).sum(), d32_ext)
+    assert torch.isfinite(g1_ext).all()
+
+    # 2. Large phase ratio (delay/dt = 1e20 >> 2^24) with representable 1/dt^2:
+    #    forward, 1st, and 2nd gradients all stay finite in float32.
+    d32 = torch.tensor([1e10], dtype=torch.float32, requires_grad=True)
+    out32 = td.apply_delays(w32, d32, 1e-10)
+    assert torch.isfinite(out32).all()
+    (g1,) = torch.autograd.grad(out32.pow(2).sum(), d32, create_graph=True)
+    assert torch.isfinite(g1).all()
+    (g2,) = torch.autograd.grad(g1.sum(), d32)
+    assert torch.isfinite(g2).all()
+
+    # 3. Exact parity against float64 reference at a large integer-cycle shift.
+    d_exact = torch.tensor([1e7 * 0.001 + 0.00025], dtype=torch.float32)
+    out_shift = td.apply_delays(w32, d_exact, 0.001)
+    out_ref = td.apply_delays(w32.double(), d_exact.double(), 0.001).float()
+    assert torch.allclose(out_shift, out_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_disc_and_bowl_huge_area_cap_and_blackman_nonnegative() -> None:
+    """Oversized disc/bowl tessellations fail fast and Blackman weights >= 0."""
+    with pytest.raises(DeepwaveValueError, match=r"maximum|points|radius"):
+        td.disc_element([0.0, 0.0, 0.0], 2000.0, [1.0, 0.0, 0.0], spacing=1.0)
+    with pytest.raises(DeepwaveValueError, match=r"maximum|points|radius"):
+        td.bowl_element(
+            [0.0, 0.0, 0.0], 5000.0, 4000.0, [5000.0, 0.0, 0.0], spacing=1.0
+        )
+
+    for dtype in (torch.float32, torch.float64):
+        for n in (3, 7, 16, 65, 257):
+            w = td.window_weights(n, "blackman", dtype=dtype)
+            assert float(w.min().item()) >= 0.0, (dtype, n, w.min().item())

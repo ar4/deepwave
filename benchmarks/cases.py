@@ -5,7 +5,7 @@ axis space. `cases.py` only defines *what* to run; `models.py` turns a `Case`
 into actual tensors/kwargs, and `harness.py` times it.
 
 Axes:
-    propagator: all nine retained families
+    propagator: all ten propagator families
     ndim:       1, 2, 3
     accuracy:   2, 4, 8   (finite-difference order)
     dtype:      "float32", "float64"
@@ -41,12 +41,14 @@ PROPAGATORS = (
     "elastic_vti",
     "acoustic_vti",
     "viscoacoustic",
+    "viscoelastic",
 )
 NDIMS = (1, 2, 3)
 ACCURACIES = (2, 4, 8)
 DTYPES = ("float32", "float64")
 MODES = ("forward", "forward_backward")
 STORAGE_MODES = ("device", "cpu", "disk", "none")
+STORAGE_DTYPES = (None, "bfloat16")
 # Mirrors the `Literal["compiled", "eager", "torch_compile"]` accepted by
 # every propagator's own `backend=` kwarg (e.g. `deepwave.scalar`).
 BACKENDS = ("compiled", "eager", "torch_compile")
@@ -84,6 +86,7 @@ SIZE_OVERRIDES: dict[tuple[str, str, int], tuple[int, int]] = {
             "elastic_vti",
             "acoustic_vti",
             "viscoacoustic",
+            "viscoelastic",
         )
     },
 }
@@ -136,6 +139,7 @@ class Case:
     tier: str = "micro"
     storage_mode: str = "device"
     storage_compression: bool = False
+    storage_dtype: str | None = None
     n_shots: int = 1
     device: str = "cpu"
     shape: tuple[int, ...] | None = None
@@ -166,9 +170,14 @@ class Case:
             raise TypeError(
                 f"storage_compression must be a bool, got {self.storage_compression!r}"
             )
+        if self.storage_dtype not in STORAGE_DTYPES:
+            raise ValueError(f"Unknown storage_dtype {self.storage_dtype!r}")
         if self.device not in DEVICES:
             raise ValueError(f"Unknown device {self.device!r}")
-        if self.propagator in ("elastic_vti", "acoustic_vti") and self.ndim == 1:
+        if (
+            self.propagator in ("elastic_vti", "acoustic_vti", "viscoelastic")
+            and self.ndim == 1
+        ):
             raise ValueError(f"{self.propagator} requires ndim >= 2")
         if self.n_shots < 1:
             raise ValueError(f"n_shots must be >= 1, got {self.n_shots!r}")
@@ -197,6 +206,8 @@ class Case:
             base += f"_sm-{self.storage_mode}"
         if self.storage_compression:
             base += "_comp"
+        if self.storage_dtype is not None:
+            base += f"_sd-{self.storage_dtype}"
         if self.device != "cpu":
             base += f"_{self.device}"
         if self.backend != "compiled":
@@ -274,7 +285,9 @@ def _all_axis_cases(tier: str) -> list[Case]:
         )
         for propagator in PROPAGATORS
         for ndim in NDIMS
-        if not (propagator in ("elastic_vti", "acoustic_vti") and ndim == 1)
+        if not (
+            propagator in ("elastic_vti", "acoustic_vti", "viscoelastic") and ndim == 1
+        )
         for accuracy in ACCURACIES
         for dtype in DTYPES
         for mode in MODES

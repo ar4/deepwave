@@ -43,7 +43,8 @@ def test_statement_gate_is_independent_of_branch_percentage(
                     "num_branches": 100,
                 }
             }
-        )
+        ),
+        encoding="utf-8",
     )
     if passes:
         module.check_report(report)

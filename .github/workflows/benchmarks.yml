@@ -21,6 +21,9 @@ on:
     types: [labeled]
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -59,10 +62,11 @@ jobs:
         # --all excludes CI_MEMORY_EXCLUDED_CASES by default (see
         # benchmarks/cases.py): 4 of the full cross product's meso-tier
         # cases exceed this runner's 16 GB RAM.
-        run: >
-          python benchmarks/run.py --tier meso --all --label candidate
-          --threads "$(nproc)"
-          | tee benchmark_output.txt
+        run: |
+          set -o pipefail
+          python benchmarks/run.py --tier meso --all --label candidate \
+            --threads "$(nproc)" \
+            | tee benchmark_output.txt
 
       - name: Write job summary
         run: |

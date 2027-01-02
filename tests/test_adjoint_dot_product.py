@@ -26,9 +26,12 @@ the identity by many orders of magnitude; a correct one holds it at ~1e-15.
 
 The tolerance is ``1e-10`` relative in float64 (the measured residual is
 ~1e-15; the margin absorbs the compiled backend's ``-Ofast`` reordering). The
-grids are deliberately small: 2-D ``24x24`` with ``nt=30`` and one 3-D ``14^3``
+grids are deliberately sized: 2-D ``24x24`` with ``nt=30`` and one 3-D ``14^3``
 case per propagator family, plus a reflecting (zero-PML top face) variant for
-the propagators that support first-class faces.
+the propagators that support first-class faces. Do not shrink ``nt`` or the
+grid dimensions: waves must propagate from the source through the interior,
+into every absorbing/reflecting boundary, and back to the receivers so that
+``<F s, r>`` is non-trivial and every boundary/PML adjoint term contributes.
 
 There is no pre-existing formal dot-product test in the suite (searched for
 ``adjoint``/``dot-product``/``<F s``); the closest existing coverage is
@@ -40,6 +43,7 @@ forward, whereas this compares it against the forward's exact transpose.
 """
 
 import hashlib
+import warnings
 
 import pytest
 import torch
@@ -61,6 +65,10 @@ from deepwave.scalar_born import scalar_born_output_names, scalar_born_wavefield
 from deepwave.viscoacoustic import (
     viscoacoustic_output_names,
     viscoacoustic_wavefield_names,
+)
+from deepwave.viscoelastic import (
+    viscoelastic_output_names,
+    viscoelastic_wavefield_names,
 )
 from deepwave.wavelets import ricker
 
@@ -89,6 +97,7 @@ _REC_NAME = {
     "viscoacoustic": "receiver_amplitudes_p",
     "elastic": "receiver_amplitudes_p",
     "elastic_vti": "receiver_amplitudes_p",
+    "viscoelastic": "receiver_amplitudes_p",
     # acoustic_vti has no combined pressure channel (task 7.H); use the
     # (always-present) x velocity receiver instead.
     "acoustic_vti": "receiver_amplitudes_x",
@@ -102,6 +111,7 @@ _OUTPUT_NAMES = {
     "viscoacoustic": viscoacoustic_output_names,
     "elastic": elastic_output_names,
     "elastic_vti": elastic_vti_output_names,
+    "viscoelastic": viscoelastic_output_names,
     "acoustic_vti": acoustic_vti_output_names,
     "scalar_born": scalar_born_output_names,
     "acoustic_born": acoustic_born_output_names,
@@ -113,6 +123,7 @@ _WAVEFIELD_NAMES = {
     "viscoacoustic": viscoacoustic_wavefield_names,
     "elastic": elastic_wavefield_names,
     "elastic_vti": elastic_wavefield_names,
+    "viscoelastic": viscoelastic_wavefield_names,
     "acoustic_vti": acoustic_vti_wavefield_names,
     "scalar_born": scalar_born_wavefield_names,
 }
@@ -120,6 +131,8 @@ _WAVEFIELD_NAMES = {
 
 def _grid(ndim: int) -> dict:
     """Small, stable simulation grid parameters for the given dimensionality."""
+    if ndim == 1:
+        return {"n": 24, "nt": 30, "dt": 0.0006, "acc": 4}
     if ndim == 2:
         return {"n": 24, "nt": 30, "dt": 0.0006, "acc": 4}
     return {"n": 14, "nt": 16, "dt": 0.0005, "acc": 2}
@@ -146,6 +159,8 @@ def _media(ndim: int, n: int) -> dict:
         "v": v,
         "rho": rho,
         "q": q,
+        "q_k": q,
+        "q_s": q * 0.75,
         "lamb": lamb,
         "mu": mu,
         "buoyancy": buoyancy,
@@ -158,8 +173,14 @@ def _media(ndim: int, n: int) -> dict:
 
 
 def _survey(ndim: int, n: int, nt: int, dt: float) -> tuple:
-    """A single central source and a line of near-surface receivers."""
-    src = ricker(FREQ, nt, dt, 1.5 / FREQ).to(DTYPE).reshape(1, 1, -1)
+    """A single central source and a line of near-surface receivers.
+
+    Place the Ricker peak cleanly inside the simulated window ``[0, nt * dt]``
+    (using ``min(1.5 / FREQ, 0.35 * nt * dt)``) so Born background wavefields
+    are O(1) rather than truncated to the tiny Gaussian tail.
+    """
+    peak_time = min(1.5 / FREQ, 0.35 * nt * dt)
+    src = ricker(FREQ, nt, dt, peak_time).to(DTYPE).reshape(1, 1, -1)
     src_loc = torch.tensor([[[n // 2] * ndim]], dtype=torch.long)
     nrec = 6
     rec_loc = torch.zeros(1, nrec, ndim, dtype=torch.long)
@@ -251,7 +272,7 @@ def _build_forward(
     # resolve the keyword from the spec rather than assuming a spelling.
     if deepwave.spec(prop).has_bg_receivers:
         rec_kw = {f"sc_{k}": v for k, v in rec_kw.items()}
-    if prop in ("viscoacoustic",):
+    if prop in ("viscoacoustic", "viscoelastic"):
         common["q_freq"] = FREQ
 
     def positional(scatter_overrides):
@@ -274,6 +295,8 @@ def _build_forward(
             return (m["v"], m["rho"], m["q"], DX)
         if prop in ("elastic", "elastic_born"):
             return (m["lamb"], m["mu"], m["buoyancy"], DX)
+        if prop == "viscoelastic":
+            return (m["lamb"], m["mu"], m["buoyancy"], m["q_k"], m["q_s"], DX)
         if prop == "acoustic_vti":
             return (m["c11"], m["c13"], m["c33"], m["buoyancy"], DX)
         if prop in ("elastic_vti",):
@@ -329,6 +352,7 @@ def _build_forward(
             # No source: the receiver output is then purely linear in the
             # initial wavefield ``x``.
             kwargs["nt"] = nt
+            kwargs["origin"] = [0] * ndim
             wf_name = _WAVEFIELD_NAMES[prop](ndim)[0]
             kwargs[wf_name] = x
         else:
@@ -343,7 +367,10 @@ def _build_forward(
         if prop == "elastic_born":
             kwargs.update(elastic_born_sc)
         kwargs.update(scatter_kwargs(scatter))
-        return pfunc(*positional(scatter), **kwargs)[rec_idx]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            return pfunc(*positional(scatter), **kwargs)[rec_idx]
 
     # Discover the shape of ``x``.
     if kind == "source":
@@ -353,7 +380,10 @@ def _build_forward(
         probe_kwargs.update(rec_kw)
         probe_kwargs.update(src_kw)
         probe_kwargs.update(scatter_kwargs(scat_fixed))
-        probe = pfunc(*positional(scat_fixed), **probe_kwargs)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            probe = pfunc(*positional(scat_fixed), **probe_kwargs)
         x_shape = tuple(probe[0].shape)
     else:
         x_shape = (n,) * ndim
@@ -407,16 +437,26 @@ _CASES = [
     _case("viscoacoustic", "source", 2, "pml"),
     _case("elastic", "source", 2, "pml"),
     _case("elastic_vti", "source", 2, "pml"),
+    _case("viscoelastic", "source", 2, "pml"),
     _case("acoustic_vti", "source", 2, "pml"),
     _case("scalar_born", "source", 2, "pml"),
     _case("acoustic_born", "source", 2, "pml"),
     _case("elastic_born", "source", 2, "pml"),
+    # source amplitudes, 1-D PML for all 1-D-capable propagators
+    _case("scalar", "source", 1, "pml"),
+    _case("scalar_born", "source", 1, "pml"),
+    _case("acoustic", "source", 1, "pml"),
+    _case("acoustic_born", "source", 1, "pml"),
+    _case("viscoacoustic", "source", 1, "pml"),
+    _case("elastic", "source", 1, "pml"),
+    _case("elastic_born", "source", 1, "pml"),
     # source amplitudes, one 3-D case per family
     _case("scalar", "source", 3, "pml"),
     _case("acoustic", "source", 3, "pml"),
     _case("viscoacoustic", "source", 3, "pml"),
     _case("elastic", "source", 3, "pml"),
     _case("elastic_vti", "source", 3, "pml"),
+    _case("viscoelastic", "source", 3, "pml"),
     _case("acoustic_vti", "source", 3, "pml"),
     _case("scalar_born", "source", 3, "pml"),
     _case("acoustic_born", "source", 3, "pml"),
@@ -427,6 +467,7 @@ _CASES = [
     _case("viscoacoustic", "wavefield", 2, "pml"),
     _case("elastic", "wavefield", 2, "pml"),
     _case("elastic_vti", "wavefield", 2, "pml"),
+    _case("viscoelastic", "wavefield", 2, "pml"),
     _case("acoustic_vti", "wavefield", 2, "pml"),
     _case("scalar_born", "wavefield", 2, "pml"),
     # Born scattering models, 2-D PML
@@ -450,6 +491,7 @@ _CASES = [
     _case("scalar", "source", 2, "free_bc"),
     _case("acoustic", "source", 2, "free_bc"),
     _case("elastic", "source", 2, "rigid_bc"),
+    _case("viscoelastic", "source", 2, "rigid_bc"),
     _case("scalar_born", "scatter", 2, "free_bc"),
     # viscoacoustic's free surface (unlike the propagators above) also
     # exercises an SLS memory-variable ("r") guard-ring image fill that is a
@@ -468,6 +510,7 @@ _CASES = [
     # Multiaxial PML (mpml_fraction > 0), elastic-only, 2-D (it requires at
     # least two spatial dimensions).
     _case("elastic", "source", 2, "pml", mpml_fraction=0.15),
+    _case("viscoelastic", "source", 2, "pml", mpml_fraction=0.15),
     # Source adjoints with storage options accepted. Fixed models need no
     # saved history, so these do not test history reconstruction. The Born
     # model-adjoint tests below exercise actual disk history. On this CPU
@@ -486,7 +529,7 @@ _CASES = [
     [pytest.param(*c, id=_case_id(c)) for c in _CASES],
 )
 def test_adjoint_dot_product(
-    prop, kind, ndim, face, storage_mode, mpml_fraction, backend
+    prop, kind, ndim, face, storage_mode, mpml_fraction, backend, tmp_path
 ) -> None:
     """The backward kernel is the exact transpose of the forward kernel.
 
@@ -503,20 +546,34 @@ def test_adjoint_dot_product(
         # so skip the eager half of the cross product.
         pytest.skip("storage_mode overrides are not supported on the eager backend")
     forward, x_shape = _build_forward(
-        prop, kind, ndim, face, backend, storage_mode, mpml_fraction
+        prop,
+        kind,
+        ndim,
+        face,
+        backend,
+        storage_mode,
+        mpml_fraction,
+        storage_path=str(tmp_path) if storage_mode == "disk" else None,
     )
-    _assert_adjoint(
-        forward,
-        x_shape,
-        # Python's hash(str) is salted per process, so it would change the
-        # random test problem between serial runs and xdist workers.
-        seed=int.from_bytes(
-            hashlib.sha256(
-                _case_id((prop, kind, ndim, face, storage_mode, mpml_fraction)).encode()
-            ).digest()[:4],
-            "big",
-        ),
-    )
+    import warnings
+
+    with warnings.catch_warnings():
+        if prop == "scalar_born":
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        _assert_adjoint(
+            forward,
+            x_shape,
+            # Python's hash(str) is salted per process, so it would change the
+            # random test problem between serial runs and xdist workers.
+            seed=int.from_bytes(
+                hashlib.sha256(
+                    _case_id(
+                        (prop, kind, ndim, face, storage_mode, mpml_fraction)
+                    ).encode()
+                ).digest()[:4],
+                "big",
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -544,3 +601,350 @@ def test_disk_history_model_adjoint(prop, kind, tmp_path) -> None:
         return result
 
     _assert_adjoint(with_history_check, x_shape, seed=20261023)
+
+
+_EXT_DEVICES = ["cpu"] + (
+    [pytest.param("cuda", marks=pytest.mark.gpu)] if torch.cuda.is_available() else []
+)
+
+
+@pytest.mark.parametrize("device", _EXT_DEVICES)
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "acc6_scalar",
+        "acc8_acoustic",
+        "acc8_elastic",
+        "periodic_scalar",
+        "pm_elastic",
+        "step_ratio_gt1_acoustic",
+        "neg_dt_elastic",
+        "multimech_l3_viscoelastic",
+    ],
+)
+def test_adjoint_dot_product_extended_options(device: str, variant: str) -> None:
+    """Exact compiled adjoint dot-product identity across CUDA and extended options.
+
+    Covers high-order stencils (acc=6, 8), periodic BCs, ``surface_method="pm"``,
+    CFL sub-stepping (``step_ratio > 1``), negative ``dt``, and multi-mechanism
+    GSLS (``q_n_mechanisms=3``) on both CPU and CUDA. Uses ``nt=24`` on a
+    ``24x24`` grid so wave energy reaches the receivers cleanly for every option.
+    """
+    dev = torch.device(device)
+    n, nt = 24, 24
+    m = {k: v.to(dev) for k, v in _media(2, n).items()}
+    dt = 0.0006
+    src, src_loc, rec_loc = _survey(2, n, nt, dt)
+    src_loc, rec_loc = src_loc.to(dev), rec_loc.to(dev)
+
+    if variant == "acc6_scalar":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.scalar(
+                m["v"],
+                DX,
+                dt,
+                source_amplitudes=x,
+                source_locations=src_loc,
+                receiver_locations=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=6,
+                backend="compiled",
+            ).receiver_amplitudes
+    elif variant == "acc8_acoustic":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.acoustic(
+                m["v"],
+                m["rho"],
+                DX,
+                dt,
+                source_amplitudes_volume_rate=x,
+                source_locations_volume_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=8,
+                backend="compiled",
+            ).receiver_amplitudes_p
+    elif variant == "acc8_elastic":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.elastic(
+                m["lamb"],
+                m["mu"],
+                m["buoyancy"],
+                DX,
+                dt,
+                source_amplitudes_pressure_rate=x,
+                source_locations_pressure_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=8,
+                backend="compiled",
+            ).receiver_amplitudes_p
+    elif variant == "periodic_scalar":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.scalar(
+                m["v"],
+                DX,
+                dt,
+                source_amplitudes=x,
+                source_locations=src_loc,
+                receiver_locations=rec_loc,
+                boundary=["periodic", "periodic", "pml", "pml"],
+                pml_width=[0, 0, 4, 4],
+                pml_freq=FREQ,
+                accuracy=4,
+                backend="compiled",
+            ).receiver_amplitudes
+    elif variant == "pm_elastic":
+        la, mu, bu = m["lamb"].clone(), m["mu"].clone(), m["buoyancy"].clone()
+        la[:3, :] = mu[:3, :] = bu[:3, :] = 0.0
+        rl_pm = rec_loc.clone()
+        rl_pm[..., 0] = rl_pm[..., 0] + 1
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.elastic(
+                la,
+                mu,
+                bu,
+                DX,
+                dt,
+                source_amplitudes_y=x,
+                source_locations_y=src_loc,
+                receiver_locations_y=rl_pm,
+                pml_width=[0, 4, 4, 4],
+                pml_freq=FREQ,
+                accuracy=4,
+                surface_method="pm",
+                backend="compiled",
+            ).receiver_amplitudes_y
+    elif variant == "step_ratio_gt1_acoustic":
+        dt_sr = 0.004  # forces step_ratio > 1 at dx=5, v~1500
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            out = deepwave.acoustic(
+                m["v"],
+                m["rho"],
+                DX,
+                dt_sr,
+                source_amplitudes_volume_rate=x,
+                source_locations_volume_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=4,
+                backend="compiled",
+            )
+            assert out.info.step_ratio > 1
+            return out.receiver_amplitudes_p
+    elif variant == "neg_dt_elastic":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.elastic(
+                m["lamb"],
+                m["mu"],
+                m["buoyancy"],
+                DX,
+                -dt,
+                source_amplitudes_pressure_rate=x,
+                source_locations_pressure_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=4,
+                backend="compiled",
+            ).receiver_amplitudes_p
+    elif variant == "multimech_l3_viscoelastic":
+
+        def fwd(x: torch.Tensor) -> torch.Tensor:
+            return deepwave.viscoelastic(
+                m["lamb"],
+                m["mu"],
+                m["buoyancy"],
+                m["q_k"],
+                m["q_s"],
+                DX,
+                dt,
+                q_n_mechanisms=3,
+                q_band=(5.0, 50.0),
+                source_amplitudes_pressure_rate=x,
+                source_locations_pressure_rate=src_loc,
+                receiver_locations_p=rec_loc,
+                pml_width=4,
+                pml_freq=FREQ,
+                accuracy=4,
+                backend="compiled",
+            ).receiver_amplitudes_p
+    else:
+        raise AssertionError(variant)
+
+    torch.manual_seed(202612 + len(variant))
+    s = torch.randn(tuple(src.shape), dtype=DTYPE, device=dev)
+    leaf = s.clone().requires_grad_(True)
+    out = fwd(leaf)
+    assert out.abs().max().item() > 0.0
+    r = torch.randn_like(out)
+    loss = (out * r).sum()
+    loss.backward()
+    assert leaf.grad is not None
+    lhs = loss.item()
+    rhs = (s * leaf.grad).sum().item()
+    denom = max(abs(lhs), abs(rhs), 1e-300)
+    assert abs(lhs - rhs) / denom < RTOL, (variant, device, lhs, rhs)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"]
+    + (
+        [pytest.param("cuda", marks=pytest.mark.gpu)]
+        if torch.cuda.is_available()
+        else []
+    ),
+)
+def test_adjoint_dot_product_control_mpml_periodic_and_visco_rmem_nonvacuous(
+    device: str,
+) -> None:
+    """Verify M-PML, periodic wrap, and viscoacoustic free-surface contribute.
+
+    Without a control check, an adjoint test on a small grid could pass even if
+    the wave never reached the M-PML layer or periodic wrap boundary. This pins
+    that each tested mechanism changes the receiver output by > 1% relative and
+    still satisfies the exact dot-product identity ``<F s, r> == <s, F* r>``.
+    """
+    dev = torch.device(device)
+    # 1. M-PML control: elastic source right at PML corner (0, 0) changes final
+    #    PML wavefield & receiver output strongly vs mpml_fraction=0.
+    n, nt, dt = 20, 36, 0.0006
+    m = {k: v.to(dev) for k, v in _media(2, n).items()}
+    torch.manual_seed(9901)
+    s = torch.randn((1, 1, nt), dtype=DTYPE, device=dev)
+    sl = torch.tensor([[[0, 0]]], dtype=torch.long, device=dev)
+    rl = torch.tensor([[[0, 1], [1, 0]]], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        ref0 = deepwave.elastic(
+            m["lamb"],
+            m["mu"],
+            m["buoyancy"],
+            DX,
+            dt,
+            source_amplitudes_pressure_rate=s,
+            source_locations_pressure_rate=sl,
+            receiver_locations_p=rl,
+            pml_width=6,
+            pml_freq=FREQ,
+            mpml_fraction=0.0,
+            backend="compiled",
+        )
+    leaf = s.clone().requires_grad_(True)
+    out_mpml = deepwave.elastic(
+        m["lamb"],
+        m["mu"],
+        m["buoyancy"],
+        DX,
+        dt,
+        source_amplitudes_pressure_rate=leaf,
+        source_locations_pressure_rate=sl,
+        receiver_locations_p=rl,
+        pml_width=6,
+        pml_freq=FREQ,
+        mpml_fraction=0.25,
+        backend="compiled",
+    )
+    assert (
+        out_mpml.sigmayy_0.detach() - ref0.sigmayy_0
+    ).abs().max() / ref0.sigmayy_0.abs().max() > 1e-2
+    r = torch.randn_like(out_mpml.receiver_amplitudes_p)
+    r_wf = torch.randn_like(out_mpml.sigmayy_0)
+    loss = (out_mpml.receiver_amplitudes_p * r).sum() + (
+        out_mpml.sigmayy_0 * r_wf
+    ).sum()
+    loss.backward()
+    assert leaf.grad is not None
+    lhs, rhs = loss.item(), (s * leaf.grad).sum().item()
+    assert abs(lhs - rhs) / max(abs(lhs), abs(rhs), 1e-300) < RTOL
+
+    # 2. Periodic wrap control: scalar source at row 1 wraps to row n-2 within nt=40
+    nt_p = 40
+    s_p = torch.randn((1, 1, nt_p), dtype=DTYPE, device=dev)
+    sl_p = torch.tensor([[[1, 10]]], dtype=torch.long, device=dev)
+    rl_p = torch.tensor([[[n - 2, 10]]], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        ref_pml = deepwave.scalar(
+            m["v"],
+            DX,
+            dt,
+            source_amplitudes=s_p,
+            source_locations=sl_p,
+            receiver_locations=rl_p,
+            pml_width=4,
+            pml_freq=FREQ,
+            backend="compiled",
+        ).receiver_amplitudes
+    leaf_p = s_p.clone().requires_grad_(True)
+    out_per = deepwave.scalar(
+        m["v"],
+        DX,
+        dt,
+        source_amplitudes=leaf_p,
+        source_locations=sl_p,
+        receiver_locations=rl_p,
+        boundary=["periodic", "periodic", "pml", "pml"],
+        pml_width=[0, 0, 4, 4],
+        pml_freq=FREQ,
+        backend="compiled",
+    ).receiver_amplitudes
+    assert (out_per.detach() - ref_pml).abs().max() / out_per.detach().abs().max() > 0.1
+    r_p = torch.randn_like(out_per)
+    loss_p = (out_per * r_p).sum()
+    loss_p.backward()
+    assert leaf_p.grad is not None
+    lhs_p, rhs_p = loss_p.item(), (s_p * leaf_p.grad).sum().item()
+    assert abs(lhs_p - rhs_p) / max(abs(lhs_p), abs(rhs_p), 1e-300) < RTOL
+
+    # 3. Viscoacoustic free-surface (Q=30) control: reflection from free face >10%
+    sl_v = torch.tensor([[[2, 10]]], dtype=torch.long, device=dev)
+    rl_v = torch.tensor([[[1, 10], [3, 10]]], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        ref_va = deepwave.viscoacoustic(
+            m["v"],
+            m["rho"],
+            m["q"],
+            DX,
+            dt,
+            q_freq=FREQ,
+            source_amplitudes_pressure_rate=s,
+            source_locations_pressure_rate=sl_v,
+            receiver_locations_p=rl_v,
+            pml_width=4,
+            pml_freq=FREQ,
+            backend="compiled",
+        ).receiver_amplitudes_p
+    leaf_v = s.clone().requires_grad_(True)
+    out_va = deepwave.viscoacoustic(
+        m["v"],
+        m["rho"],
+        m["q"],
+        DX,
+        dt,
+        q_freq=FREQ,
+        source_amplitudes_pressure_rate=leaf_v,
+        source_locations_pressure_rate=sl_v,
+        receiver_locations_p=rl_v,
+        boundary=["free", "pml", "pml", "pml"],
+        pml_width=[0, 4, 4, 4],
+        pml_freq=FREQ,
+        backend="compiled",
+    ).receiver_amplitudes_p
+    assert (out_va.detach() - ref_va).abs().max() / ref_va.abs().max() > 0.1
+    r_v = torch.randn_like(out_va)
+    loss_v = (out_va * r_v).sum()
+    loss_v.backward()
+    assert leaf_v.grad is not None
+    lhs_v, rhs_v = loss_v.item(), (s * leaf_v.grad).sum().item()
+    assert abs(lhs_v - rhs_v) / max(abs(lhs_v), abs(rhs_v), 1e-300) < RTOL

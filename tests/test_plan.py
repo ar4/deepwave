@@ -20,12 +20,21 @@ from deepwave._exceptions import (
     DeepwaveValueError,
 )
 
+# Shared ``_case()`` fixture intentionally uses dt=0.004 (step_ratio=8) and
+# omits pml_freq so plan() vs run() tests cover CFL and pml_freq inference.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        r"ignore:.*exceeds the .*stable internal time step.*:UserWarning"
+    ),
+    pytest.mark.filterwarnings("ignore::deepwave.PmlFreqInferenceWarning"),
+]
+
 
 def _wavelet(nt=60, dt=0.004, dtype=torch.float32):
     return deepwave.wavelets.ricker(15, nt, dt, 0.06).reshape(1, 1, -1).to(dtype)
 
 
-def _case(name, ndim, dtype=torch.float32, n=None):
+def _case(name, ndim, dtype=torch.float32, n=None, nt=60):
     """Positional arguments and keywords for one propagator at one ndim.
 
     Returns None when the combination is not supported, so a parametrised
@@ -39,9 +48,9 @@ def _case(name, ndim, dtype=torch.float32, n=None):
     q = ones * 50.0
     lamb, mu, buoyancy = ones * 2.25e9, ones * 1e9, ones / 2200.0
     stiffness = ones * 1e10
-    sl = torch.tensor([[[5] * ndim]])
-    rl = torch.tensor([[[10] * ndim]])
-    src = _wavelet(dtype=dtype)
+    sl = torch.tensor([[[min(5, n // 2)] * ndim]])
+    rl = torch.tensor([[[min(10, n - 2)] * ndim]])
+    src = _wavelet(nt=nt, dtype=dtype)
     common = {"grid_spacing": 4.0, "dt": 0.004, "pml_width": 5, "max_vel": 3000.0}
     flat = {
         "source_amplitudes": src,
@@ -83,7 +92,15 @@ def _case(name, ndim, dtype=torch.float32, n=None):
     }
     cases = {
         "scalar": ([v], flat),
-        "scalar_born": ([v], {"dv": torch.zeros_like(v), **flat}),
+        "scalar_born": (
+            [v],
+            {
+                "dv": torch.zeros_like(v),
+                "source_amplitudes": src,
+                "source_locations": sl,
+                "sc_receiver_locations": rl,
+            },
+        ),
         "acoustic": ([v, rho], channel_volume_rate),
         "acoustic_born": ([v, rho], {"dv": torch.zeros_like(v), **born_volume_rate}),
         "acoustic_vti": (
@@ -100,11 +117,12 @@ def _case(name, ndim, dtype=torch.float32, n=None):
             ({**channel_y, "c66": stiffness * 0.25} if ndim == 3 else dict(channel_y)),
         ),
         "viscoacoustic": ([v, rho, q], channel_pressure_rate),
+        "viscoelastic": ([lamb, mu, buoyancy, q, q], channel_y),
     }
     args, kwargs = cases[name]
-    if name == "viscoacoustic":
+    if name in ("viscoacoustic", "viscoelastic"):
         # The frequency Q is specified at; required on these two, refused on
-        # the other nine.
+        # the other eight.
         kwargs = {**kwargs, "q_freq": 25.0}
     return args, {**common, **kwargs}
 
@@ -119,6 +137,7 @@ PROPAGATORS = [
     "elastic_born",
     "elastic_vti",
     "viscoacoustic",
+    "viscoelastic",
 ]
 
 
@@ -150,14 +169,24 @@ def test_plan_info_equals_run_info(name, ndim):
     """plan() and the run must resolve to the same RunInfo, field for field.
 
     This is the whole promise of the pre-flight: it is the run's own
-    resolution, stopped early, not a second implementation of it.
+    resolution, stopped early, not a second implementation of it. Uses a
+    compact ``12^3, nt=16`` grid in 3-D so all 10 propagators check every
+    ``RunInfo`` field (including ``step_ratio=8`` and ``pml_freq`` inference)
+    without running 480 internal steps on ``34^3``.
     """
-    case = _case(name, ndim)
+    case = _case(name, ndim, n=12 if ndim == 3 else None, nt=16 if ndim == 3 else 60)
     if case is None:
         pytest.skip(f"{name} does not support ndim={ndim}")
     args, kwargs = case
     planned = _plan(name, args, kwargs)
-    ran = _call(name, args, kwargs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        ran = _call(name, args, kwargs)
     assert planned.info == ran.info
 
 
@@ -226,7 +255,7 @@ def test_plan_captures_warnings_as_text_rather_than_raising_them():
     # "grid cells per wavelength" is emitted at most once per process, so an
     # earlier test in this process may already have spent its budget. Clearing
     # the cause makes this test independent of the order it runs in.
-    deepwave._common._warned_once_causes.discard("points_per_wavelength")
+    deepwave._engine._warned_once_causes.discard("points_per_wavelength")
     slow = torch.ones(40, 40) * 100.0
     _, kwargs = _case("scalar", 2)
     kwargs = dict(kwargs, grid_spacing=40.0, max_vel=None)
@@ -239,7 +268,7 @@ def test_plan_captures_warnings_as_text_rather_than_raising_them():
 
 def test_plan_does_not_change_process_warning_filters():
     """A plan collects its own messages while unrelated warnings keep their policy."""
-    deepwave._common._warned_once_causes.discard("points_per_wavelength")
+    deepwave._engine._warned_once_causes.discard("points_per_wavelength")
     slow = torch.ones(40, 40) * 100.0
     _, kwargs = _case("scalar", 2)
     kwargs = dict(kwargs, grid_spacing=40.0, max_vel=None)
@@ -270,9 +299,9 @@ def test_plan_allocates_no_wavefield_history(monkeypatch):
     calls = []
     original = deepwave._storage.StorageManager.allocate
 
-    def spy(self, requires_grad):
+    def spy(self, requires_grad, *args, **kwargs):
         calls.append(requires_grad)
-        return original(self, requires_grad)
+        return original(self, requires_grad, *args, **kwargs)
 
     monkeypatch.setattr(deepwave._storage.StorageManager, "allocate", spy)
     args, kwargs = _case("scalar", 2)
@@ -281,7 +310,14 @@ def test_plan_allocates_no_wavefield_history(monkeypatch):
     assert calls == []
     # The same call, actually run, does allocate -- so the assertion above is
     # not vacuously true of this configuration.
-    _call("scalar", args, kwargs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        _call("scalar", args, kwargs)
     assert calls
 
 
@@ -355,10 +391,23 @@ def test_plan_raises_the_same_error_the_call_would(extra, match):
     """Every argument-validity error must surface from plan(), identically."""
     args, kwargs = _case("scalar", 2)
     args[0].requires_grad_(True)
-    with pytest.raises(Exception, match=match) as planned_error:
-        _plan("scalar", args, kwargs, **extra)
-    with pytest.raises(Exception, match=match) as run_error:
-        _call("scalar", args, kwargs, **extra)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*writing to the default directory.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        warnings.filterwarnings("ignore", category=deepwave.DeepwaveFutureWarning)
+        with pytest.raises(Exception, match=match) as planned_error:
+            _plan("scalar", args, kwargs, **extra)
+        with pytest.raises(Exception, match=match) as run_error:
+            _call("scalar", args, kwargs, **extra)
     assert type(planned_error.value) is type(run_error.value)
     assert str(planned_error.value) == str(run_error.value)
 
@@ -375,6 +424,7 @@ def test_plan_raises_the_same_error_the_call_would(extra, match):
         "elastic_born",
         "elastic_vti",
         "viscoacoustic",
+        "viscoelastic",
     ],
 )
 @pytest.mark.parametrize(
@@ -390,17 +440,29 @@ def test_plan_matches_the_backend_rejection_on_every_propagator(propagator, extr
     """All nine retained propagators must match the run's rejection."""
     args, kwargs = _case(propagator, 2)
     args[0].requires_grad_(True)
-    with pytest.raises(RuntimeError, match="not supported") as planned_error:
-        _plan(propagator, args, kwargs, **extra)
-    with pytest.raises(RuntimeError, match="not supported") as run_error:
-        _call(propagator, args, kwargs, **extra)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*writing to the default directory.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        with pytest.raises(RuntimeError, match="not supported") as planned_error:
+            _plan(propagator, args, kwargs, **extra)
+        with pytest.raises(RuntimeError, match="not supported") as run_error:
+            _call(propagator, args, kwargs, **extra)
     assert type(planned_error.value) is type(run_error.value)
     assert str(planned_error.value) == str(run_error.value)
 
 
 def test_plan_does_not_consume_once_per_process_warnings(tmp_path):
     """A plan must not spend the warning budget the real call needs."""
-    from deepwave._common import _warned_once_causes
+    from deepwave._engine import _warned_once_causes
 
     _warned_once_causes.discard("storage_default_disk_path")
     args, kwargs = _case("scalar", 2)
@@ -430,24 +492,26 @@ def test_plan_memory_has_every_documented_key():
 
 
 def test_plan_memory_uses_the_runs_own_padded_shape():
-    """The run-shaped estimate is exact where the parametric one approximates.
-
-    ``acoustic`` is staggered, so it really pads one cell less on the far side
-    of each axis; the parametric estimate documents that it does not model
-    that, and the plan, reading the padded model itself, does.
-    """
+    """The run-shaped estimate reflects live survey_pad cropping cleanly."""
     args, kwargs = _case("acoustic", 2)
     planned = _plan("acoustic", args, kwargs)
     parametric = deepwave.estimate_memory(
         "acoustic", model_shape=(40, 40), nt=60, n_shots=1, pml_width=5
     )
-    assert planned.memory["padded_model_shape"] != parametric["padded_model_shape"]
+    # Without survey cropping, parametric estimate_memory now matches the
+    # staggered padded shape exactly (accuracy - 1 FD pad + PML).
+    assert planned.memory["padded_model_shape"] == parametric["padded_model_shape"]
+    # With survey_pad cropping, plan() reflects the smaller cropped domain.
+    cropped = _plan("acoustic", args, {**kwargs, "survey_pad": 2})
     assert all(
         a <= b
         for a, b in zip(
-            planned.memory["padded_model_shape"], parametric["padded_model_shape"]
+            cropped.memory["padded_model_shape"],
+            parametric["padded_model_shape"],
+            strict=True,
         )
     )
+    assert cropped.memory["padded_model_shape"] != parametric["padded_model_shape"]
 
 
 # ---------------------------------------------------------------------------
@@ -561,11 +625,11 @@ def test_estimate_memory_boundary_term_stays_below_the_real_state():
     k = 30
     est = deepwave.estimate_memory(**base, n_segments=k)
     padded = est["padded_model_elements"]
-    n_fields = est["forward_wavefields_bytes"] // (2 * padded * 4)
+    n_fields = len(deepwave._engine.propagator_spec("scalar").wavefield_names(3))
     naive = k * n_fields * 2 * padded * 4
     assert 0 < est["auxiliary_state_bytes"] < naive
-    # Sized field by field: two whole physical wavefields plus six slabs at
-    # 48/140 of the pml view, against eight whole padded grids.
+    # Sized field by field: two whole physical wavefields plus six compact
+    # C-PML slabs against eight whole padded grids.
     assert est["auxiliary_state_bytes"] < 0.5 * naive
 
 
@@ -619,6 +683,7 @@ def test_plan_costs_checkpoint_segments():
 def test_checkpoint_segments_matches_run_segments(n_segments):
     """The keyword is exactly the run_segments call it saves you writing."""
     args, kwargs = _case("scalar", 2, dtype=torch.float64)
+    kwargs["pml_freq"] = 15.0
     v = args[0].clone().requires_grad_(True)
 
     direct = deepwave.checkpointing.run_segments(
@@ -632,6 +697,7 @@ def test_checkpoint_segments_matches_run_segments(n_segments):
         source_locations=kwargs["source_locations"],
         receiver_locations=kwargs["receiver_locations"],
         pml_width=kwargs["pml_width"],
+        pml_freq=kwargs["pml_freq"],
         max_vel=kwargs["max_vel"],
     )
     direct.receiver_amplitudes.pow(2).sum().backward()
@@ -661,6 +727,7 @@ def test_checkpoint_segments_output_is_indistinguishable():
 def test_checkpoint_segments_gradient_matches_an_unsegmented_run():
     """Segmenting costs summation order, not accuracy."""
     args, kwargs = _case("scalar", 2, dtype=torch.float64)
+    kwargs["pml_freq"] = 15.0
     v = args[0].clone().requires_grad_(True)
     _call("scalar", [v], kwargs).receiver_amplitudes.pow(2).sum().backward()
     whole = v.grad.clone()
@@ -824,6 +891,8 @@ def test_checkpoint_segments_rejects_what_it_cannot_express(extra, named, altern
 def test_checkpoint_segments_supports_the_storage_arguments(tmp_path):
     """The storage policy reaches every segment, and changes no number."""
     args, kwargs = _case("scalar", 2, dtype=torch.float64)
+    kwargs["pml_freq"] = 15.0
+    kwargs["dt"] = 0.002
     v = args[0].clone().requires_grad_(True)
     device_run = _call("scalar", [v], kwargs, checkpoint_segments=3)
     device_run.receiver_amplitudes.pow(2).sum().backward()
@@ -849,7 +918,55 @@ def test_checkpoint_segments_on_a_module_matches_the_functional():
         k: v for k, v in kwargs.items() if k not in ("grid_spacing", "dt", "max_vel")
     }
     from_module = module(
-        kwargs["dt"], **rest, max_vel=kwargs["max_vel"], checkpoint_segments=3
+        kwargs["dt"],
+        **rest,
+        max_vel=kwargs["max_vel"],
+        pml_freq=15.0,
+        checkpoint_segments=3,
     )
-    functional = _call("scalar", args, kwargs, checkpoint_segments=3)
+    functional = _call("scalar", args, kwargs, pml_freq=15.0, checkpoint_segments=3)
     assert torch.equal(from_module.receiver_amplitudes, functional.receiver_amplitudes)
+
+
+def test_plan_still_reports_warnings_after_propagator_call() -> None:
+    """``plan()`` reports warnings even after a real run spent the once-budget."""
+    v = torch.full((10, 12), 100.0)
+    sa = torch.randn(1, 1, 8)
+    sl = torch.tensor([[[5, 5]]])
+    rl = torch.tensor([[[3, 4], [7, 8]]])
+    p1 = deepwave.plan(
+        "scalar",
+        v,
+        10.0,
+        0.001,
+        source_amplitudes=sa,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=4,
+        pml_freq=25.0,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        deepwave.scalar(
+            v,
+            10.0,
+            0.001,
+            source_amplitudes=sa,
+            source_locations=sl,
+            receiver_locations=rl,
+            pml_width=4,
+            pml_freq=25.0,
+        )
+    p2 = deepwave.plan(
+        "scalar",
+        v,
+        10.0,
+        0.001,
+        source_amplitudes=sa,
+        source_locations=sl,
+        receiver_locations=rl,
+        pml_width=4,
+        pml_freq=25.0,
+    )
+    assert len(p1.warnings) >= 1
+    assert p2.warnings == p1.warnings

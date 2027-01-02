@@ -22,13 +22,15 @@ import re
 import subprocess
 import sys
 import warnings
-from typing import Any
 
 import pytest
 import torch
 
 import deepwave
 from deepwave import _capabilities
+from deepwave._engine import discretise as _dw_disc
+from deepwave._engine import survey_prep as _dw_sp
+from deepwave._engine import validation as _dw_val
 
 # The tiers as documented in docs/stability.rst. Written out rather than
 # derived from the specs, so that a change of tier has to be a deliberate
@@ -39,6 +41,7 @@ EXPERIMENTAL = (
     "viscoacoustic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 STABLE = ("scalar", "scalar_born", "acoustic", "elastic")
 
@@ -46,9 +49,9 @@ STABLE = ("scalar", "scalar_born", "acoustic", "elastic")
 def _clear(*names: str) -> None:
     """Forgets any once-per-process warning ``names`` may already have spent."""
     for name in names:
-        for cause in list(deepwave._common._warned_once_causes):
+        for cause in list(_dw_val._warned_once_causes):
             if cause.endswith(f":{name}") or f":{name}:" in cause:
-                deepwave._common._warned_once_causes.discard(cause)
+                _dw_val._warned_once_causes.discard(cause)
 
 
 def _run(name: str) -> object:
@@ -86,20 +89,6 @@ def _run_module(name: str) -> object:
     return module_class(*models, grid_spacing, **constructor)(dt, **kwargs)
 
 
-def _pml_freq_migration(
-    records: list[warnings.WarningMessage],
-) -> list[warnings.WarningMessage]:
-    """The ``pml_freq`` migration warnings in ``records``."""
-    return [r for r in records if r.category is deepwave.PmlFreqInferenceWarning]
-
-
-def _forget_pml_freq_migration() -> None:
-    """Forgets every ``pml_freq`` migration warning already spent."""
-    for cause in list(deepwave._common._warned_once_causes):
-        if cause.startswith("pml_freq_migration:"):
-            deepwave._common._warned_once_causes.discard(cause)
-
-
 def _maturity(records: list[warnings.WarningMessage]) -> list[str]:
     """The messages in ``records`` that talk about a maturity tier.
 
@@ -118,9 +107,9 @@ def _maturity(records: list[warnings.WarningMessage]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def test_version_is_0_1_1() -> None:
+def test_version_is_0_2_0() -> None:
     """``deepwave.__version__`` is the version this release ships as."""
-    assert deepwave.__version__ == "0.1.1"
+    assert deepwave.__version__ == "0.2.0"
 
 
 # The exact recipe printed in docs/stability.rst, as a runnable program: it
@@ -152,6 +141,7 @@ def test_version_supports_the_documented_feature_detection_recipe() -> None:
         [sys.executable, "-c", _RECIPE],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     version, is_new, has_output = result.stdout.split()
@@ -174,6 +164,7 @@ def test_feature_detection_recipe_runs_on_v0_0_27() -> None:
         [reference, "-c", "import deepwave; deepwave.__version__"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert absent.returncode != 0
@@ -182,6 +173,7 @@ def test_feature_detection_recipe_runs_on_v0_0_27() -> None:
         [reference, "-c", _RECIPE],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     version, is_new, has_output = result.stdout.split()
@@ -216,304 +208,6 @@ def test_cause_categories_derive_from_the_base(cls: type[Warning]) -> None:
     assert issubclass(cls, deepwave.DeepwaveWarning)
     assert cls.__module__ == "deepwave"
     assert cls.__name__ in deepwave.__all__
-
-
-def test_pml_freq_inference_warning_is_a_migration_warning() -> None:
-    """The narrower category sits under the cause it is an instance of."""
-    assert issubclass(deepwave.PmlFreqInferenceWarning, deepwave.MigrationWarning)
-
-
-@pytest.mark.parametrize("name", EXPERIMENTAL + STABLE)
-@pytest.mark.parametrize("form", ["functional", "module"])
-def test_inferred_pml_freq_warns_exactly_once_per_call(name: str, form: str) -> None:
-    """All nine warn once per call, in both forms, when they infer pml_freq.
-
-    The survey here is six samples long, so the inferred frequency is not the
-    25.0 that Deepwave 0.0.27 used: the numbers differ from that release's and
-    the call must say so. Once, not once per propagator-internal resolution
-    and not once per model: a warning that repeated would be noise, and one
-    that some of the nine omitted would make the migration warning
-    unreliable as a check.
-    """
-    _forget_pml_freq_migration()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        _run(name) if form == "functional" else _run_module(name)
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1, [str(w.message) for w in warned]
-    message = str(warned[0].message)
-    assert "pml_freq was not specified" in message
-    assert "pml_freq=25.0" in message
-
-
-def test_inferred_pml_freq_warning_states_the_value_and_how_it_was_inferred() -> None:
-    """The message carries everything needed to act on it without the docs."""
-    _forget_pml_freq_migration()
-    v = torch.full((30, 30), 1500.0, dtype=torch.float64)
-    amplitudes = deepwave.wavelets.ricker(15.0, 600, 0.004, 0.06)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        deepwave.scalar(
-            v,
-            10.0,
-            0.004,
-            source_amplitudes=amplitudes.to(torch.float64).reshape(1, 1, -1),
-            source_locations=torch.full((1, 1, 2), 15, dtype=torch.long),
-            receiver_locations=torch.full((1, 1, 2), 10, dtype=torch.long),
-            pml_width=5,
-            max_vel=1500.0,
-        )
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1
-    message = str(warned[0].message)
-    # The resolved value, and how this call reached it.
-    assert "resolved to 15 --" in message
-    assert "peak of the source amplitudes' energy spectrum" in message
-    # Both ways out, and the removal release.
-    assert "pml_freq=25.0" in message
-    assert "pml_freq=<your dominant frequency>" in message
-    assert "0.4.0" in message
-    # Its own category, so the filter recipe is in the message being read.
-    assert "deepwave.PmlFreqInferenceWarning" in message
-
-
-def test_pml_freq_of_exactly_25_is_silent() -> None:
-    """A 25 Hz Ricker infers the old frequency and needs no migration warning."""
-    _forget_pml_freq_migration()
-    v = torch.full((30, 30), 1500.0, dtype=torch.float64)
-    amplitudes = deepwave.wavelets.ricker(25.0, 600, 0.004, 0.06)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        out = deepwave.scalar(
-            v,
-            10.0,
-            0.004,
-            source_amplitudes=amplitudes.to(torch.float64).reshape(1, 1, -1),
-            source_locations=torch.full((1, 1, 2), 15, dtype=torch.long),
-            receiver_locations=torch.full((1, 1, 2), 10, dtype=torch.long),
-            pml_width=5,
-            max_vel=1500.0,
-        )
-    assert out.info is not None
-    assert out.info.pml_freq == 25.0
-    assert _pml_freq_migration(record) == []
-
-
-def test_segmented_run_warns_once_for_the_whole_record() -> None:
-    """``run_segments`` resolves pml_freq once, so it warns once, not per segment."""
-    _forget_pml_freq_migration()
-    v = torch.full((30, 30), 1500.0, dtype=torch.float64)
-    amplitudes = (
-        deepwave.wavelets.ricker(15.0, 600, 0.004, 0.06)
-        .to(torch.float64)
-        .reshape(1, 1, -1)
-    )
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        deepwave.checkpointing.run_segments(
-            deepwave.scalar,
-            [v],
-            10.0,
-            0.004,
-            {"source_amplitudes": amplitudes},
-            4,
-            source_locations=torch.full((1, 1, 2), 15, dtype=torch.long),
-            receiver_locations=torch.full((1, 1, 2), 10, dtype=torch.long),
-            pml_width=5,
-            max_vel=1500.0,
-        )
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1, [str(w.message) for w in warned]
-
-
-#: ``(source frequency, expected number of migration warnings)``. 20 Hz and
-#: 35 Hz sit inside the band the warning used to keep quiet (a factor of two
-#: either side of 25.0, i.e. 12.5-50 Hz); 25.0 is the one value that
-#: reproduces Deepwave 0.0.27's fixed default exactly and is therefore silent.
-#: The rule is "not exactly 25.0", not "far from 25.0": a 20 Hz wavelet gives
-#: a different absorbing boundary, and therefore different numbers, from the
-#: release being migrated from, so the call has to say so.
-_QUIET_BAND_CASES = ((20.0, 1), (25.0, 0), (35.0, 1))
-
-#: Time samples in the Ricker records the ``pml_freq`` tests below build. Long
-#: enough that the inference resolves the wavelet's own centre frequency (to
-#: three significant figures, which is what it reports), short enough that all
-#: nine propagators run in a moment on a 10-cell grid.
-_PML_FREQ_TEST_NT = 600
-
-
-def _ricker_arguments(
-    name: str, freq: float, nt: int = _PML_FREQ_TEST_NT
-) -> tuple[tuple[torch.Tensor, ...], dict[str, object]]:
-    """The tiny 2-D call of :func:`_run`, with a ``freq`` Hz Ricker source.
-
-    ``_capabilities``' own survey is six samples long, whose spectral peak is
-    nowhere near 25 Hz; these tests need a source whose inferred frequency is
-    a chosen value instead, so every source-amplitude channel is replaced by
-    the same Ricker wavelet.
-    """
-    models = _capabilities._models(name, 2)
-    kwargs: dict[str, object] = _capabilities._base_kwargs(name, 2, None)
-    kwargs.update(_capabilities._extra_kwargs(name, 2))
-    dt = kwargs["dt"]
-    assert isinstance(dt, float)
-    amplitudes = deepwave.wavelets.ricker(freq, nt, dt, 1.5 / freq)
-    for key, value in list(kwargs.items()):
-        if key.startswith("source_amplitudes"):
-            assert isinstance(value, torch.Tensor)
-            kwargs[key] = (
-                amplitudes.to(value.dtype)
-                .reshape(1, 1, -1)
-                .expand(value.shape[0], value.shape[1], nt)
-                .contiguous()
-            )
-    return models, kwargs
-
-
-def _run_ricker(name: str, freq: float, form: str) -> Any:
-    """Calls propagator ``name`` with a ``freq`` Hz Ricker, from *this* file.
-
-    Called here rather than from a helper module so that the emitted
-    warning's ``filename`` is this test file, which is what makes the
-    attribution assertions below meaningful.
-    """
-    models, kwargs = _ricker_arguments(name, freq)
-    if form == "functional":
-        return getattr(deepwave, name)(*models, **kwargs)
-    grid_spacing = kwargs.pop("grid_spacing")
-    dt = kwargs.pop("dt")
-    constructor = {key: kwargs.pop(key) for key in list(kwargs) if key in _MODEL_KWARGS}
-    module_class = getattr(deepwave, "".join(p.title() for p in name.split("_")))
-    return module_class(*models, grid_spacing, **constructor)(dt, **kwargs)
-
-
-@pytest.mark.parametrize("name", EXPERIMENTAL + STABLE)
-@pytest.mark.parametrize(("freq", "expected"), _QUIET_BAND_CASES)
-@pytest.mark.parametrize("form", ["functional", "module"])
-def test_inferred_pml_freq_warns_unless_it_is_exactly_25(
-    name: str, freq: float, expected: int, form: str
-) -> None:
-    """All nine warn for an inferred value of 20 or 35 Hz, and not for 25.
-
-    Both frequencies are inside the quiet band the warning used to have, so
-    this is the propagator-level statement that the band is gone: every one
-    of the nine, in both call forms, reports an inferred 20 Hz or 35 Hz
-    boundary, because it differs from the 25.0 Deepwave 0.0.27 used. A 25 Hz
-    Ricker resolves to exactly 25.0, reproduces that release, and stays
-    silent -- the warning is about a numerical difference, not about the
-    inference having happened.
-    """
-    _forget_pml_freq_migration()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        out = _run_ricker(name, freq, form)
-    assert out.info.pml_freq == freq
-    warned = _pml_freq_migration(record)
-    assert len(warned) == expected, [str(w.message) for w in warned]
-    for message in (str(w.message) for w in warned):
-        assert f"resolved to {freq:g} --" in message
-        assert "pml_freq=25.0" in message
-
-
-@pytest.mark.parametrize("name", ["scalar", "acoustic", "elastic"])
-@pytest.mark.parametrize("form", ["functional", "module"])
-def test_inferred_pml_freq_warning_names_the_callers_own_line(
-    name: str, form: str
-) -> None:
-    """The warning is attributed to the user's call, not to Deepwave's insides.
-
-    A fixed ``stacklevel`` cannot do this: a propagator function is one frame
-    below the caller and an ``nn.Module`` adds ``torch.nn.Module.__call__``'s
-    frames on top, so the two forms are different depths. Attribution is by
-    the first frame outside Deepwave (and outside PyTorch, whose ``Module``
-    machinery is not the caller either), which is this file in both.
-    """
-    _forget_pml_freq_migration()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        _run_ricker(name, 20.0, form)
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1, [str(w.message) for w in warned]
-    assert warned[0].filename == __file__, warned[0].filename
-
-
-@pytest.mark.parametrize("route", ["checkpoint_segments", "run_segments"])
-def test_segmented_inferred_pml_freq_warning_names_the_callers_own_line(
-    route: str,
-) -> None:
-    """Both ways of segmenting a run attribute the warning to the caller.
-
-    ``checkpoint_segments=`` reaches the segment driver through the engine's
-    delegation, and ``run_segments`` is called directly: two different depths
-    again, and the delegation's own frame is what a fixed ``stacklevel``
-    used to blame for the first of them.
-    """
-    _forget_pml_freq_migration()
-    v = torch.full((30, 30), 1500.0, dtype=torch.float64)
-    amplitudes = (
-        deepwave.wavelets.ricker(15.0, 600, 0.004, 0.06)
-        .to(torch.float64)
-        .reshape(1, 1, -1)
-    )
-    survey = {
-        "source_locations": torch.full((1, 1, 2), 15, dtype=torch.long),
-        "receiver_locations": torch.full((1, 1, 2), 10, dtype=torch.long),
-        "pml_width": 5,
-        "max_vel": 1500.0,
-    }
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        if route == "checkpoint_segments":
-            deepwave.scalar(
-                v,
-                10.0,
-                0.004,
-                source_amplitudes=amplitudes,
-                checkpoint_segments=4,
-                **survey,
-            )
-        else:
-            deepwave.checkpointing.run_segments(
-                deepwave.scalar,
-                [v],
-                10.0,
-                0.004,
-                {"source_amplitudes": amplitudes},
-                4,
-                **survey,
-            )
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1, [str(w.message) for w in warned]
-    assert warned[0].filename == __file__, warned[0].filename
-
-
-def test_inferred_pml_freq_fallback_says_whether_there_were_sources() -> None:
-    """The fallback message distinguishes no sources from no usable peak.
-
-    A call with no sources at all has nothing to infer from; a call whose
-    sources yielded no peak has amplitudes worth looking at. Reporting the
-    second wording for the first case sends the reader to inspect source
-    amplitudes that do not exist.
-    """
-    _forget_pml_freq_migration()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        deepwave._common.set_pml_freq(None, 0.002)
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1
-    assert "no source amplitudes to infer a dominant frequency from" in str(
-        warned[0].message
-    )
-    _forget_pml_freq_migration()
-    constant = torch.ones(1, 1, 40, dtype=torch.float64)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        deepwave._common.set_pml_freq(None, 0.002, [constant])
-    warned = _pml_freq_migration(record)
-    assert len(warned) == 1
-    message = str(warned[0].message)
-    assert "no dominant frequency could be inferred from the source" in message
-    assert "has no source amplitudes" not in message
 
 
 def test_future_warning_is_not_a_deepwave_warning() -> None:
@@ -560,6 +254,7 @@ def test_no_propagator_warns_about_its_maturity(name: str) -> None:
         deepwave.DeepwaveTypeError,
         deepwave.DeepwaveRuntimeError,
         deepwave.DeepwaveNotImplementedError,
+        deepwave.DeepwaveOSError,
         deepwave.DeepwaveFloatingPointError,
     ],
 )
@@ -588,7 +283,9 @@ def test_status_is_declared_not_probed() -> None:
     """
     for name in EXPERIMENTAL + STABLE:
         spec = deepwave.checkpointing._get_spec(getattr(deepwave, name))
-        _run(name)  # consume the guard, if it was not already consumed
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _run(name)  # consume the guard, if it was not already consumed
         assert _capabilities._propagator_status(name) == spec.status
     statuses = {n: _capabilities._propagator_status(n) for n in EXPERIMENTAL + STABLE}
     assert statuses == {
@@ -618,6 +315,8 @@ _TIER_OF = {
         "ElasticBorn",
         "elastic_vti",
         "ElasticVti",
+        "viscoelastic",
+        "Viscoelastic",
     },
     "provisional": {
         "attenuation",
@@ -666,6 +365,8 @@ _TIER_OF = {
         "check_finite",
         "das",
         "misfits",
+        "ops",
+        "survey",
         "time_dispersion",
     },
     "stable": {
@@ -764,7 +465,7 @@ def test_docs_page_names_every_non_stable_name() -> None:
     """
     page = (
         pathlib.Path(__file__).resolve().parent.parent / "docs" / "stability.rst"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     for tier in ("experimental", "provisional"):
         for name in _TIER_OF[tier]:
             if name[0].isupper():
@@ -788,7 +489,7 @@ def _tier_table_rows() -> list[tuple[str, str]]:
     """
     page = (
         pathlib.Path(__file__).resolve().parent.parent / "docs" / "stability.rst"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     lines = page.splitlines()
     start = lines.index(_TIER_SECTION[0])
     end = lines.index(_TIER_SECTION[1])
@@ -938,7 +639,7 @@ def test_converted_validators_keep_their_builtin_types() -> None:
     ``check_locations_are_within_model`` are the demonstration conversions;
     their raises must remain catchable exactly as before.
     """
-    mgsi = deepwave._common.set_model_gradient_sampling_interval
+    mgsi = _dw_disc.set_model_gradient_sampling_interval
     with pytest.raises(TypeError) as type_error:
         mgsi(1.5)  # type: ignore[arg-type]
     assert isinstance(type_error.value, deepwave.DeepwaveError)
@@ -948,7 +649,7 @@ def test_converted_validators_keep_their_builtin_types() -> None:
         mgsi(3, user_nt=10)
     assert isinstance(value_error.value, deepwave.DeepwaveError)
 
-    within = deepwave._common.check_locations_are_within_model
+    within = _dw_sp.check_locations_are_within_model
     with pytest.raises(ValueError, match="must not be empty") as empty:
         within([], [None])
     assert isinstance(empty.value, deepwave.DeepwaveError)

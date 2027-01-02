@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build a focused CPU library and run pytest against this source checkout.
+"""Build the CPU-only native library and run pytest against this source checkout.
 
-The focused CMake mode builds every CPU propagator for 2D, float32/float64,
-and all supported stencil accuracies. It avoids compiling unrelated 1D/3D
-variants and CUDA while still loading the current Python sources and native
-code together.
+Configures CMake with ``-DDW_SKIP_CUDA=ON`` so all CPU propagators (1D, 2D, 3D,
+float32/float64, and all supported stencil accuracies) build quickly without
+invoking ``nvcc``, while loading the current Python sources and native code
+together.
 
 Usage::
 
@@ -63,7 +63,7 @@ def main() -> int:
             str(ROOT),
             "-B",
             str(BUILD_DIR),
-            "-DDW_FOCUSED_TEST_BUILD=ON",
+            "-DDW_SKIP_CUDA=ON",
             "-DCMAKE_BUILD_TYPE=Release",
             *cmake_args,
         ]

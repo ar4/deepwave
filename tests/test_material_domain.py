@@ -118,6 +118,13 @@ def test_undefined_material_values_rejected(bad: float) -> None:
     quality[0] = -bad if bad == float("inf") else bad
     with pytest.raises(deepwave.DeepwaveValueError, match="q > 0"):
         _plan("viscoacoustic", (one, one, quality), q_freq=25.0)
+    one2 = torch.ones(8, 8, dtype=torch.float64)
+    q2 = one2.clone() * 20
+    q2[0, 0] = -bad if bad == float("inf") else bad
+    with pytest.raises(deepwave.DeepwaveValueError, match="q_k > 0"):
+        _plan("viscoelastic", (one2, one2, one2, q2, one2 * 20), q_freq=25.0)
+    with pytest.raises(deepwave.DeepwaveValueError, match="q_s > 0"):
+        _plan("viscoelastic", (one2, one2, one2, one2 * 20, q2), q_freq=25.0)
 
 
 def test_domain_check_shared_by_functional_module_plan_and_segments() -> None:

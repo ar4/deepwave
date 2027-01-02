@@ -39,7 +39,9 @@ def test_born_preparation_checkpoint_gradients(
     expected = tuple(
         torch.zeros_like(value) if gradient is None else gradient
         for value, gradient in zip(
-            values, torch.autograd.grad(expected_loss, values, allow_unused=True)
+            values,
+            torch.autograd.grad(expected_loss, values, allow_unused=True),
+            strict=True,
         )
     )
     actual_loss = checkpoint(loss, *values, use_reentrant=use_reentrant)
@@ -49,7 +51,7 @@ def test_born_preparation_checkpoint_gradients(
         for value in values
     )
     torch.testing.assert_close(actual_loss, expected_loss)
-    for got, want in zip(actual, expected):
+    for got, want in zip(actual, expected, strict=True):
         assert torch.isfinite(got).all()
         torch.testing.assert_close(got, want)
     assert sum(gradient.abs().sum() for gradient in actual) > 0
@@ -59,7 +61,7 @@ def test_born_preparation_checkpoint_gradients(
     _, tangent = torch.func.jvp(loss, values, direction)
     torch.testing.assert_close(tangent, sum(gradient.sum() for gradient in expected))
     transformed = torch.func.grad(loss, argnums=(0, 1, 2, 3))(*values)
-    for got, want in zip(transformed, expected):
+    for got, want in zip(transformed, expected, strict=True):
         torch.testing.assert_close(got, want)
 
 
@@ -95,7 +97,7 @@ def test_born_internal_jvp_is_thread_safe(first: str, second: str) -> None:
             barrier = Barrier(2)
             futures = [pool.submit(_run, kind, barrier) for kind in (first, second)]
             actual = [future.result(timeout=20) for future in futures]
-            for case, (got, want) in enumerate(zip(actual, reference)):
-                assert all(torch.equal(a, b) for a, b in zip(got, want)), (
+            for case, (got, want) in enumerate(zip(actual, reference, strict=True)):
+                assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True)), (
                     f"repeat={repeat} case={case} kinds=({first},{second})"
                 )

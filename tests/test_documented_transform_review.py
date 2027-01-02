@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _displayed_block(marker):
-    lines = (ROOT / "docs/example_torch_func.rst").read_text().splitlines()
+    lines = (
+        (ROOT / "docs/example_torch_func.rst").read_text(encoding="utf-8").splitlines()
+    )
     for i, line in enumerate(lines):
         if line.endswith("::"):
             block = []
@@ -39,7 +41,7 @@ def test_born_and_jvp_examples_fix_the_same_numerical_setup(source):
         wrapper_name = "forward_fast"
     else:
         wrapper_tree = born_tree = ast.parse(
-            (ROOT / "docs/example_torch_func.py").read_text()
+            (ROOT / "docs/example_torch_func.py").read_text(encoding="utf-8")
         )
         wrapper_name = "forward_sim"
     wrapper = next(

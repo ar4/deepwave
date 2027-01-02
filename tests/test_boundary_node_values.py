@@ -32,8 +32,8 @@ import pytest
 import torch
 
 import deepwave
-from deepwave import _boundaries
-from deepwave._common import BC_FREE, BC_PML, BC_RIGID
+from deepwave._engine.discretise import BC_FREE, BC_PML, BC_RIGID
+from deepwave._physics import boundaries as _boundaries
 
 DTYPE = torch.float64
 FD_PAD = 2  # accuracy 4

@@ -1,16 +1,18 @@
 """Independent, high-precision checks of complete PML coefficient profiles."""
 
+import functools
 import math
 from decimal import Decimal, localcontext
 
 import pytest
 import torch
 
-from deepwave._common import setup_pml
+from deepwave._engine.discretise import setup_pml
 
 
-def _reference(widths, starts, spacing, dt, n, speed, frequency, power=2):
-    """Evaluate the defining exponential integral in decimal arithmetic."""
+@functools.lru_cache(maxsize=256)
+def _reference_cached(widths, starts, spacing, abs_dt, n, speed, frequency, power=2):
+    """Evaluate the defining exponential integral in 400-digit decimal arithmetic."""
     a, b = [], []
     with localcontext() as context:
         context.prec = 400
@@ -22,7 +24,7 @@ def _reference(widths, starts, spacing, dt, n, speed, frequency, power=2):
                 else min(Decimal(1), max(Decimal(0), (index - d(start)) / width))
                 if width
                 else Decimal(0)
-                for side, (width, start) in enumerate(zip(widths, starts))
+                for side, (width, start) in enumerate(zip(widths, starts, strict=True))
             ]
             if not any(fractions):
                 a.append(0.0)
@@ -34,19 +36,25 @@ def _reference(widths, starts, spacing, dt, n, speed, frequency, power=2):
                 * d(0.001).ln()
                 * fraction**power
                 / (2 * width * d(spacing))
-                for width, fraction in zip(widths, fractions)
+                for width, fraction in zip(widths, fractions, strict=True)
                 if width and fraction
             )
             alpha = d(math.pi) * d(frequency) * (1 - max(fractions))
             total = sigma + alpha
-            argument = total * abs(d(dt))
+            argument = total * d(abs_dt)
             exponential = Decimal(0) if argument > 1000 else (-argument).exp()
             a.append(float(exponential))
             b.append(float(sigma * (exponential - 1) / total) if total else 0.0)
-    return a, b
+    return tuple(a), tuple(b)
 
 
-def _assert_profiles_close(actual, expected, extreme=False):
+def _reference(widths, starts, spacing, dt, n, speed, frequency, power=2):
+    return _reference_cached(
+        tuple(widths), tuple(starts), spacing, abs(dt), n, speed, frequency, power
+    )
+
+
+def _assert_profiles_close(actual, expected, extreme=False, *, ctx=""):
     """Allow rounding and the known conditioning of exp, without a unit floor."""
     finfo = torch.finfo(actual[0].dtype)
     rtol = max(8 * finfo.eps, 2e-12 if extreme else 0)
@@ -56,8 +64,8 @@ def _assert_profiles_close(actual, expected, extreme=False):
     exponent_size = expected[0].clamp_min(finfo.tiny).log().abs()
     a_error_bound = rtol * expected[0] * (1 + exponent_size)
     a_error = (actual[0] - expected[0]).abs()
-    assert bool((a_error <= a_error_bound).all()), a_error
-    torch.testing.assert_close(actual[1], expected[1], rtol=rtol, atol=0)
+    assert bool((a_error <= a_error_bound).all()), f"{ctx}: {a_error}"
+    torch.testing.assert_close(actual[1], expected[1], rtol=rtol, atol=0, msg=ctx)
 
 
 _CASES = [
@@ -78,69 +86,69 @@ _CASES = [
 ]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize("power", [0, 2])
 @pytest.mark.parametrize("widths", [[2, 3], [0, 3], [5, 5], [0, 0]])
 @pytest.mark.parametrize(("spacing", "dt", "speed", "frequency", "extreme"), _CASES)
 def test_complete_profiles_match_high_precision(
-    dtype, sign, power, widths, spacing, dt, speed, frequency, extreme, numerics_device
+    power, widths, spacing, dt, speed, frequency, extreme, numerics_device
 ):
     """All cells, including interfaces and overlapping faces, satisfy the formula."""
     n = 8
     starts = [float(widths[0]), float(n - 1 - widths[1])]
-    actual = setup_pml(
-        widths,
-        starts,
-        spacing,
-        sign * dt,
-        n,
-        speed,
-        dtype,
-        torch.device(numerics_device),
-        frequency,
-        n_power=power,
-    )
-    expected = tuple(
-        torch.tensor(values, dtype=dtype, device=numerics_device)
-        for values in _reference(
-            widths, starts, spacing, sign * dt, n, speed, frequency, power
+    ref_raw = _reference(widths, starts, spacing, dt, n, speed, frequency, power)
+    for dtype in (torch.float32, torch.float64):
+        expected = tuple(
+            torch.tensor(values, dtype=dtype, device=numerics_device)
+            for values in ref_raw
         )
-    )
-    # The logarithmic extreme-scale path incurs error in log/exp round trips.
-    # Normal cases retain a rounding-scale bound; no absolute unit-size floor
-    # may conceal a small but representable damping coefficient.
-    _assert_profiles_close(actual, expected, extreme)
-    assert all(bool(torch.isfinite(value).all()) for value in actual)
-    assert bool(((actual[0] >= 0) & (actual[0] <= 1)).all())
-    assert bool(((actual[1] >= -1) & (actual[1] <= 0)).all())
+        for sign in (-1, 1):
+            ctx = f"dtype={dtype}, sign={sign}"
+            actual = setup_pml(
+                widths,
+                starts,
+                spacing,
+                sign * dt,
+                n,
+                speed,
+                dtype,
+                torch.device(numerics_device),
+                frequency,
+                n_power=power,
+            )
+            # The logarithmic extreme-scale path incurs error in log/exp round trips.
+            # Normal cases retain a rounding-scale bound; no absolute unit-size floor
+            # may conceal a small but representable damping coefficient.
+            _assert_profiles_close(actual, expected, extreme, ctx=ctx)
+            assert all(bool(torch.isfinite(value).all()) for value in actual), ctx
+            assert bool(((actual[0] >= 0) & (actual[0] <= 1)).all()), ctx
+            assert bool(((actual[1] >= -1) & (actual[1] <= 0)).all()), ctx
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("frequency", [1e-6, 1.0, 25.0, 1e6])
 @pytest.mark.parametrize("widths", [[0, 0], [1, 1], [10, 0], [20, 20]])
-def test_ordinary_profiles_match_high_precision(
-    dtype, frequency, widths, numerics_device
-):
+def test_ordinary_profiles_match_high_precision(frequency, widths, numerics_device):
     """Check the equation, rather than reproducing the old rounding bit-for-bit."""
     n = 60
     starts = [float(widths[0]), float(n - 1 - widths[1])]
-    actual = setup_pml(
-        widths,
-        starts,
-        5.0,
-        0.001,
-        n,
-        1500.0,
-        dtype,
-        torch.device(numerics_device),
-        frequency,
-    )
-    expected = tuple(
-        torch.tensor(values, dtype=dtype, device=numerics_device)
-        for values in _reference(widths, starts, 5.0, 0.001, n, 1500.0, frequency)
-    )
-    _assert_profiles_close(actual, expected)
+    ref_raw = _reference(widths, starts, 5.0, 0.001, n, 1500.0, frequency)
+    for dtype in (torch.float32, torch.float64):
+        ctx = f"dtype={dtype}"
+        actual = setup_pml(
+            widths,
+            starts,
+            5.0,
+            0.001,
+            n,
+            1500.0,
+            dtype,
+            torch.device(numerics_device),
+            frequency,
+        )
+        expected = tuple(
+            torch.tensor(values, dtype=dtype, device=numerics_device)
+            for values in ref_raw
+        )
+        _assert_profiles_close(actual, expected, ctx=ctx)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

@@ -45,11 +45,11 @@ model a different physical experiment.
 
 An initial wavefield may be given either at the shape of the model region
 being simulated or at the shape of the whole simulation domain, which is that
-region plus the PML padding (see the ``wavefield_0`` entry in the :doc:`scalar`
-API page). The physical :math:`p_0` here is model-shaped, so it could be passed
-directly; we embed it into a zero-padded tensor of the full simulation-domain
-shape instead, which makes the region being simulated explicit and leaves no
-room for the shape to be read either way::
+region plus the PML padding (see ``wavefield_0`` in :doc:`reference_scalar`
+and the bare initial-wavefield rules in :doc:`usage`). Embedding the physical
+:math:`p_0` into a zero-padded tensor of the full simulation-domain shape
+avoids the model-shaped ambiguity warning and leaves no room for the shape to
+be read either way::
 
     def pad_to_sim(p0_inner):
         padded = torch.nn.functional.pad(

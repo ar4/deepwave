@@ -8,7 +8,7 @@ from decimal import Decimal, localcontext
 import pytest
 import torch
 
-from deepwave import _staggered_grid
+from deepwave._physics import pml as _pml
 
 
 @functools.lru_cache(maxsize=32)
@@ -85,55 +85,71 @@ _CASES = [
 ]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("shape", [(5, 6), (4, 5, 6)])
-@pytest.mark.parametrize("sign", [-1, 1])
 @pytest.mark.parametrize(("dx", "dt", "speed", "frequency", "fraction"), _CASES)
 def test_mpml_profiles_match_defining_equation(
-    dtype, shape, sign, dx, dt, speed, frequency, fraction, numerics_device
+    shape, dx, dt, speed, frequency, fraction, numerics_device
 ):
     """Check every coefficient, including corners, absent faces and half cells."""
     ndim = len(shape)
     widths = [2, 0, 1, 2, 0, 2][: 2 * ndim]
     spacings = [dx / (axis + 1) for axis in range(ndim)]
-    actual = _staggered_grid.set_pml_profiles(
-        widths,
-        2,
-        [0] * (2 * ndim),
-        sign * dt,
-        spacings,
-        speed,
-        dtype,
-        torch.device(numerics_device),
-        frequency,
-        shape,
-        mpml_fraction=fraction,
-    )
-    expected = _reference(
+    expected_raw = _reference(
         shape, tuple(widths), tuple(spacings), abs(dt), speed, frequency, fraction
     )
-    finfo = torch.finfo(dtype)
-    # Three-axis summation plus log/exp round trips in exceptional ranges.
-    rtol = max(16 * finfo.eps, 2e-12)
-    for index, (value, reference) in enumerate(zip(actual, expected)):
-        reference = torch.tensor(
-            reference, dtype=dtype, device=numerics_device
-        ).reshape(1, *shape)
-        assert value.shape == reference.shape
-        assert value.dtype == dtype
-        assert torch.isfinite(value).all()
-        if index % 2 == 0:
-            bound = rtol * reference * (1 + reference.clamp_min(finfo.tiny).log().abs())
-            assert ((value - reference).abs() <= bound).all()
-        else:
-            torch.testing.assert_close(value, reference, rtol=rtol, atol=0)
+    for dtype in (torch.float32, torch.float64):
+        finfo = torch.finfo(dtype)
+        # Three-axis summation plus log/exp round trips in exceptional ranges.
+        rtol = max(16 * finfo.eps, 2e-12)
+        expected = [
+            torch.tensor(ref, dtype=dtype, device=numerics_device).reshape(1, *shape)
+            for ref in expected_raw
+        ]
+        for sign in (-1, 1):
+            ctx = f"dtype={dtype}, sign={sign}"
+            actual = _pml.set_staggered_pml_profiles(
+                widths,
+                2,
+                [0] * (2 * ndim),
+                sign * dt,
+                spacings,
+                speed,
+                dtype,
+                torch.device(numerics_device),
+                frequency,
+                shape,
+                mpml_fraction=fraction,
+            )
+            for index, (value, reference) in enumerate(
+                zip(actual, expected, strict=True)
+            ):
+                assert value.shape == reference.shape, f"{ctx} idx={index}"
+                assert value.dtype == dtype, f"{ctx} idx={index}"
+                assert torch.isfinite(value).all(), f"{ctx} idx={index}"
+                if index % 2 == 0:
+                    bound = (
+                        rtol
+                        * reference
+                        * (1 + reference.clamp_min(finfo.tiny).log().abs())
+                    )
+                    assert ((value - reference).abs() <= bound).all(), (
+                        f"{ctx} idx={index}"
+                    )
+                else:
+                    torch.testing.assert_close(
+                        value,
+                        reference,
+                        rtol=rtol,
+                        atol=0,
+                        msg=f"{ctx} idx={index}",
+                    )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_mpml_chunk_boundaries_and_empty_faces(dtype):
     """Exercise a second chunk without a large wavefield or Decimal grid."""
     shape = (257, 257)
-    profiles = _staggered_grid.set_pml_profiles(
+    profiles = _pml.set_staggered_pml_profiles(
         [0, 0, 0, 0],
         2,
         [0] * 4,
@@ -171,7 +187,7 @@ def test_mpml_chunk_boundaries_preserve_nonzero_coefficients():
     widths = (0, 0, 2, 3)
     cells = ((0, 0), (255, 0), (255, 1), (255, 2), (256, 256))
     with BoundedDoubleTemporaries():
-        profiles = _staggered_grid.set_pml_profiles(
+        profiles = _pml.set_staggered_pml_profiles(
             list(widths),
             2,
             [0] * 4,
@@ -185,7 +201,7 @@ def test_mpml_chunk_boundaries_preserve_nonzero_coefficients():
             mpml_fraction=5e-324,
         )
     expected = _reference(shape, widths, (1.0, 1.0), 0.001, 1e308, 0.0, 5e-324, cells)
-    for profile, reference in zip(profiles, expected):
+    for profile, reference in zip(profiles, expected, strict=True):
         values = torch.stack([profile[(0, *cell)] for cell in cells])
         torch.testing.assert_close(values, torch.tensor(reference), rtol=2e-6, atol=0)
     assert profiles[1][0, 255, 1] != 0

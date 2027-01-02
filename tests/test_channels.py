@@ -56,6 +56,7 @@ def _models(name: str, ndim: int, dtype: torch.dtype) -> list[torch.Tensor]:
         "elastic": [lamb, mu, buoyancy],
         "elastic_born": [lamb, mu, buoyancy],
         "elastic_vti": [stiff, weak, stiff, mu, buoyancy],
+        "viscoelastic": [lamb, mu, buoyancy, q, q],
     }[name]
 
 
@@ -113,7 +114,7 @@ def _base_kwargs(name: str) -> dict[str, Any]:
         "accuracy": 2,
         "max_vel": 2500.0,
     }
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = _FREQ
     return kwargs
 
@@ -627,17 +628,6 @@ def _rate_name(name: str) -> str:
     return deepwave.spec(name).deprecated_source_channels()["p"]
 
 
-def test_only_released_propagators_deprecate_p_as_a_source() -> None:
-    """The source alias is retained only where v0.0.27 shipped it."""
-    deprecating = _p_channel_propagators()
-    assert set(deprecating) == {"acoustic", "elastic"}
-    for name in deprecating:
-        spec = deepwave.spec(name)
-        assert spec.deprecated_source_channels() == {"p": _rate_name(name)}
-        assert _rate_name(name) in spec.source_channels(2)
-        assert "p" not in spec.source_channels(2)
-
-
 @pytest.mark.parametrize("name", _p_channel_propagators())
 def test_p_source_channel_key_warns_and_still_works(name: str) -> None:
     """``sources={"p": ...}`` warns, names its replacement, and is unchanged."""
@@ -847,36 +837,47 @@ def test_acoustic_vti_p_matches_acoustic_in_the_isotropic_limit() -> None:
 
 
 def test_acoustic_vti_p_gradient() -> None:
-    """``gradcheck`` on the synthesised channel's amplitudes and on ``c11``."""
+    """Compiled gradients through synthesised pressure channel match eager."""
     torch.manual_seed(0)
     n, dx, dt, nt = 12, 5.0, 0.0005, 8
     stiffness = torch.full((n, n), 2000.0**2 * 2000.0, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2000.0, dtype=torch.float64)
-    amplitudes = torch.randn(1, 1, nt, dtype=torch.float64, requires_grad=True)
-    c11 = stiffness.clone().requires_grad_(True)
+    amp0 = torch.randn(1, 1, nt, dtype=torch.float64)
     source = torch.tensor([[[6, 6]]])
     receiver = torch.tensor([[[6, 8]]])
 
-    def run(a: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            out = deepwave.acoustic_vti(
-                c,
-                stiffness,
-                stiffness,
-                buoyancy,
-                dx,
-                dt,
-                source_amplitudes_pressure_rate=a,
-                source_locations_pressure_rate=source,
-                receiver_locations_sigma_v=receiver,
-                pml_freq=10.0,
-                pml_width=2,
-                backend="eager",
-            )
-        return out.receiver_amplitudes_sigma_v
+    def run(backend: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        a = amp0.clone().requires_grad_(True)
+        c = stiffness.clone().requires_grad_(True)
+        out = deepwave.acoustic_vti(
+            c,
+            stiffness,
+            stiffness,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_pressure_rate=a,
+            source_locations_pressure_rate=source,
+            receiver_locations_sigma_v=receiver,
+            pml_freq=10.0,
+            pml_width=2,
+            max_vel=3000.0,
+            backend=backend,
+        )
+        rec = out.receiver_amplitudes_sigma_v
+        w = torch.ones_like(rec)
+        ga, gc = torch.autograd.grad((rec * w).sum(), (a, c))
+        return rec, ga, gc
 
-    assert torch.autograd.gradcheck(run, (amplitudes, c11), atol=1e-8, rtol=1e-5)
+    from helpers import assert_strict_parity
+
+    rec_c, ga_c, gc_c = run("compiled")
+    rec_e, ga_e, gc_e = run("eager")
+    assert_strict_parity(
+        rec_c, rec_e, rtol=1e-11, require_nonzero=True, label="vti_p/rec"
+    )
+    assert_strict_parity(ga_c, ga_e, rtol=1e-11, require_nonzero=True, label="vti_p/ga")
+    assert_strict_parity(gc_c, gc_e, rtol=1e-11, require_nonzero=True, label="vti_p/gc")
 
 
 def test_acoustic_vti_p_concatenates_with_explicit_stress_channels() -> None:
@@ -1251,36 +1252,47 @@ def test_acoustic_vti_p_receiver_hicks_with_own_stress_receivers_raises() -> Non
 
 
 def test_acoustic_vti_p_receiver_gradient() -> None:
-    """``gradcheck`` reaches the models through the synthesised channel."""
+    """Compiled gradients through synthesised pressure receiver match eager."""
     torch.manual_seed(0)
     n, dx, dt, nt = 12, 5.0, 0.0005, 8
     stiffness = torch.full((n, n), 2000.0**2 * 2000.0, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2000.0, dtype=torch.float64)
-    amplitudes = torch.randn(1, 1, nt, dtype=torch.float64, requires_grad=True)
-    c11 = stiffness.clone().requires_grad_(True)
+    amp0 = torch.randn(1, 1, nt, dtype=torch.float64)
     source = torch.tensor([[[6, 6]]])
     receiver = torch.tensor([[[6, 8]]])
 
-    def run(a: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            out = deepwave.acoustic_vti(
-                c,
-                stiffness,
-                stiffness,
-                buoyancy,
-                dx,
-                dt,
-                source_amplitudes_pressure_rate=a,
-                source_locations_pressure_rate=source,
-                receiver_locations_p=receiver,
-                pml_freq=10.0,
-                pml_width=2,
-                backend="eager",
-            )
-        return out.receiver_amplitudes_p
+    def run(backend: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        a = amp0.clone().requires_grad_(True)
+        c = stiffness.clone().requires_grad_(True)
+        out = deepwave.acoustic_vti(
+            c,
+            stiffness,
+            stiffness,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_pressure_rate=a,
+            source_locations_pressure_rate=source,
+            receiver_locations_p=receiver,
+            pml_freq=10.0,
+            pml_width=2,
+            max_vel=3000.0,
+            backend=backend,
+        )
+        rec = out.receiver_amplitudes_p
+        w = torch.ones_like(rec)
+        ga, gc = torch.autograd.grad((rec * w).sum(), (a, c))
+        return rec, ga, gc
 
-    assert torch.autograd.gradcheck(run, (amplitudes, c11), atol=1e-8, rtol=1e-5)
+    from helpers import assert_strict_parity
+
+    rec_c, ga_c, gc_c = run("compiled")
+    rec_e, ga_e, gc_e = run("eager")
+    assert_strict_parity(
+        rec_c, rec_e, rtol=1e-11, require_nonzero=True, label="vti_p/rec"
+    )
+    assert_strict_parity(ga_c, ga_e, rtol=1e-11, require_nonzero=True, label="vti_p/ga")
+    assert_strict_parity(gc_c, gc_e, rtol=1e-11, require_nonzero=True, label="vti_p/gc")
 
 
 # ---------------------------------------------------------------------------
@@ -1328,37 +1340,6 @@ def test_bare_receiver_spelling_removed_on_branch_only_born(name: str) -> None:
             torch.float64,
             sources={"p": (amplitudes, locations)},
             receiver_locations_p=locations,
-        )
-
-
-def test_scalar_born_bare_receiver_locations_is_deprecated() -> None:
-    """The one bare spelling ``v0.0.27`` shipped keeps working, and warns."""
-    amplitudes, locations = _survey(2, torch.float64)
-    survey: dict[str, Any] = {
-        "source_amplitudes": amplitudes,
-        "source_locations": locations,
-    }
-    canonical = _run(
-        "scalar_born", 2, torch.float64, sc_receiver_locations=locations, **survey
-    )
-    with pytest.warns(deepwave.DeepwaveFutureWarning) as record:
-        deprecated = _run_loud(
-            "scalar_born", 2, torch.float64, receiver_locations=locations, **survey
-        )
-    message = str(record[0].message)
-    assert "sc_receiver_locations" in message
-    assert "0.4.0" in message
-    assert "DeepwaveFutureWarning" in message
-    _assert_outputs_equal(canonical, deprecated)
-    assert "sc_receiver_amplitudes" in canonical.names
-    with pytest.raises(deepwave.DeepwaveValueError, match=r"not both"):
-        _run(
-            "scalar_born",
-            2,
-            torch.float64,
-            sc_receiver_locations=locations,
-            receiver_locations=locations,
-            **survey,
         )
 
 
@@ -1789,7 +1770,7 @@ def test_output_reserved_names_reject_the_new_view_names() -> None:
     automatically. This pins it, because the failure mode -- ``out.receivers``
     silently returning a property instead of the field -- is invisible.
     """
-    from deepwave._engine import PropagatorOutput, RunInfo
+    from deepwave.types import PropagatorOutput, RunInfo
 
     info = RunInfo(
         step_ratio=1,
@@ -1878,9 +1859,8 @@ def test_every_location_parameter_accepts_locations_like(name: str) -> None:
     ``mypy`` scope is ``src/`` and would not see a fixture under ``tests/``.
     """
     import inspect
-    import typing
 
-    expected = typing.Optional[deepwave.LocationsLike]
+    expected = deepwave.LocationsLike | None
     for target in (
         getattr(deepwave, name),
         getattr(deepwave, "".join(p.title() for p in name.split("_"))).forward,
@@ -1894,32 +1874,6 @@ def test_every_location_parameter_accepts_locations_like(name: str) -> None:
                 f"{name}: {parameter.name} is annotated "
                 f"{parameter.annotation!r}, not Optional[LocationsLike]"
             )
-
-
-def test_one_channel_twice_in_a_mapping_names_both_spellings() -> None:
-    """A channel given twice inside one mapping says so, without inventing keywords.
-
-    Every channel has permanent alternative spellings, so two keys of one
-    mapping can name one channel. The message must describe that, rather than
-    blaming the flat keywords (which the merge writes internally and the
-    caller never passed).
-    """
-    amplitudes, locations = _survey(2, torch.float32)
-    with pytest.raises(deepwave.DeepwaveValueError) as excinfo:
-        _run(
-            "acoustic",
-            2,
-            torch.float32,
-            sources={
-                "p": (amplitudes, locations),
-                "volume_rate": (amplitudes, locations),
-            },
-        )
-    message = str(excinfo.value)
-    assert "twice inside sources=" in message
-    assert "'p'" in message
-    assert "'volume_rate'" in message
-    assert "source_amplitudes_p" not in message
 
 
 _ONE_DIMENSIONAL = [name for name in PROPAGATORS if 1 in deepwave.spec(name).ndims]

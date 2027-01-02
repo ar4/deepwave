@@ -1,4 +1,4 @@
-"""Inferring ``max_vel`` under ``torch.func``, on all nine propagators.
+"""Inferring ``max_vel`` under ``torch.func``, on all ten propagators.
 
 ``max_vel`` scales the absorbing boundary's profiles and, through the CFL
 condition, sets the internal time step. It is inferred from the model values
@@ -34,23 +34,17 @@ from determinism_cases import DT, DX, PROPAGATORS, build_case
 from helpers import output_tensors
 
 import deepwave
-from deepwave._common import max_vel_unreadable_error, values_readable
+from deepwave._engine.validation import max_vel_unreadable_error, values_readable
 
 #: A handful of steps: these tests are about which value is resolved and
 #: whether the call runs at all, not about the propagated wavefield.
 NT = 6
 
-#: The two propagators that refuse ``vmap`` over a model outright, for their
-#: own pre-existing reason (they list their models among the arguments
-#: ``check_inputs_not_vmapped`` rejects), so a batched model never reaches the
-#: question this file is about. Checked in
-#: ``test_the_born_propagators_refuse_vmap_over_a_model_outright``.
-VMAP_OVER_A_MODEL_UNSUPPORTED = ("acoustic_born", "elastic_born")
+#: All ten propagators support ``vmap`` over property models.
+VMAP_OVER_A_MODEL_UNSUPPORTED: tuple[str, ...] = ()
 
 #: The propagators a model can be mapped over.
-VMAP_PROPAGATORS = tuple(
-    name for name in PROPAGATORS if name not in VMAP_OVER_A_MODEL_UNSUPPORTED
-)
+VMAP_PROPAGATORS = tuple(PROPAGATORS)
 
 _DOCS = pathlib.Path(__file__).resolve().parents[1] / "docs"
 _CAPABILITIES = _DOCS / "capabilities.rst"
@@ -224,7 +218,7 @@ def test_values_are_reported_readable_while_compiling(
     Probing under compilation would add a graph break to a question whose
     answer is yes; the caller's own read pays for the one break there is.
     """
-    monkeypatch.setattr("deepwave._common._torch_is_compiling", lambda: True)
+    monkeypatch.setattr("deepwave._engine.validation._torch_is_compiling", lambda: True)
     seen: list[bool] = []
     torch.func.vmap(lambda t: (seen.append(values_readable(t)), t.sum())[1])(
         torch.full((3, 4), 1500.0)
@@ -243,7 +237,7 @@ def test_a_tensor_that_holds_no_values_is_not_readable() -> None:
 
 
 def test_the_error_names_the_argument_and_the_propagator() -> None:
-    """One wording for all nine, naming ``max_vel=`` and why it is needed."""
+    """One wording for all ten, naming ``max_vel=`` and why it is needed."""
     error = max_vel_unreadable_error("scalar")
     assert isinstance(error, deepwave.DeepwaveRuntimeError)
     assert str(error).startswith("scalar: ")
@@ -273,7 +267,7 @@ def test_the_error_is_true_of_a_model_that_holds_no_values() -> None:
 
 
 # ---------------------------------------------------------------------------
-# All nine propagators
+# All ten propagators
 # ---------------------------------------------------------------------------
 
 
@@ -306,7 +300,7 @@ def test_grad_with_max_vel_omitted_resolves_the_untransformed_value(
 
 
 def test_the_table_covers_every_propagator() -> None:
-    """The capability page lists the maximum's models for all nine."""
+    """The capability page lists the maximum's models for all ten."""
     assert sorted(_documented_maximum_models()) == sorted(PROPAGATORS)
 
 
@@ -392,25 +386,6 @@ def test_omitting_max_vel_gives_the_same_gradient_as_pinning_it(name: str) -> No
     from_pinned = torch.func.grad(lambda m: loss(m, pinned))(models[0])
     assert from_inference.abs().max() > 0, "vacuous: the gradient is zero"
     assert torch.equal(from_inference, from_pinned)
-
-
-@pytest.mark.parametrize("name", VMAP_OVER_A_MODEL_UNSUPPORTED)
-def test_the_born_propagators_refuse_vmap_over_a_model_outright(name: str) -> None:
-    """A separate, pre-existing limitation, named here so the gap is explicit.
-
-    These two list their models among the arguments they reject as vmapped, so
-    a batched model is refused before ``max_vel`` is looked at -- with or
-    without ``max_vel``. They are therefore excluded from the ``vmap`` cases
-    above rather than silently unparametrised.
-    """
-    models, kwargs = _case(name, max_vel=3000.0)
-
-    def first_output(model: torch.Tensor) -> torch.Tensor:
-        out = _run(name, [model, *models[1:]], kwargs)
-        return output_tensors(out)[-1]
-
-    with pytest.raises(NotImplementedError, match="Only property models"):
-        torch.func.vmap(first_output)(models[0].unsqueeze(0))
 
 
 def test_compiling_a_vmapped_call_works_when_max_vel_is_given() -> None:

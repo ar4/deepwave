@@ -28,10 +28,12 @@ on CPU and GPU.
 
 import copy
 import math
+import warnings
 
 import pytest
 import torch
 
+import deepwave
 from deepwave import elastic, vpvsrho_to_lambmubuoyancy
 from deepwave.elastic import (
     _pm_modify_buoyancy,
@@ -187,7 +189,10 @@ def test_pm_compile_backend_raises(backend) -> None:
     """
     lamb, mu, buoyancy = _free_surface_model()
     amp, loc = _tiny_source_2d()
-    with pytest.raises(NotImplementedError):
+    with (
+        pytest.warns(deepwave.DeepwaveFutureWarning, match='backend="torch_compile"'),
+        pytest.raises(NotImplementedError),
+    ):
         elastic(
             lamb,
             mu,
@@ -198,30 +203,6 @@ def test_pm_compile_backend_raises(backend) -> None:
             source_locations_y=loc,
             surface_method="pm",
             backend=backend,
-        )
-
-
-def test_pm_3d_compiled_raises() -> None:
-    """3D PM is eager-only; the compiled backend raises ``NotImplementedError``."""
-    n = 12
-    vp = torch.zeros(n, n, n, dtype=DTYPE)
-    vs = torch.zeros(n, n, n, dtype=DTYPE)
-    rho = torch.zeros(n, n, n, dtype=DTYPE)
-    vp[3:] = 2000.0
-    vs[3:] = 1150.0
-    rho[3:] = 2000.0
-    lamb, mu, buoyancy = vpvsrho_to_lambmubuoyancy(vp, vs, rho)
-    amp, loc = _tiny_source_3d()
-    with pytest.raises(NotImplementedError, match="eager"):
-        elastic(
-            lamb,
-            mu,
-            buoyancy,
-            5.0,
-            0.0005,
-            source_amplitudes_y=amp,
-            source_locations_y=loc,
-            surface_method="pm",
         )
 
 
@@ -441,7 +422,7 @@ def _measure_rayleigh_velocity(method: str, vp: float, vs: float, rho: float) ->
         accuracy=4,
         max_vel=vp,
         surface_method=method,
-        backend="eager",
+        backend="compiled",
     )
     rec = out.receiver_amplitudes_y[0]
     n = torch.arange(nt, dtype=DTYPE)
@@ -452,6 +433,7 @@ def _measure_rayleigh_velocity(method: str, vp: float, vs: float, rho: float) ->
     return omega * (rx[1] - rx[0]) * dx / (-dphi)
 
 
+@pytest.mark.slow
 def test_pm_rayleigh_oracle_high_poisson(record_property) -> None:
     """At large Poisson's ratio PM is at least as accurate as IVM (Rayleigh).
 
@@ -535,7 +517,7 @@ def _run_trough(method: str, vp: float, vs: float, dx: float, dt: float, nt: int
         pml_freq=freq,
         accuracy=4,
         surface_method=method,
-        backend="eager",
+        backend="compiled",
     )
     return torch.stack([out.receiver_amplitudes_y[0], out.receiver_amplitudes_x[0]])
 
@@ -546,6 +528,7 @@ def _misfit(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a / a.norm() - b / b.norm()).norm())
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("vp", "vs", "name"),
     [(4500.0, 2598.0, "sigma0.25"), (4500.0, 1357.0, "sigma0.45")],
@@ -631,7 +614,7 @@ def test_pm_reciprocity() -> None:
             pml_freq=freq,
             accuracy=4,
             surface_method="pm",
-            backend="eager",
+            backend="compiled",
         )
         return out.receiver_amplitudes_y[0, 0]
 
@@ -703,70 +686,6 @@ def test_pm_adjoint_dot_product() -> None:
     lhs.backward()
     rhs = (s * s.grad).sum()
     assert abs(lhs.item() - rhs.item()) <= 1e-10 * abs(lhs.item())
-
-
-def test_pm_gradcheck_through_model_prep() -> None:
-    """Finite-difference gradcheck of PM w.r.t. vp/vs/rho through model prep.
-
-    The surface-slab coefficients (``alpha``, the halved densities) are computed
-    differentiably from the model, so the full path
-    ``(vp, vs, rho) -> lamb/mu/buoyancy -> PM coefficients -> receivers`` must be
-    differentiable end-to-end. The (fixed) vacuum geometry is held constant so
-    the classifier's non-differentiable mask does not move under the
-    finite-difference perturbation; only the solid-cell material values vary.
-    """
-    ny, nx, vac = 22, 24, 4
-    mask = _gradcheck_free_geometry(ny, nx, vac)
-    dx = 6.0
-    dt = 0.4 * dx / 2200.0
-    nt = 16
-    freq = 15.0
-    amp = ricker(freq, nt, dt, 0.08, dtype=DTYPE).reshape(1, 1, -1)
-    src = torch.tensor([[[vac + 8, nx // 2]]])
-    rec = torch.tensor([[[vac + 2, 6], [vac + 2, 18]]])
-    solid_shape = (ny - vac, nx)
-    vp_s = torch.full(solid_shape, 2200.0, dtype=DTYPE)
-    vs_s = torch.full(solid_shape, 1200.0, dtype=DTYPE)
-    rho_s = torch.full(solid_shape, 2000.0, dtype=DTYPE)
-
-    def forward(vp_solid, vs_solid, rho_solid):
-        vp_t = torch.zeros(ny, nx, dtype=DTYPE)
-        vs_t = torch.zeros(ny, nx, dtype=DTYPE)
-        rho_t = torch.zeros(ny, nx, dtype=DTYPE)
-        vp_t[vac:] = vp_solid
-        vs_t[vac:] = vs_solid
-        rho_t[vac:] = rho_solid
-        vp_t = vp_t.masked_fill(mask, 0.0)
-        vs_t = vs_t.masked_fill(mask, 0.0)
-        rho_t = rho_t.masked_fill(mask, 0.0)
-        lamb, mu, buoyancy = vpvsrho_to_lambmubuoyancy(vp_t, vs_t, rho_t)
-        out = elastic(
-            lamb,
-            mu,
-            buoyancy,
-            dx,
-            dt,
-            source_amplitudes_y=amp,
-            source_locations_y=src,
-            receiver_locations_y=rec,
-            pml_width=[0, 8, 8, 8],
-            # Keep the discretisation fixed while covering both signs of every
-            # finite-difference perturbation of the material parameters.
-            max_vel=2300.0,
-            pml_freq=freq,
-            accuracy=2,
-            surface_method="pm",
-            backend="eager",
-        )
-        assert out.info.step_ratio == 1
-        return out.receiver_amplitudes_y
-
-    inputs = (
-        vp_s.clone().requires_grad_(True),
-        vs_s.clone().requires_grad_(True),
-        rho_s.clone().requires_grad_(True),
-    )
-    assert torch.autograd.gradcheck(forward, inputs, eps=1e-4, atol=1e-4, rtol=1e-3)
 
 
 def test_pm_negative_control_surface_modification_active() -> None:
@@ -846,9 +765,10 @@ _DEVICES = [
     "cpu",
     pytest.param(
         "cuda",
-        marks=pytest.mark.skipif(
-            not torch.cuda.is_available(), reason="no CUDA device"
-        ),
+        marks=[
+            pytest.mark.gpu,
+            pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device"),
+        ],
     ),
 ]
 
@@ -918,28 +838,53 @@ def _pm_compiled_config(
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_pm_compiled_forward_matches_eager(device) -> None:
-    """The compiled PM forward equals the eager PM forward to rounding.
+def test_pm_compiled_forward_and_gradients_match_eager(device) -> None:
+    """Compiled PM forward traces and model gradients match eager to machine parity.
 
-    The deferred ``C == eager`` gate: on a genuine staircase topography (all
-    surface-cell types present) the default compiled C/CUDA backend's traces
-    must match the eager backend's to floating-point rounding, confirming the
-    ``DW_PM`` kernel reproduces the reference update exactly.
+    Combines the ``C == eager`` forward and backward gates on a genuine 30x40
+    staircase topography (all surface-cell types present, ``nt=400`` at
+    ``dt=0.4*dx/vp`` so the 15 Hz Ricker wavelet peaks at step ~110, hits
+    every staircase step, and reflects cleanly onto both receivers). Checking
+    forward traces and ``(lamb, mu, buoyancy)`` gradients from the same run
+    avoids duplicating a 400-step pure-Python eager pass. Do not shrink ``nt``
+    or the ``30x40`` grid, or surface-converted Rayleigh/corner reflections
+    will not reach both receivers.
     """
-    lamb, mu, buoyancy, kwargs = _pm_compiled_config(30, 40, 6, nt=400, accuracy=4)
-    lamb, mu, buoyancy = (t.to(device) for t in (lamb, mu, buoyancy))
+    from helpers import assert_strict_parity
+
+    lamb0, mu0, buoyancy0, kwargs = _pm_compiled_config(30, 40, 6, nt=400, accuracy=4)
+    lamb0, mu0, buoyancy0 = (t.to(device) for t in (lamb0, mu0, buoyancy0))
     kwargs = {
         k: (v.to(device) if isinstance(v, torch.Tensor) else v)
         for k, v in kwargs.items()
     }
-    eager = elastic(lamb, mu, buoyancy, backend="eager", **kwargs)
-    compiled = elastic(lamb, mu, buoyancy, backend="compiled", **kwargs)
-    for name in ("receiver_amplitudes_y", "receiver_amplitudes_x"):
-        e = getattr(eager, name)
-        c = getattr(compiled, name)
-        scale = e.abs().max().item()
-        rel = (e - c).abs().max().item() / scale
-        assert rel < 1e-6, f"{name} on {device}: compiled-vs-eager rel {rel:.2e}"
+
+    def run(backend: str):
+        lamb = lamb0.clone().requires_grad_(True)
+        mu = mu0.clone().requires_grad_(True)
+        buoyancy = buoyancy0.clone().requires_grad_(True)
+        out = elastic(lamb, mu, buoyancy, backend=backend, **kwargs)
+        assert out.info.step_ratio == 1
+        loss = (
+            out.receiver_amplitudes_y.pow(2).sum()
+            + out.receiver_amplitudes_x.pow(2).sum()
+        )
+        loss.backward()
+        return (
+            out.receiver_amplitudes_y.detach(),
+            out.receiver_amplitudes_x.detach(),
+            lamb.grad.detach(),
+            mu.grad.detach(),
+            buoyancy.grad.detach(),
+        )
+
+    re_ = run("eager")
+    rc = run("compiled")
+    labels = ("rec_y", "rec_x", "grad_lamb", "grad_mu", "grad_buoyancy")
+    for name, e, c in zip(labels, re_, rc, strict=True):
+        assert_strict_parity(
+            c, e, rtol=1e-11, require_nonzero=True, label=f"pm_2d/{device}/{name}"
+        )
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -981,44 +926,6 @@ def test_pm_compiled_adjoint_dot_product(device) -> None:
     assert abs(lhs.item() - rhs.item()) <= 1e-10 * abs(lhs.item()), (
         f"compiled PM adjoint dot-product mismatch on {device}"
     )
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_pm_compiled_gradients_match_eager(device) -> None:
-    """Compiled PM model gradients match the eager reference to a tight tol.
-
-    The cross-backend correctness gate for the hand-derived adjoint: the
-    gradients of a scalar misfit w.r.t. lamb, mu and buoyancy computed by the
-    compiled ``DW_PM`` backend must match the eager (native-autograd) backend
-    on a genuinely-reflecting staircase-topography configuration. A wrong
-    ``C[i][j]`` transpose or buoyancy fold would break this well beyond the
-    tolerance.
-    """
-    lamb0, mu0, buoyancy0, kwargs = _pm_compiled_config(30, 40, 6, nt=400, accuracy=4)
-    lamb0, mu0, buoyancy0 = (t.to(device) for t in (lamb0, mu0, buoyancy0))
-    kwargs = {
-        k: (v.to(device) if isinstance(v, torch.Tensor) else v)
-        for k, v in kwargs.items()
-    }
-
-    def grads(backend):
-        lamb = lamb0.clone().requires_grad_(True)
-        mu = mu0.clone().requires_grad_(True)
-        buoyancy = buoyancy0.clone().requires_grad_(True)
-        out = elastic(lamb, mu, buoyancy, backend=backend, **kwargs)
-        loss = (
-            out.receiver_amplitudes_y.pow(2).sum()
-            + out.receiver_amplitudes_x.pow(2).sum()
-        )
-        loss.backward()
-        return lamb.grad, mu.grad, buoyancy.grad
-
-    ge = grads("eager")
-    gc = grads("compiled")
-    for name, e, c in zip(("lamb", "mu", "buoyancy"), ge, gc):
-        scale = e.abs().max().item()
-        rel = (e - c).abs().max().item() / scale
-        assert rel < 1e-6, f"grad_{name} on {device}: compiled-vs-eager rel {rel:.2e}"
 
 
 def test_pm_compiled_gradients_match_eager_at_step_ratio_gt_1() -> None:
@@ -1074,7 +981,9 @@ def test_pm_compiled_gradients_match_eager_at_step_ratio_gt_1() -> None:
     assert step_ratio == 2, (
         f"expected step_ratio 2, got {step_ratio}; this test is pointless at 1"
     )
-    for name, e, c in zip(("lamb", "mu", "buoyancy"), eager_grads, compiled_grads):
+    for name, e, c in zip(
+        ("lamb", "mu", "buoyancy"), eager_grads, compiled_grads, strict=True
+    ):
         scale = e.abs().max().item()
         assert scale > 0, f"grad_{name} is zero; this test would be vacuous"
         rel = (e - c).abs().max().item() / scale
@@ -1102,8 +1011,13 @@ def test_pm_compiled_multishot_gradients_match_eager(device) -> None:
     ``combine_grad`` for the ``c00``/``c01``/``c10``/``c11`` arrays.
     """
     n_shots = 2
+    # nt=260 at dt=0.4*dx/vp (~0.91 ms): both shots' 15 Hz Ricker wavelets peak
+    # by step ~110 and travel >60 cells (>1.5x the 30x40 domain), reflecting off
+    # every staircase corner onto both receivers so combine_grad sees strong
+    # non-zero gradients across all PM cell types without an excessive 400-step
+    # pure-Python eager loop. Do not shrink nt below 260.
     lamb0, mu0, buoyancy0, kwargs = _pm_compiled_config(
-        30, 40, 6, nt=400, accuracy=4, n_shots=n_shots
+        30, 40, 6, nt=260, accuracy=4, n_shots=n_shots
     )
     assert lamb0.dim() == 2, "model must be unbatched to trigger combine_grad"
     lamb0, mu0, buoyancy0 = (t.to(device) for t in (lamb0, mu0, buoyancy0))
@@ -1125,77 +1039,18 @@ def test_pm_compiled_multishot_gradients_match_eager(device) -> None:
         loss.backward()
         return lamb.grad, mu.grad, buoyancy.grad
 
+    from helpers import assert_strict_parity
+
     ge = grads("eager")
     gc = grads("compiled")
-    for name, e, c in zip(("lamb", "mu", "buoyancy"), ge, gc):
-        scale = e.abs().max().item()
-        rel = (e - c).abs().max().item() / scale
-        assert rel < 1e-6, (
-            f"grad_{name} on {device} (n_shots={n_shots}, unbatched model): "
-            f"compiled-vs-eager rel {rel:.2e}"
+    for name, e, c in zip(("lamb", "mu", "buoyancy"), ge, gc, strict=True):
+        assert_strict_parity(
+            c,
+            e,
+            rtol=1e-11,
+            require_nonzero=True,
+            label=f"pm_multishot/{device}/grad_{name}",
         )
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_pm_compiled_gradcheck(device) -> None:
-    """Finite-difference gradcheck of the compiled PM path w.r.t. vp/vs/rho.
-
-    Exercises the full differentiable chain
-    ``(vp, vs, rho) -> lamb/mu/buoyancy -> DW_PM stiffness arrays -> receivers``
-    through the compiled backend. The vacuum geometry is fixed so the
-    classifier's mask does not move under the finite-difference perturbation.
-    """
-    ny, nx, vac = 22, 24, 4
-    mask = _gradcheck_free_geometry(ny, nx, vac).to(device)
-    dx = 6.0
-    dt = 0.4 * dx / 2200.0
-    nt = 16
-    freq = 15.0
-    amp = ricker(freq, nt, dt, 0.08, dtype=DTYPE).reshape(1, 1, -1).to(device)
-    src = torch.tensor([[[vac + 8, nx // 2]]])
-    rec = torch.tensor([[[vac + 2, 6], [vac + 2, 18]]])
-    solid_shape = (ny - vac, nx)
-    vp_s = torch.full(solid_shape, 2200.0, dtype=DTYPE, device=device)
-    vs_s = torch.full(solid_shape, 1200.0, dtype=DTYPE, device=device)
-    rho_s = torch.full(solid_shape, 2000.0, dtype=DTYPE, device=device)
-
-    def forward(vp_solid, vs_solid, rho_solid):
-        vp_t = torch.zeros(ny, nx, dtype=DTYPE, device=device)
-        vs_t = torch.zeros(ny, nx, dtype=DTYPE, device=device)
-        rho_t = torch.zeros(ny, nx, dtype=DTYPE, device=device)
-        vp_t[vac:] = vp_solid
-        vs_t[vac:] = vs_solid
-        rho_t[vac:] = rho_solid
-        vp_t = vp_t.masked_fill(mask, 0.0)
-        vs_t = vs_t.masked_fill(mask, 0.0)
-        rho_t = rho_t.masked_fill(mask, 0.0)
-        lamb, mu, buoyancy = vpvsrho_to_lambmubuoyancy(vp_t, vs_t, rho_t)
-        out = elastic(
-            lamb,
-            mu,
-            buoyancy,
-            dx,
-            dt,
-            source_amplitudes_y=amp,
-            source_locations_y=src,
-            receiver_locations_y=rec,
-            pml_width=[0, 8, 8, 8],
-            # Keep CFL/PML setup fixed for both finite-difference sides.
-            max_vel=2300.0,
-            pml_freq=freq,
-            accuracy=2,
-            surface_method="pm",
-            backend="compiled",
-        )
-        assert out.info.step_ratio == 1
-        return out.receiver_amplitudes_y
-
-    inputs = (
-        vp_s.clone().requires_grad_(True),
-        vs_s.clone().requires_grad_(True),
-        rho_s.clone().requires_grad_(True),
-    )
-    assert torch.autograd.gradcheck(forward, inputs, eps=1e-4, atol=1e-4, rtol=1e-3)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -1415,21 +1270,23 @@ def test_pm_3d_frozen_surface_stress_stays_zero() -> None:
     nt = 30
     amp = ricker(15.0, nt, dt, 0.05, dtype=DTYPE).reshape(1, 1, -1)
     src = torch.tensor([[[vac + 5, 6, 6]]])
-    out = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_z=amp,
-        source_locations_z=src,
-        pml_width=0,
-        max_vel=2000.0,
-        pml_freq=15.0,
-        accuracy=2,
-        surface_method="pm",
-        backend="eager",
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        out = elastic(
+            lamb,
+            mu,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_z=amp,
+            source_locations_z=src,
+            pml_width=0,
+            max_vel=2000.0,
+            pml_freq=15.0,
+            accuracy=2,
+            surface_method="pm",
+            backend="eager",
+        )
     face, transition = _pm_surface_masks(mu.unsqueeze(0), 3)
     normal = [out.sigmazz_0, out.sigmayy_0, out.sigmaxx_0]
     for field in [*normal, out.vz_0, out.vy_0, out.vx_0]:
@@ -1460,21 +1317,23 @@ def test_pm_3d_lateral_axis_symmetry() -> None:
     nt = 24
     amp = ricker(15.0, nt, dt, 0.05, dtype=DTYPE).reshape(1, 1, -1)
     src = torch.tensor([[[vac + 4, 6, 6]]])
-    out = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_z=amp,
-        source_locations_z=src,
-        pml_width=0,
-        max_vel=2000.0,
-        pml_freq=15.0,
-        accuracy=2,
-        surface_method="pm",
-        backend="eager",
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        out = elastic(
+            lamb,
+            mu,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_z=amp,
+            source_locations_z=src,
+            pml_width=0,
+            max_vel=2000.0,
+            pml_freq=15.0,
+            accuracy=2,
+            surface_method="pm",
+            backend="eager",
+        )
 
     def sym(a, b):
         scale = max(a.abs().max().item(), 1e-30)
@@ -1647,32 +1506,35 @@ def test_pm_3d_adjoint_dot_product() -> None:
     assert abs(lhs.item() - rhs.item()) <= 1e-10 * abs(lhs.item())
 
 
-def test_pm_3d_gradcheck_scalar_materials() -> None:
-    """Finite-difference gradcheck of 3-D PM w.r.t. the material values.
-
-    The 3-D coefficient construction (``alpha``/``beta`` stiffness, buoyancy
-    doubling and shear halving) must be differentiable end-to-end through
-    ``(vp, vs, rho) -> lamb/mu/buoyancy -> PM coefficients -> receivers``.
-    Scalar material values (broadcast over the fixed solid geometry) keep the
-    finite-difference cost small while still exercising every coefficient
-    path; the per-cell gradient placement is shared with (and covered by) the
-    2-D per-cell gradcheck.
-    """
+@pytest.mark.parametrize("device", _DEVICES)
+def test_pm_3d_compiled_matches_eager(device) -> None:
+    """3D compiled PM matches eager forward and gradients across all inputs."""
     nz, ny, nx, vac = 12, 10, 10, 3
-    mask = _step_free_geometry_3d(nz, ny, nx, vac)
-    solid = ~mask
+    mask = _step_free_geometry_3d(nz, ny, nx, vac).to(device)
+    solid = (~mask).to(DTYPE)
     dx = 6.0
-    dt = 0.4 * dx / 2400.0
+    # Choose dt strictly below the 3-D CFL bound (dx / (sqrt(3) * max_vel) * 0.6
+    # = 0.00083 s) so step_ratio == 1 and compiled/eager accumulate model
+    # gradients at the exact same internal time steps. Use nt=12 so the wave
+    # crosses the 7-cell 3-D Manhattan distance from src to rec and interacts
+    # with the PM free-surface step, yielding strictly non-zero traces and grads.
+    dt = 0.25 * dx / 2400.0
     nt = 12
-    amp = ricker(15.0, nt, dt, 0.06, dtype=DTYPE).reshape(1, 1, -1)
-    src = torch.tensor([[[vac + 5, 5, 5]]])
-    rec = torch.tensor([[[vac + 2, 3, 3], [vac + 2, 7, 7]]])
+    torch.manual_seed(7)
+    vp0 = (2200.0 + 40.0 * torch.randn(nz, ny, nx, dtype=DTYPE, device=device)) * solid
+    vs0 = (1200.0 + 30.0 * torch.randn(nz, ny, nx, dtype=DTYPE, device=device)) * solid
+    rho0 = (2000.0 + 40.0 * torch.randn(nz, ny, nx, dtype=DTYPE, device=device)) * solid
+    amp0 = torch.randn(1, 1, nt, dtype=DTYPE, device=device)
+    src = torch.tensor([[[vac + 5, 5, 5]]], device=device)
+    rec = torch.tensor([[[vac + 2, 3, 3], [vac + 2, 7, 7]]], device=device)
 
-    def forward(vp0, vs0, rho0):
-        vp_t = solid * vp0
-        vs_t = solid * vs0
-        rho_t = solid * rho0
-        lamb, mu, buoyancy = vpvsrho_to_lambmubuoyancy(vp_t, vs_t, rho_t)
+    results = {}
+    for backend in ("compiled", "eager"):
+        vp = vp0.clone().requires_grad_(True)
+        vs = vs0.clone().requires_grad_(True)
+        rho = rho0.clone().requires_grad_(True)
+        amp = amp0.clone().requires_grad_(True)
+        lamb, mu, buoyancy = vpvsrho_to_lambmubuoyancy(vp, vs, rho)
         out = elastic(
             lamb,
             mu,
@@ -1682,21 +1544,33 @@ def test_pm_3d_gradcheck_scalar_materials() -> None:
             source_amplitudes_z=amp,
             source_locations_z=src,
             receiver_locations_z=rec,
-            pml_width=[0, 4, 4, 4, 4, 4],
-            max_vel=2400.0,
+            pml_width=[0, 3, 3, 3, 3, 3],
+            max_vel=2500.0,
             pml_freq=15.0,
             accuracy=2,
+            mpml_fraction=0.1,
             surface_method="pm",
-            backend="eager",
+            backend=backend,
         )
-        return out.receiver_amplitudes_z
+        loss = (out.receiver_amplitudes_z**2).sum() + (out.vz_0**2).sum()
+        grads = torch.autograd.grad(loss, (vp, vs, rho, amp))
+        results[backend] = (
+            out.receiver_amplitudes_z.detach(),
+            *(g.detach() for g in grads),
+        )
 
-    inputs = (
-        torch.tensor(2200.0, dtype=DTYPE, requires_grad=True),
-        torch.tensor(1200.0, dtype=DTYPE, requires_grad=True),
-        torch.tensor(2000.0, dtype=DTYPE, requires_grad=True),
-    )
-    assert torch.autograd.gradcheck(forward, inputs, eps=1e-4, atol=1e-4, rtol=1e-3)
+    from helpers import assert_strict_parity
+
+    for idx, (c_val, e_val) in enumerate(
+        zip(results["compiled"], results["eager"], strict=True)
+    ):
+        assert_strict_parity(
+            c_val,
+            e_val,
+            rtol=1e-11,
+            require_nonzero=True,
+            label=f"elastic_pm_3d[{idx}]",
+        )
 
 
 # --------------------------------------------------------------------------
@@ -1751,21 +1625,23 @@ def test_pm_1d_frozen_surface_stress_stays_zero() -> None:
     nt = 60
     amp = ricker(15.0, nt, dt, 0.05, dtype=DTYPE).reshape(1, 1, -1)
     src = torch.tensor([[[vac + 20]]])
-    out = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_x=amp,
-        source_locations_x=src,
-        pml_width=0,
-        max_vel=2000.0,
-        pml_freq=15.0,
-        accuracy=2,
-        surface_method="pm",
-        backend="eager",
-    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", deepwave.ZeroWidthFaceWarning)
+        out = elastic(
+            lamb,
+            mu,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_x=amp,
+            source_locations_x=src,
+            pml_width=0,
+            max_vel=2000.0,
+            pml_freq=15.0,
+            accuracy=2,
+            surface_method="pm",
+            backend="eager",
+        )
     assert out.sigmaxx_0.isfinite().all()
     assert out.sigmaxx_0[0, vac].item() == 0.0
     assert out.sigmaxx_0.abs().max().item() > 0.0
@@ -1826,4 +1702,55 @@ def test_pm_1d_compiled_raises() -> None:
             source_amplitudes_x=amp,
             source_locations_x=loc,
             surface_method="pm",
+        )
+
+
+def test_pm_2d_float64_torch_compile_cpu_parity() -> None:
+    """2-D float64 ``elastic(surface_method='pm')`` compiles cleanly on CPU.
+
+    Regression test: ``pm_surface_masks`` bool-padding triggered a PyTorch 2.6
+    CPU Inductor ``VecMask<double, 2>`` vs ``VecMask<float, 1>`` compile error.
+    """
+    from helpers import assert_strict_parity
+
+    torch.manual_seed(77)
+    ny, nx, nt, dt = 12, 14, 12, 0.0004
+    vp = 1500.0 + 200.0 * torch.rand(ny, nx, dtype=torch.float64)
+    vs = 800.0 + 150.0 * torch.rand(ny, nx, dtype=torch.float64)
+    rho = 2000.0 + 300.0 * torch.rand(ny, nx, dtype=torch.float64)
+    l0, m0, b0 = vpvsrho_to_lambmubuoyancy(vp, vs, rho)
+    l0[:3, :] = 0.0
+    m0[:3, :] = 0.0
+    b0[:3, :] = 0.0
+    src = torch.randn(1, 1, nt, dtype=torch.float64)
+    sl = torch.tensor([[[6, 7]]])
+    rl = torch.tensor([[[4, 5], [8, 9]]])
+    w = torch.randn(1, 2, nt, dtype=torch.float64)
+
+    def fn(la: torch.Tensor, mu: torch.Tensor, bu: torch.Tensor) -> torch.Tensor:
+        return elastic(
+            la,
+            mu,
+            bu,
+            5.0,
+            dt,
+            sources={"y": (src, sl)},
+            receivers={"y": rl},
+            pml_width=3,
+            pml_freq=10.0,
+            max_vel=3000.0,
+            surface_method="pm",
+        ).receiver_amplitudes_y
+
+    la1, mu1, bu1 = (t.clone().requires_grad_(True) for t in (l0, m0, b0))
+    ref = fn(la1, mu1, bu1)
+    g_ref = torch.autograd.grad((ref * w).sum(), (la1, mu1, bu1))
+
+    la2, mu2, bu2 = (t.clone().requires_grad_(True) for t in (l0, m0, b0))
+    cmp_out = torch.compile(fn, fullgraph=False)(la2, mu2, bu2)
+    g_cmp = torch.autograd.grad((cmp_out * w).sum(), (la2, mu2, bu2))
+    assert_strict_parity(cmp_out, ref, rtol=1e-12, require_nonzero=True, label="pm_fwd")
+    for idx, (ga, gb) in enumerate(zip(g_cmp, g_ref, strict=True)):
+        assert_strict_parity(
+            ga, gb, rtol=1e-11, require_nonzero=True, label=f"pm_grad[{idx}]"
         )

@@ -177,7 +177,7 @@ def _forwarded_url(downloaded: Path, url: str) -> str | None:
     """
     if downloaded.stat().st_size > 4096:
         return None
-    text = downloaded.read_text(errors="replace")
+    text = downloaded.read_text(errors="replace", encoding="utf-8")
     match = re.search(
         r"location\.href\s*=\s*((?:'[^']*'\s*\+\s*)+)s\b", text
     )

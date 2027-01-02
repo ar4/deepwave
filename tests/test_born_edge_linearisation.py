@@ -28,6 +28,15 @@ from torch.func import jvp
 
 import deepwave
 
+# Deliberately exercises non-zero edge perturbations (MigrationWarning) on a
+# compact coarse elastic grid (5.39 cells/wavelength) under -W error.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore::deepwave.MigrationWarning"),
+    pytest.mark.filterwarnings(
+        r"ignore:At least six grid cells per wavelength.*:UserWarning"
+    ),
+]
+
 _N = 16
 _NT = 24
 _DX = 5.0
@@ -128,7 +137,7 @@ def test_born_is_the_linearisation_for_an_edge_perturbation(
         born_spec.bg_receiver_locations_kwarg(receiver_channel): receiver_locations,
         **_config(),
     }
-    for name, perturbation in zip(model_names, perturbations):
+    for name, perturbation in zip(model_names, perturbations, strict=True):
         born_kwargs["d" + name] = perturbation
 
     out = getattr(deepwave, born)(*models, _DX, _DT, backend=backend, **born_kwargs)

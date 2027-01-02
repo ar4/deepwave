@@ -1,7 +1,10 @@
 Material models and physical scope
 ===================================
 
-This page states the constitutive assumptions behind the propagators. A tensor
+This conceptual reference page (there is no ``deepwave.materials`` Python
+module; parameter converters such as :func:`deepwave.vpvsrho_to_lambmubuoyancy`
+live at top-level ``deepwave``) states the constitutive assumptions behind
+the propagators. A tensor
 with the right shape and finite entries is not necessarily a physical material.
 Deepwave validates the family conditions below when ordinary model values are
 readable, before propagation or planning, and never projects a model into an
@@ -125,10 +128,13 @@ in :doc:`elastic` and :doc:`boundaries`.
 In 2D, Deepwave keeps the in-plane P-SV displacement/velocity and stress
 components: the omitted displacement and its spatial derivatives vanish.
 This is a plane-strain restriction, not a plane-stress reduction of the Lamé
-parameters. The retained strain energy is positive for :math:`\mu>0` and
-:math:`\lambda+\mu>0`. These weaker conditions suffice for the restricted
-2D system; a model intended as a physical 3D material should satisfy the full
-3D conditions above. In 1D only the longitudinal modulus
+parameters. For lossless 2D ``elastic``, the retained strain energy is positive
+for :math:`\mu>0` and :math:`\lambda+\mu>0`. By contrast, 2D ``viscoelastic``
+uses Carcione's bulk/deviatoric 3D modulus decomposition, so it requires the
+3D bulk modulus :math:`K_3=\lambda+\frac{2\mu}{3}>0` even in 2D. These weaker
+2D lossless conditions suffice for the restricted 2D system; a model intended
+as a physical 3D material should satisfy the full 3D conditions above. In 1D
+only the longitudinal modulus
 :math:`M=\lambda+2\mu>0` enters. The elastic ``p`` receiver is minus the mean
 of the retained normal stresses; in 2D that is not the 3D thermodynamic
 pressure. The source-conversion derivation in :doc:`units` keeps this distinction.
@@ -186,8 +192,10 @@ The propagator checks these conditions when values can be inspected, using a
 scaled normal-block comparison that avoids squaring large stiffnesses.
 This is the pseudo-acoustic approximation of
 `Duveneck et al. (2008) <https://doi.org/10.1190/1.3059320>`_, not a general
-anisotropic fluid: its extra pseudo-shear mode and the model-changing
-``source_taper`` option are described in :doc:`acoustic_vti`.
+anisotropic fluid: its extra pseudo-shear mode and the
+:func:`deepwave.anisotropy.isotropic_source_taper` /
+:func:`deepwave.anisotropy.elliptical_source_taper` helpers are described in
+:doc:`acoustic_vti`.
 
 .. _aligned-grid-energy:
 
@@ -214,7 +222,7 @@ Deepwave's relevant implementation choices are:
 
 These statements correspond to ``elastic.prepare_parameters``,
 ``elastic_vti.prepare_parameters``, and
-``_staggered_grid.stagger_density_arithmetic_mean``. Harmonic modulus and
+``_physics.stencils.stagger_density_arithmetic_mean``. Harmonic modulus and
 arithmetic density averaging are discussed in
 `Moczo et al. (2002) <https://doi.org/10.1785/0120010167>`_; this citation
 provides context, not a claim that Deepwave implements every averaging detail
@@ -224,7 +232,7 @@ For the lossless interior on an infinite uniform grid (or with vanishing
 boundary terms), let :math:`D` form normal strain rates and **engineering**
 shear strain rates from velocity. Its entries have units inverse length;
 engineering shear rate is :math:`\partial_i v_j+\partial_j v_i`. The paired
-integer/half-grid stencils in ``staggered_grid.h`` and ``_staggered_grid.py``
+integer/half-grid stencils in ``dw_stencils.h`` and ``_physics/stencils.py``
 obey summation by parts: their reverse shifted difference is the negative
 transpose. This follows term by term from the antisymmetric difference
 weights at each supported spatial order, before applying boundary fills.
@@ -291,14 +299,13 @@ For :math:`x_l=\omega\tau_{\sigma,l}`, its normalised complex modulus is
 
 Here the harmonic convention is :math:`e^{i\omega t}`; positive imaginary
 modulus denotes loss. The fit approximates the denominator by :math:`1/Q`
-and treats the numerator as approximately one. It therefore does not enforce
-the supplied target Q exactly at low Q. Individual weights may be signed:
-aggregate loss, rather than the sign of one weight alone, determines whether
-the response is dissipative at a frequency. Large cancellation can impair
-numerical accuracy, particularly for many mechanisms in a narrow band. Neither
-the fit nor the elastic interior-energy argument proves passivity for every
-possible fitted configuration; the documented approximation should be checked
-against the attenuation required for the scientific application.
+and treats the numerator as approximately one, constraining all mechanism
+weights :math:`w_l \ge 0` via nonnegative least squares so the loss part
+remains nonnegative at every frequency. It therefore does not enforce
+the supplied target Q exactly at low Q (nor does the weak-loss fit alone
+prove discrete coupled stability for every possible grid configuration);
+the documented approximation should be checked against the attenuation
+required for the scientific application.
 
 Positive infinite ``q`` represents an exactly lossless cell for both the
 single- and multiple-mechanism attenuation models. It may be mixed with

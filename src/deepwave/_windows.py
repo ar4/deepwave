@@ -79,4 +79,7 @@ def weights(x: torch.Tensor, kind: str) -> torch.Tensor:
         return 0.5 * (1 + torch.cos(math.pi * x))
     if canonical == "hamming":
         return 0.54 + 0.46 * torch.cos(math.pi * x)
-    return 0.42 + 0.5 * torch.cos(math.pi * x) + 0.08 * torch.cos(2 * math.pi * x)
+    # Clamp tiny negative endpoint roundoff (-1.5e-8 in float32 at |x| == 1).
+    return (
+        0.42 + 0.5 * torch.cos(math.pi * x) + 0.08 * torch.cos(2 * math.pi * x)
+    ).clamp_min(0.0)

@@ -1,4 +1,4 @@
-target-version = "py39"
+target-version = "py310"
 line-length = 88
 
 [lint]
@@ -23,6 +23,7 @@ ignore = [
     "TRY301",
     "EM101",
     "EM102",
+    "ISC004",
 ]
 
 [lint.pydocstyle]
@@ -36,33 +37,30 @@ convention = "google"
 # test_adjoint_symbolic.py deliberately quotes C kernel source verbatim in
 # comments next to each transcribed expression (the point of the audit is that
 # the transcription is auditable), which ERA001 misreads as commented-out code.
-"tests/test_adjoint_symbolic.py" = ["ANN", "S101", "PT028", "INP001", "ERA001"]
+"tests/test_adjoint_symbolic.py" = ["ERA001"]
 
 # These helpers are invoked and finish inside the same loop iteration; none
 # escape with a late-bound loop variable. Restrict the exception to the files
 # inspected for those lifetimes, so new tests retain the closure safety check.
 "tests/test_capabilities.py" = ["B023"]
-"tests/test_elastic.py" = ["B023"]
 "tests/test_example_training_review.py" = ["B023"]
 "tests/test_release_repairs.py" = ["B023"]
-"tests/test_scalar_born.py" = ["B023"]
 "tests/test_vti_oblique_interface.py" = ["B023"]
 "tests/test_vti_physics.py" = ["B023"]
 
-# These modules implement uniform propagator/transform callbacks. Remaining
-# unused positions include ndim, storage_path, fd_coeffs, torch.func rule inputs,
-# and backward context outputs. _common also retains public legacy eps keywords.
-# Keep other modules, including checkpointing and memory planning, checked.
-"src/deepwave/_common.py" = ["ARG001"]
-"src/deepwave/_engine.py" = ["ARG001"]
-"src/deepwave/_staggered_grid.py" = ["ARG001"]
-"src/deepwave/acoustic.py" = ["ARG001", "ARG004"]
-"src/deepwave/acoustic_vti.py" = ["ARG001"]
-"src/deepwave/elastic.py" = ["ARG001", "ARG004"]
-"src/deepwave/elastic_born.py" = ["ARG001"]
-"src/deepwave/elastic_vti.py" = ["ARG001"]
-"src/deepwave/scalar.py" = ["ARG001", "ARG004", "ARG005"]
-"src/deepwave/scalar_born.py" = ["ARG001", "ARG005"]
-"src/deepwave/viscoacoustic.py" = ["ARG001"]
+# Public propagator modules keep annotation types at runtime so
+# typing.get_type_hints(deepwave.<propagator>) resolves cleanly.
+"src/deepwave/acoustic.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/acoustic_born.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/acoustic_vti.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/elastic.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/elastic_born.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/elastic_vti.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/scalar.py" = ["ARG001", "ARG005", "TC001", "TC003"]
+"src/deepwave/scalar_born.py" = ["ARG001", "ARG005", "TC001", "TC003"]
+"src/deepwave/viscoacoustic.py" = ["ARG001", "TC001", "TC003"]
+"src/deepwave/viscoelastic.py" = ["ARG001", "TC001", "TC003"]
 # Pytest supplies this hook argument even when only the report is needed.
 "scripts/_release_pytest_plugin.py" = ["ARG002"]
+# Build helper script shipped alongside native C/CUDA sources, not a runtime package.
+"src/deepwave/native/*.py" = ["INP001"]

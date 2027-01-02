@@ -31,6 +31,11 @@
       "reason": ""
     },
     {
+      "path": "docs/example_custom_pde.py",
+      "category": "cpu",
+      "reason": ""
+    },
+    {
       "path": "docs/example_distributed_ddp.py",
       "category": "multi_gpu",
       "reason": "Demonstrates multi-GPU training with torch.nn.parallel.DistributedDataParallel, so it needs two or more CUDA devices to demonstrate anything, which no CI runner here provides."
@@ -186,12 +191,22 @@
       "reason": ""
     },
     {
+      "path": "docs/example_tti_ops.py",
+      "category": "cpu",
+      "reason": ""
+    },
+    {
       "path": "docs/example_ultrasound.py",
       "category": "cpu",
       "reason": ""
     },
     {
       "path": "docs/example_viscoacoustic.py",
+      "category": "cpu",
+      "reason": ""
+    },
+    {
+      "path": "docs/example_viscoelastic.py",
       "category": "cpu",
       "reason": ""
     },

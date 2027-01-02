@@ -55,7 +55,7 @@ def test_finite_record_sampling_error(family, frequency, nt, record_property):
             )
         channel = spec.receiver_channels(2)[0]
         kwargs[spec.receiver_locations_kwarg(channel)] = receivers
-        if family == "viscoacoustic":
+        if family in ("viscoacoustic", "viscoelastic"):
             kwargs["q_freq"] = 25.0
         output = function(*positional, 5.0, dt, **kwargs)
         trace = getattr(output, spec.receiver_output_name(channel))

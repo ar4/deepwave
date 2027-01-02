@@ -19,24 +19,26 @@ import os
 import shutil
 import tempfile
 import threading
+from collections.abc import Sequence
 from enum import IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union, cast
+from typing import Literal, Optional, cast
 from uuid import uuid4
 
 import torch
 
-from deepwave._exceptions import DeepwaveOSError, DeepwaveValueError
+from deepwave._exceptions import (
+    DeepwaveOSError,
+    DeepwaveTypeError,
+    DeepwaveValueError,
+)
 
-if TYPE_CHECKING:  # pragma: no cover -- typing only; keeps this module a leaf
-    from deepwave.types import StorageMode as _StorageModeStr
-    from deepwave.types import StoragePath
+_StorageModeStr = Literal["device", "cpu", "disk", "none"]
+StoragePath = str | os.PathLike[str]
 
-#: The four values ``mode`` accepts, in the order the error message lists
-#: them. Single-sourced here so that :class:`Storage`, the engine's
-#: ``resolve_storage_mode`` and :func:`deepwave.estimate_memory` cannot drift
-#: apart in either the accepted set or the wording of the rejection.
 STORAGE_MODES: tuple[str, ...] = ("device", "cpu", "disk", "none")
+STORAGE_DEFAULT = None
+_EMPTY_STORAGE_TENSOR: torch.Tensor = torch.empty(0)
 
 
 def storage_mode_error_message(value: object) -> str:
@@ -68,6 +70,14 @@ class StorageMode(IntEnum):
     NONE = 3
 
 
+_MODE_MAP: dict[str, StorageMode] = {
+    "device": StorageMode.DEVICE,
+    "cpu": StorageMode.CPU,
+    "disk": StorageMode.DISK,
+    "none": StorageMode.NONE,
+}
+
+
 def storage_mode_enum(value: object) -> StorageMode:
     """Maps a ``storage_mode`` string to the backend's internal enum.
 
@@ -86,23 +96,12 @@ def storage_mode_enum(value: object) -> StorageMode:
         DeepwaveValueError: If ``value`` is not one of the four modes.
 
     """
-    modes = {
-        "device": StorageMode.DEVICE,
-        "cpu": StorageMode.CPU,
-        "disk": StorageMode.DISK,
-        "none": StorageMode.NONE,
-    }
-    if not isinstance(value, str) or value not in modes:
+    if not isinstance(value, str) or value not in _MODE_MAP:
         raise DeepwaveValueError(storage_mode_error_message(value))
-    return modes[value]
+    return _MODE_MAP[value]
 
 
-#: ``None`` means no explicit policy; a Module forward inherits its constructor
-#: policy, while a functional call uses :class:`Storage` defaults.
-STORAGE_DEFAULT = None
-
-
-def format_bytes(n: Union[int, float]) -> str:
+def format_bytes(n: int | float) -> str:
     """Renders a byte count in the largest unit that keeps it readable.
 
     Args:
@@ -116,11 +115,9 @@ def format_bytes(n: Union[int, float]) -> str:
     size = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(size) < 1000.0 or unit == "TB":
-            if unit == "B":
-                return f"{int(size)} B"
-            return f"{size:.1f} {unit}"
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1000.0
-    raise AssertionError  # the loop always returns
+    raise AssertionError
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,25 +169,60 @@ class Storage:
         lossy_compression: If True, store the history as 8-bit block max-abs
             quantisation. **This is lossy and it changes the model gradient**
             -- see :func:`deepwave.scalar`'s ``storage_compression``
-            entry for the measured error and what is unaffected. Defaults to
-            False.
+            entry for the measured error and what is unaffected. Mutually
+            exclusive with ``dtype=torch.bfloat16``. Defaults to False.
+        dtype: Optional reduced-precision storage dtype for the forward
+            wavefield history: ``None`` (default, store in the simulation's
+            native ``float32``/``float64`` dtype) or ``torch.bfloat16``
+            (half-precision bfloat16 snapshots, halving storage footprint in
+            ``float32`` and quartering it in ``float64`` with ~0.1--0.4%
+            typical model-gradient change). Mutually exclusive with
+            ``lossy_compression=True``. Ignored with a warning when
+            ``mode="none"``.
 
     """
 
-    mode: "_StorageModeStr" = "device"
-    path: Optional["StoragePath"] = None
+    mode: _StorageModeStr = "device"
+    path: StoragePath | None = None
     lossy_compression: bool = False
+    dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
         """Validates the policy fields, raising or warning as each deserves."""
         if self.mode not in STORAGE_MODES:
             raise DeepwaveValueError(storage_mode_error_message(self.mode))
-        # A path that no mode will read, and compression that no mode will
-        # apply, are both harmless but always mistakes worth naming: the user
-        # believes they configured something. Warn rather than raise, because
-        # sweeping one Storage across several modes is a legitimate pattern
-        # and stripping the field at each step would be worse than the noise.
-        from deepwave._common import _warn_once_per_cause
+        if not isinstance(self.lossy_compression, bool):
+            raise DeepwaveTypeError(
+                "Storage.lossy_compression must be a bool, "
+                f"got {type(self.lossy_compression).__name__}."
+            )
+        if self.path is not None:
+            if not isinstance(self.path, (str, os.PathLike)):
+                raise DeepwaveTypeError(
+                    "Storage.path must be a str, os.PathLike, or None, "
+                    f"got {type(self.path).__name__}."
+                )
+            path_str = os.fspath(self.path)
+            if not isinstance(path_str, str):
+                raise DeepwaveTypeError(
+                    "Storage.path must resolve to a str path, "
+                    f"got {type(path_str).__name__}."
+                )
+            if self.mode == "disk" and path_str == "":
+                raise DeepwaveValueError(
+                    "Storage.path must not be empty when mode='disk'; "
+                    "pass None to use the system temporary directory."
+                )
+        if self.dtype is not None and self.dtype != torch.bfloat16:
+            raise DeepwaveValueError(
+                f"Storage.dtype must be None or torch.bfloat16, but got {self.dtype!r}."
+            )
+        if self.lossy_compression and self.dtype is not None:
+            raise DeepwaveValueError(
+                "Pass either lossy_compression=True (8-bit block quantisation) "
+                "or dtype=torch.bfloat16, not both."
+            )
+        from deepwave._engine.validation import _warn_once_per_cause
 
         if self.path is not None and self.mode != "disk":
             _warn_once_per_cause(
@@ -208,17 +240,26 @@ class Storage:
                 UserWarning,
                 stacklevel=4,
             )
+        if self.dtype is not None and self.mode == "none":
+            _warn_once_per_cause(
+                "storage_dtype_ignored",
+                f"dtype={self.dtype} is ignored when mode='none', which "
+                "stores no wavefield history.",
+                UserWarning,
+                stacklevel=4,
+            )
 
     def __repr__(self) -> str:
-        """One short line that never invents a path it was not given."""
+        """Short summary showing unresolved default path honestly."""
         path = (
             "None (resolved at call time)"
             if self.path is None
             else repr(os.fspath(self.path))
         )
+        dtype_part = "" if self.dtype is None else f", dtype={self.dtype}"
         return (
             f"Storage(mode={self.mode!r}, path={path}, "
-            f"lossy_compression={self.lossy_compression})"
+            f"lossy_compression={self.lossy_compression}{dtype_part})"
         )
 
     __str__ = __repr__
@@ -228,22 +269,21 @@ Storage.__module__ = "deepwave"
 
 
 def _describe(name: str, value: object) -> str:
-    """Renders one ``name=value`` pair for a conflict message."""
     if isinstance(value, os.PathLike):
         value = os.fspath(value)
     return f"{name}={value!r}"
 
 
 def resolve_storage(
-    storage: Optional[Union[str, Storage]] = STORAGE_DEFAULT,
+    storage: str | Storage | None = STORAGE_DEFAULT,
     storage_mode: Optional["_StorageModeStr"] = None,
     storage_path: Optional["StoragePath"] = None,
-    storage_compression: Optional[bool] = None,
-) -> Optional[Storage]:
+    storage_compression: bool | None = None,
+) -> Storage | None:
     """Collapses the four spellings of the storage policy into one answer.
 
     This is the single funnel. Every entry point that accepts storage
-    arguments -- the nine functionals, the nine Modules' ``__init__`` and
+    arguments -- the ten functionals, the ten Modules' ``__init__`` and
     ``forward``, :func:`deepwave.checkpointing.run_segments`,
     :func:`deepwave.estimate_memory` and :func:`deepwave.plan` -- calls it, so
     the conflict rules and the alias mapping cannot differ between them.
@@ -267,15 +307,16 @@ def resolve_storage(
             argument.
 
     """
-    individual = [
-        ("storage_mode", storage_mode),
-        ("storage_path", storage_path),
-        ("storage_compression", storage_compression),
+    given = [
+        (name, value)
+        for name, value in (
+            ("storage_mode", storage_mode),
+            ("storage_path", storage_path),
+            ("storage_compression", storage_compression),
+        )
+        if value is not None
     ]
-    given = [(name, value) for name, value in individual if value is not None]
-    storage_given = storage is not None
-
-    if storage_given and given:
+    if storage is not None and given:
         combined = ", ".join(_describe(name, value) for name, value in given)
         raise DeepwaveValueError(
             "Pass either storage= or the individual storage_mode/"
@@ -285,28 +326,27 @@ def resolve_storage(
             "storage=deepwave.Storage(mode='disk', path='/scratch') is the "
             "combined form."
         )
-
-    if storage_given:
+    if storage is not None:
         if isinstance(storage, Storage):
             return storage
         if isinstance(storage, str):
-            # Validation (and the shared message) happens in __post_init__,
-            # which is why the cast is safe: a value outside the Literal
-            # raises there rather than reaching a caller.
             return Storage(mode=cast("_StorageModeStr", storage))
         raise DeepwaveValueError(
             "storage must be a mode string ('device', 'cpu', 'disk' or "
             f"'none') or a deepwave.Storage, but got {storage!r} of type "
             f"{type(storage).__name__}."
         )
-
     if not given:
         return None
-
+    if storage_compression is not None and not isinstance(storage_compression, bool):
+        raise DeepwaveTypeError(
+            "storage_compression must be a bool, "
+            f"got {type(storage_compression).__name__}."
+        )
     return Storage(
         mode="device" if storage_mode is None else storage_mode,
         path=storage_path,
-        lossy_compression=bool(storage_compression),
+        lossy_compression=False if storage_compression is None else storage_compression,
     )
 
 
@@ -323,6 +363,7 @@ class ResolvedStorage:
     path: str
     lossy_compression: bool
     used_default_path: bool
+    dtype: torch.dtype | None = None
 
     def as_storage(self) -> Storage:
         """The public view recorded in :attr:`deepwave.RunInfo.storage`.
@@ -335,6 +376,7 @@ class ResolvedStorage:
             mode=self.mode,
             path=self.path if self.mode == "disk" else None,
             lossy_compression=self.lossy_compression,
+            dtype=self.dtype if self.mode != "none" else None,
         )
 
 
@@ -356,9 +398,14 @@ def downgraded_storage_mode(
         The mode that will actually be used.
 
     """
-    if str(device) == "cpu" and mode == "cpu":
-        return "device"
-    return mode
+    try:
+        is_cpu = (
+            isinstance(device, (str, torch.device))
+            and torch.device(device).type == "cpu"
+        )
+    except (TypeError, RuntimeError):
+        is_cpu = str(device) == "cpu"
+    return "device" if is_cpu and mode == "cpu" else mode
 
 
 def resolved_storage_for_device(storage: ResolvedStorage, device: object) -> Storage:
@@ -372,9 +419,13 @@ def resolved_storage_for_device(storage: ResolvedStorage, device: object) -> Sto
         The :class:`Storage` recorded in :attr:`deepwave.RunInfo.storage`.
 
     """
-    return dataclasses.replace(
-        storage, mode=downgraded_storage_mode(storage.mode, device)
-    ).as_storage()
+    mode = downgraded_storage_mode(storage.mode, device)
+    return Storage(
+        mode=mode,
+        path=storage.path if mode == "disk" else None,
+        lossy_compression=storage.lossy_compression,
+        dtype=storage.dtype if mode != "none" else None,
+    )
 
 
 def default_storage_directory() -> str:
@@ -403,7 +454,7 @@ def default_storage_directory() -> str:
     return tempfile.gettempdir()
 
 
-def materialise_storage(policy: Optional[Storage]) -> ResolvedStorage:
+def materialise_storage(policy: Storage | None) -> ResolvedStorage:
     """Fills in the parts of a storage policy that depend on the call.
 
     Resolving the path here, rather than in a default-argument expression, is
@@ -423,19 +474,24 @@ def materialise_storage(policy: Optional[Storage]) -> ResolvedStorage:
     if policy is None:
         policy = Storage()
     used_default_path = policy.path is None
-    path = (
-        default_storage_directory() if policy.path is None else os.fspath(policy.path)
-    )
+    if policy.path is None:
+        path = (
+            ""
+            if policy.mode != "disk" and torch.compiler.is_compiling()
+            else default_storage_directory()
+        )
+    else:
+        path = os.fspath(policy.path)
     return ResolvedStorage(
         mode=policy.mode,
         path=path,
         lossy_compression=policy.lossy_compression,
         used_default_path=used_default_path,
+        dtype=policy.dtype if policy.mode != "none" else None,
     )
 
 
-def _free_bytes(path: str) -> Optional[int]:
-    """The free space at ``path``, or None if the question cannot be asked."""
+def _free_bytes(path: str) -> int | None:
     try:
         return int(shutil.disk_usage(path).free)
     except OSError:
@@ -443,7 +499,7 @@ def _free_bytes(path: str) -> Optional[int]:
 
 
 def warn_if_storage_path_too_small(
-    path: str, history_bytes: Optional[int], stacklevel: int = 3
+    path: str, history_bytes: int | None, stacklevel: int = 3
 ) -> None:
     """Warns when the chosen disk-storage directory looks too small.
 
@@ -463,7 +519,7 @@ def warn_if_storage_path_too_small(
     free = _free_bytes(path)
     if free is None or free >= history_bytes:
         return
-    from deepwave._common import _warn_once_per_cause
+    from deepwave._engine.validation import _warn_once_per_cause
 
     _warn_once_per_cause(
         "storage_path_too_small",
@@ -477,9 +533,7 @@ def warn_if_storage_path_too_small(
 
 
 def warn_if_default_disk_path(
-    storage: ResolvedStorage,
-    history_bytes: Optional[int],
-    stacklevel: int,
+    storage: ResolvedStorage, history_bytes: int | None, stacklevel: int
 ) -> None:
     """Warns that ``mode="disk"`` fell back to the system temporary directory.
 
@@ -497,12 +551,12 @@ def warn_if_default_disk_path(
     """
     if storage.mode != "disk" or not storage.used_default_path:
         return
-    from deepwave._common import _warn_once_per_cause
+    from deepwave._engine.validation import _warn_once_per_cause
 
     size_clause = (
         ""
         if history_bytes is None
-        else (f" This run's wavefield history is about {format_bytes(history_bytes)}.")
+        else f" This run's wavefield history is about {format_bytes(history_bytes)}."
     )
     free = _free_bytes(storage.path)
     free_clause = "" if free is None else f" (this one has {format_bytes(free)} free)"
@@ -530,7 +584,7 @@ class TemporaryStorage:
         self,
         base_path: str,
         num_files: int,
-        history_bytes: Optional[int] = None,
+        history_bytes: int | None = None,
     ) -> None:
         """Initialise the temporary storage.
 
@@ -545,9 +599,6 @@ class TemporaryStorage:
         try:
             self.base_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            # Without this the user sees a bare PermissionError/FileNotFound
-            # naming a generated subdirectory they never chose, with nothing
-            # to connect it to the argument that chose its parent.
             needs = (
                 ""
                 if history_bytes is None
@@ -563,63 +614,64 @@ class TemporaryStorage:
                 "instead."
             ) from e
         warn_if_storage_path_too_small(str(self.base_dir), history_bytes)
-        self.filenames: list[bytes] = []
-
-        for i in range(num_files):
-            self.filenames.append(str(self.base_dir / f"shot_{i}.bin").encode("utf-8"))
-
+        self.filenames = [
+            str(self.base_dir / f"shot_{i}.bin").encode("utf-8")
+            for i in range(num_files)
+        ]
         self.filenames_ptr = (ctypes.c_char_p * len(self.filenames))(*self.filenames)
 
     def get_filenames_ptr(self) -> ctypes.Array[ctypes.c_char_p]:
-        """Return a pointer to the array of filenames."""
+        """Return a ctypes pointer array of UTF-8 encoded filenames."""
         return self.filenames_ptr
 
     def close(self) -> None:
-        """Close the storage and remove the temporary directory."""
+        """Remove the temporary directory if it still exists."""
         if self.base_dir.exists():
             with contextlib.suppress(OSError):
                 shutil.rmtree(self.base_dir)
 
     def __del__(self) -> None:
-        """Destructor to ensure cleanup."""
+        """Clean up temporary files on garbage collection."""
         self.close()
 
 
 class IntermediateStorage:
-    """Stores pointers to wavefield storage for a single allocation."""
+    """Holds staging/storage tensors and optional disk handle for one slot."""
 
     def __init__(
         self,
         store_1a: torch.Tensor,
-        store_1b: torch.Tensor,
         store_2: torch.Tensor,
         store_3: torch.Tensor,
-        temporary_storage: Optional[TemporaryStorage],
+        temporary_storage: TemporaryStorage | None,
+        *,
+        slot_shape: tuple[int, ...] | None = None,
+        shot_bytes_uncomp: int = 0,
+        shot_bytes_comp: int = 0,
     ) -> None:
-        """Store the intermediate storage information."""
+        """Record storage buffers and per-shot byte counts."""
         self.store_1a = store_1a
-        self.store_1b = store_1b
         self.store_2 = store_2
         self.store_3 = store_3
         self.temporary_storage = temporary_storage
+        self.slot_shape = slot_shape
+        self.shot_bytes_uncomp = shot_bytes_uncomp
+        self.shot_bytes_comp = shot_bytes_comp
 
-    def get_ptrs(
-        self,
-    ) -> tuple[int, int, int, int, ctypes.Array[ctypes.c_char_p]]:
-        """Return pointers to the storage and filenames array."""
-        return (
-            self.store_1a.data_ptr(),
-            self.store_1b.data_ptr(),
-            self.store_2.data_ptr(),
-            self.store_3.data_ptr(),
-            self.temporary_storage.get_filenames_ptr()
-            if self.temporary_storage is not None
-            else (ctypes.c_char_p * 0)(),
-        )
+
+def quantised_shot_bytes(
+    shape: Sequence[int], dtype_size: int, *, numel: int | None = None
+) -> int:
+    """Return aligned byte size for one block-INT8 compressed shot snapshot."""
+    n_elems = math.prod(shape) if numel is None else numel
+    n_blocks = math.prod((dim + 7) // 8 for dim in shape)
+    return (
+        (n_elems + n_blocks * dtype_size + dtype_size - 1) // dtype_size
+    ) * dtype_size
 
 
 class StorageManager:
-    """Manages temporary storage for wave propagation."""
+    """Allocates and manages wavefield-history slots for compiled propagators."""
 
     def __init__(
         self,
@@ -633,6 +685,7 @@ class StorageManager:
         storage_path: str,
         device: torch.device,
         is_cuda: bool,
+        storage_dtype: torch.dtype | None = None,
     ) -> None:
         """Initialise the StorageManager.
 
@@ -644,176 +697,221 @@ class StorageManager:
             step_ratio: The ratio between the user time step and the internal time step.
             storage_mode: The active :class:`StorageMode` (device, CPU, disk, or
                 none).
-            storage_compression: Whether to apply compression when storing to disk.
+            storage_compression: Whether to apply lossy 8-bit block
+                quantisation to the stored wavefield history.
             storage_path: The path to the directory for disk storage.
             device: The PyTorch device for computation.
             is_cuda: Whether the device is a CUDA device.
+            storage_dtype: Optional reduced-precision snapshot dtype
+                (``torch.bfloat16`` or ``None`` for native precision).
         """
         self.shot_shape = shot_shape
         self.dtype = dtype
         self.n_shots = n_shots
         self.nt = nt
         self.step_ratio = step_ratio
+        self.models_requires_grad: list[bool] | None = None
         self.storage_mode = storage_mode
         self.storage_compression = storage_compression
+        self.storage_dtype = storage_dtype
+        self.storage_bf16 = storage_dtype == torch.bfloat16
+        self.storage_format = (
+            2 if self.storage_bf16 else (1 if storage_compression else 0)
+        )
         self.storage_path = storage_path
         self.device = device
         self.is_cuda = is_cuda
 
         self.dtype_size = 4 if dtype == torch.float32 else 8
-        # `shot_shape` is a plain tuple of Python ints (a spatial shape), not
-        # a tensor of model *values* -- there is nothing data-dependent here.
-        # The previous `int(torch.prod(torch.tensor(shot_shape)).item())`
-        # nonetheless round-tripped through a Tensor, and `Tensor.item()` is
-        # opaque to Dynamo: it forced two graph breaks (this constructor
-        # runs twice per `scalar()`/`elastic()` call, once for each
-        # StorageManager). `math.prod` computes the same product as plain
-        # Python ints, so this is unconditionally equivalent (eager and
-        # compiled) and removes the tensor round-trip entirely.
         self.num_elements_per_shot = math.prod(shot_shape)
         self.shot_bytes_uncomp = self.num_elements_per_shot * self.dtype_size
         self.shot_bytes_comp = 0
-        if storage_compression and storage_mode != StorageMode.NONE:
-            n_blocks = 1
-            for dim in self.shot_shape:
-                n_blocks *= (dim + 7) // 8
-            self.shot_bytes_comp = (
-                (
-                    self.num_elements_per_shot
-                    + n_blocks * self.dtype_size
-                    + self.dtype_size
-                    - 1
-                )
-                // self.dtype_size
-            ) * self.dtype_size
+        if self.storage_bf16 and storage_mode != StorageMode.NONE:
+            self.shot_bytes_comp = self.num_elements_per_shot * 2
+        elif storage_compression and storage_mode != StorageMode.NONE:
+            self.shot_bytes_comp = quantised_shot_bytes(
+                shot_shape, self.dtype_size, numel=self.num_elements_per_shot
+            )
 
         self.storages: list[IntermediateStorage] = []
-        self.storage_ptrs: list[Union[int, ctypes.Array[ctypes.c_char_p]]] = []
-        # Native snapshot loading reuses staging buffers. A retained graph may
-        # receive overlapping VJPs, so only one backward may use them at once.
+        self.carrier_flags: int = 0
+        self.pm_c_requires_grad: list[bool] | None = None
         self.backward_lock = threading.RLock()
 
-    def allocate(self, requires_grad: bool) -> None:
+    def allocate(
+        self,
+        requires_grad: bool,
+        *,
+        slot_shape: tuple[int, ...] | None = None,
+    ) -> None:
         """Allocates storage tensors and handles disk storage if needed."""
         store_1a = torch.empty(0)
-        store_1b = torch.empty(0)
         store_2 = torch.empty(0)
         store_3 = torch.empty(0)
-        temporary_storage: Optional[TemporaryStorage] = None
+        temporary_storage: TemporaryStorage | None = None
+
+        eff_shape = self.shot_shape if slot_shape is None else slot_shape
+        eff_numel = math.prod(eff_shape)
+        if eff_shape == self.shot_shape:
+            eff_bytes_uncomp = self.shot_bytes_uncomp
+            eff_bytes_comp = self.shot_bytes_comp
+        else:
+            eff_bytes_uncomp = eff_numel * self.dtype_size
+            eff_bytes_comp = 0
+            if self.storage_bf16 and self.storage_mode != StorageMode.NONE:
+                eff_bytes_comp = eff_numel * 2
+            elif self.storage_compression and self.storage_mode != StorageMode.NONE:
+                eff_bytes_comp = quantised_shot_bytes(
+                    eff_shape, self.dtype_size, numel=eff_numel
+                )
+
+        use_codec = self.storage_format != 0
+        comp_dtype = torch.bfloat16 if self.storage_bf16 else self.dtype
+        comp_elems = (
+            eff_numel if self.storage_bf16 else (eff_bytes_comp // self.dtype_size)
+        )
+        size_3 = comp_elems if use_codec else (eff_bytes_uncomp // self.dtype_size)
+        dtype_3 = comp_dtype if use_codec else self.dtype
 
         if requires_grad and self.storage_mode != StorageMode.NONE:
-            num_steps_stored = self.nt // self.step_ratio
-
-            if self.storage_mode == StorageMode.DEVICE:  # Device
-                if self.storage_compression:
+            num_steps = self.nt // self.step_ratio
+            if self.storage_mode == StorageMode.DEVICE:
+                if use_codec:
                     store_1a = torch.zeros(
-                        self.n_shots,
-                        *self.shot_shape,
-                        device=self.device,
-                        dtype=self.dtype,
-                    )
-                    store_1b = torch.zeros(
-                        self.n_shots,
-                        *self.shot_shape,
-                        device=self.device,
-                        dtype=self.dtype,
+                        self.n_shots, *eff_shape, device=self.device, dtype=self.dtype
                     )
                     store_2 = torch.zeros(
-                        num_steps_stored,
+                        num_steps,
                         self.n_shots,
-                        self.shot_bytes_comp // self.dtype_size,
+                        comp_elems,
                         device=self.device,
-                        dtype=self.dtype,
+                        dtype=comp_dtype,
                     )
                 else:
                     store_1a = torch.zeros(
-                        num_steps_stored,
+                        num_steps,
                         self.n_shots,
-                        *self.shot_shape,
+                        *eff_shape,
                         device=self.device,
                         dtype=self.dtype,
                     )
-
-            elif self.storage_mode == StorageMode.CPU:  # CPU
+            elif self.storage_mode == StorageMode.CPU:
+                prefix = (2, self.n_shots) if self.is_cuda else (self.n_shots,)
                 store_1a = torch.zeros(
-                    self.n_shots,
-                    *self.shot_shape,
-                    device=self.device,
-                    dtype=self.dtype,
+                    *prefix, *eff_shape, device=self.device, dtype=self.dtype
                 )
-                store_1b = torch.zeros(
-                    self.n_shots,
-                    *self.shot_shape,
-                    device=self.device,
-                    dtype=self.dtype,
-                )
-                if self.storage_compression:
+                if use_codec:
                     store_2 = torch.zeros(
-                        self.n_shots,
-                        self.shot_bytes_comp // self.dtype_size,
-                        device=self.device,
-                        dtype=self.dtype,
+                        *prefix, comp_elems, device=self.device, dtype=comp_dtype
                     )
-
-                size_3 = (
-                    self.shot_bytes_comp
-                    if self.storage_compression
-                    else self.shot_bytes_uncomp
-                ) // self.dtype_size
-                store_3 = torch.zeros(
-                    num_steps_stored,
+                store_3 = (torch.empty if self.is_cuda else torch.zeros)(
+                    num_steps,
                     self.n_shots,
                     size_3,
                     device="cpu",
-                    pin_memory=True,
-                    dtype=self.dtype,
+                    pin_memory=self.is_cuda,
+                    dtype=dtype_3,
                 )
-
-            elif self.storage_mode == StorageMode.DISK:  # Disk
-                temporary_storage = TemporaryStorage(
-                    self.storage_path, 1 if self.is_cuda else self.n_shots
-                )
-
+            elif self.storage_mode == StorageMode.DISK:
+                temporary_storage = TemporaryStorage(self.storage_path, self.n_shots)
                 store_1a = torch.zeros(
-                    self.n_shots,
-                    *self.shot_shape,
-                    device=self.device,
-                    dtype=self.dtype,
+                    self.n_shots, *eff_shape, device=self.device, dtype=self.dtype
                 )
-                if self.storage_compression:
+                if use_codec:
                     store_2 = torch.zeros(
-                        self.n_shots,
-                        self.shot_bytes_comp // self.dtype_size,
-                        device=self.device,
-                        dtype=self.dtype,
+                        self.n_shots, comp_elems, device=self.device, dtype=comp_dtype
                     )
-
                 if self.is_cuda:
-                    size_3 = (
-                        self.shot_bytes_comp
-                        if self.storage_compression
-                        else self.shot_bytes_uncomp
-                    ) // self.dtype_size
                     store_3 = torch.zeros(
                         self.n_shots,
                         size_3,
                         device="cpu",
                         pin_memory=True,
-                        dtype=self.dtype,
+                        dtype=dtype_3,
                     )
 
         storage = IntermediateStorage(
-            store_1a, store_1b, store_2, store_3, temporary_storage
+            store_1a,
+            store_2,
+            store_3,
+            temporary_storage,
+            slot_shape=eff_shape if requires_grad else None,
+            shot_bytes_uncomp=eff_bytes_uncomp if requires_grad else 0,
+            shot_bytes_comp=eff_bytes_comp if requires_grad else 0,
         )
         self.storages.append(storage)
-        self.storage_ptrs.extend(storage.get_ptrs())
+
+    def shell_and_tensors(
+        self,
+    ) -> tuple["StorageManager", tuple[torch.Tensor, ...]]:
+        """Return a tensor-free shallow shell of ``self`` plus all storage tensors.
+
+        Does **not** mutate ``self`` (important when PyTorch invokes
+        ``setup_context`` multiple times on the same forward output under
+        nested ``torch.func`` transforms such as ``grad`` and ``vmap(grad)``).
+
+        The returned flat tuple holds ``3 * len(self.storages)`` tensors
+        (``store_1a``, ``store_2``, ``store_3`` per slot) suitable for passing
+        to ``ctx.save_for_backward(...)`` so PyTorch's ``saved_tensors_hooks``
+        (including non-reentrant ``torch.utils.checkpoint`` and
+        ``torch.autograd.graph.save_on_cpu``) manage their lifetime instead of
+        pinning them on the autograd context.
+        """
+        tensors: list[torch.Tensor] = []
+        shell = object.__new__(StorageManager)
+        shell.__dict__.update(self.__dict__)
+        shell_storages: list[IntermediateStorage] = []
+        for st in self.storages:
+            tensors.extend((st.store_1a, st.store_2, st.store_3))
+            shell_storages.append(
+                IntermediateStorage(
+                    _EMPTY_STORAGE_TENSOR,
+                    _EMPTY_STORAGE_TENSOR,
+                    _EMPTY_STORAGE_TENSOR,
+                    st.temporary_storage,
+                    slot_shape=st.slot_shape,
+                    shot_bytes_uncomp=st.shot_bytes_uncomp,
+                    shot_bytes_comp=st.shot_bytes_comp,
+                )
+            )
+        shell.storages = shell_storages
+        return shell, tuple(tensors)
+
+    def rehydrate(self, tensors: Sequence[torch.Tensor]) -> "StorageManager":
+        """Return a shallow copy of ``self`` populated with ``tensors``.
+
+        Never mutates ``self``, so repeated ``backward(retain_graph=True)``
+        passes and concurrent backward calls remain thread-safe and release
+        rehydrated tensor references as soon as the backward call finishes.
+        """
+        expected = 3 * len(self.storages)
+        if len(tensors) != expected:
+            raise DeepwaveValueError(
+                f"StorageManager.rehydrate expected {expected} tensors, "
+                f"got {len(tensors)}."
+            )
+        view = object.__new__(StorageManager)
+        view.__dict__.update(self.__dict__)
+        view.storages = [
+            IntermediateStorage(
+                tensors[3 * i],
+                tensors[3 * i + 1],
+                tensors[3 * i + 2],
+                st.temporary_storage,
+                slot_shape=st.slot_shape,
+                shot_bytes_uncomp=st.shot_bytes_uncomp,
+                shot_bytes_comp=st.shot_bytes_comp,
+            )
+            for i, st in enumerate(self.storages)
+        ]
+        return view
 
 
 def resolve_storage_arguments(
-    storage: Optional[Union[str, Storage]],
+    storage: str | Storage | None,
     storage_mode: Optional["_StorageModeStr"],
     storage_path: Optional["StoragePath"],
-    storage_compression: Optional[bool],
+    storage_compression: bool | None,
 ) -> ResolvedStorage:
     """The one call every entry point makes to settle its storage policy.
 
@@ -839,10 +937,5 @@ def resolve_storage_arguments(
 
     """
     return materialise_storage(
-        resolve_storage(
-            storage,
-            storage_mode,
-            storage_path,
-            storage_compression,
-        )
+        resolve_storage(storage, storage_mode, storage_path, storage_compression)
     )

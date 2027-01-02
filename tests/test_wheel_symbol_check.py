@@ -1,78 +1,114 @@
-"""Wheel qualification rejects incomplete libraries even without a GPU."""
+"""Wheel qualification rejects incomplete native libraries or CUDA bundles."""
 
+from __future__ import annotations
+
+import struct
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from scripts.platform_wheel_smoke import check_backend_symbols
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.platform_wheel_smoke import (  # noqa: E402
+    EXPECTED_ABI_SYMBOLS,
+    EXPECTED_CUDA_MODULES,
+    check_native_abi,
+)
 
 
-@pytest.fixture
-def registry():
-    """A base kernel and an optional two-dimensional kernel variant."""
-    return {
-        "wave": SimpleNamespace(
-            symbol_family="wave_iso",
-            ndim_range=frozenset({1, 2}),
-            variants=(
-                SimpleNamespace(
-                    direction="forward", suffix="", ndim_range=frozenset({1, 2})
-                ),
-                SimpleNamespace(
-                    direction="backward", suffix="_extra", ndim_range=frozenset({2})
-                ),
-            ),
+def _mock_lib(abi: int = 2, *, omit: str | None = None) -> SimpleNamespace:
+    attrs = {
+        sym: (lambda: abi) if sym == "dw_abi_version" else object()
+        for sym in EXPECTED_ABI_SYMBOLS
+    }
+    if omit is not None:
+        attrs.pop(omit, None)
+    return SimpleNamespace(**attrs)
+
+
+def _write_bundle(path: Path, modules: set[str]) -> Path:
+    entries = sorted(modules)
+    header_size = 16 + len(entries) * 48
+    offset = (header_size + 7) & ~7
+    toc = bytearray()
+    payload = bytearray()
+    for name in entries:
+        data = b"FATBIN" + name.encode("ascii")
+        pad = (8 - (len(payload) % 8)) % 8
+        payload.extend(b"\x00" * pad)
+        toc.extend(name.encode("ascii").ljust(32, b"\x00"))
+        toc.extend(struct.pack("<QQ", offset + len(payload), len(data)))
+        payload.extend(data)
+    buf = bytearray(b"DWFB0001")
+    buf.extend(struct.pack("<II", len(entries), 0))
+    buf.extend(toc)
+    buf.extend(b"\x00" * (offset - len(buf)))
+    buf.extend(payload)
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def test_cpu_only_library_is_valid_when_cuda_is_optional(tmp_path: Path) -> None:
+    """A CPU-only build without a CUDA bundle passes when CUDA is optional."""
+    assert not check_native_abi(
+        _mock_lib(abi=2),
+        tmp_path / "missing.dwfb",
+        expected_abi_version=2,
+        require_cuda=False,
+    )
+
+
+def test_cuda_release_cannot_silently_be_cpu_only(tmp_path: Path) -> None:
+    """Requiring CUDA fails when the fatbin bundle is absent."""
+    with pytest.raises(AssertionError, match="CUDA bundle required"):
+        check_native_abi(
+            _mock_lib(abi=2),
+            tmp_path / "missing.dwfb",
+            expected_abi_version=2,
+            require_cuda=True,
         )
-    }
 
 
-def library(*devices):
-    """Model exported symbols, with no torch, native library or CUDA runtime."""
-    names = {
-        f"wave_iso_{ndim}d_{accuracy}_{dtype}_{direction}_{device}": object()
-        for ndim, direction in ((1, "forward"), (2, "forward"), (2, "backward_extra"))
-        for accuracy in (2, 4, 6, 8)
-        for dtype in ("float", "double")
-        for device in devices
-    }
-    return SimpleNamespace(**names)
+def test_complete_cuda_bundle_passes_without_gpu(tmp_path: Path) -> None:
+    """A complete DWFB0001 bundle passes validation without any GPU."""
+    bundle = _write_bundle(tmp_path / "deepwave_cuda.dwfb", set(EXPECTED_CUDA_MODULES))
+    assert check_native_abi(
+        _mock_lib(abi=2),
+        bundle,
+        expected_abi_version=2,
+        require_cuda=True,
+    )
 
 
-def test_cpu_only_library_is_valid_when_cuda_is_optional(registry):
-    """A contributor's CPU-only build still supports every CPU variant."""
-    assert not check_backend_symbols(library("cpu"), registry)
+@pytest.mark.parametrize("missing_sym", EXPECTED_ABI_SYMBOLS)
+def test_missing_abi_symbol_fails(tmp_path: Path, missing_sym: str) -> None:
+    """Any missing unified ABI entry point fails qualification."""
+    with pytest.raises(AssertionError, match=missing_sym):
+        check_native_abi(
+            _mock_lib(abi=2, omit=missing_sym),
+            None,
+            expected_abi_version=2,
+        )
 
 
-def test_cuda_release_cannot_silently_be_cpu_only(registry):
-    """The release requirement is independent of GPU hardware detection."""
-    with pytest.raises(AssertionError, match=r"expected symbols: .*_cuda"):
-        check_backend_symbols(library("cpu"), registry, require_cuda=True)
+def test_abi_version_mismatch_fails() -> None:
+    """A stale library reporting a different ABI version fails qualification."""
+    with pytest.raises(AssertionError, match="ABI version mismatch"):
+        check_native_abi(_mock_lib(abi=99), None, expected_abi_version=2)
 
 
-def test_complete_cuda_library_needs_no_gpu(registry):
-    """Checking both symbol sets never initialises or executes CUDA."""
-    assert check_backend_symbols(library("cpu", "cuda"), registry, require_cuda=True)
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_missing_high_order_double_variant_fails(registry, device):
-    """A representative forward float32 kernel cannot hide missing variants."""
-    candidate = library("cpu", "cuda")
-    missing = f"wave_iso_2d_8_double_backward_extra_{device}"
-    delattr(candidate, missing)
-    with pytest.raises(AssertionError, match=missing):
-        check_backend_symbols(candidate, registry)
-
-
-def test_partial_cuda_library_cannot_be_classified_as_cpu_only(registry):
-    """Even a non-representative CUDA symbol makes CUDA completeness mandatory."""
-    candidate = library("cpu")
-    candidate.wave_iso_2d_8_double_backward_extra_cuda = object()
-    with pytest.raises(AssertionError, match=r"expected symbols: .*_cuda"):
-        check_backend_symbols(candidate, registry)
-
-
-def test_empty_registry_is_not_a_success():
-    """Qualification must inspect at least one expected kernel."""
-    with pytest.raises(AssertionError, match="no expected backend symbols"):
-        check_backend_symbols(SimpleNamespace(), {})
+def test_incomplete_cuda_bundle_fails(tmp_path: Path) -> None:
+    """A CUDA bundle missing any expected module fails even when CUDA is optional."""
+    incomplete = set(EXPECTED_CUDA_MODULES) - {"elastic_f32_a8"}
+    bundle = _write_bundle(tmp_path / "deepwave_cuda.dwfb", incomplete)
+    with pytest.raises(AssertionError, match="elastic_f32_a8"):
+        check_native_abi(
+            _mock_lib(abi=2),
+            bundle,
+            expected_abi_version=2,
+            require_cuda=False,
+        )

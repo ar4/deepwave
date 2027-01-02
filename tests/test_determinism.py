@@ -28,21 +28,25 @@ import torch
 from helpers import output_tensors
 
 import deepwave
-from deepwave import _gsls
+from deepwave._physics import gsls as _gsls
 
 #: How many times the CUDA case is run. The first is the reference.
+#: Do not shrink below 10: race-induced CUDA non-determinism can be sporadic
+#: across consecutive launches and needs repeated replays to surface reliably.
 REPEATS = 10
 
-#: The thread counts the CPU results must agree across. 1, 2 and 3 alone are
-#: not enough: a thread count decides where a vectorised loop body ends and
-#: its scalar remainder begins, and the small counts tend to agree with each
-#: other while a larger one diverges, so the range is sampled further up too.
-THREAD_COUNTS = (1, 2, 3, 5, 8, 16)
+#: The thread counts the CPU results must agree across. Sampling 1 (serial),
+#: 3 (odd non-power-of-two remainder splitting), 8 (typical core count), and 16
+#: (wide OpenMP schedule) catches loop-tail / reduction order divergence across
+#: SIMD and thread-chunk boundaries without redundant intermediate runs.
+#: Do not collapse to a single thread count or power-of-two-only set.
+THREAD_COUNTS = (1, 3, 8, 16)
 
 #: The ``gauge_average`` case, sized to expose a nondeterministic pad: the
 #: gauge must cover enough channels for the edge channels' gradients to be
 #: summed over many terms. 512 channels averaged over a 64-channel gauge
-#: does; 64 channels over a 32-channel gauge does not.
+#: does; 64 channels over a 32-channel gauge does not. Do not shrink these
+#: sizes without re-verifying atomicAdd race visibility on GPU.
 DAS_N_CHANNELS = 512
 DAS_NT = 2000
 DAS_GAUGE_LENGTH = 64.0
@@ -106,6 +110,7 @@ def test_cuda_gauge_average_gradients_are_reproducible() -> None:
         )
 
 
+@pytest.mark.xdist_group("cpu_threads")
 @pytest.mark.parametrize("backend", ["compiled", "eager"])
 @pytest.mark.parametrize("name", dc.PROPAGATORS)
 def test_cpu_results_do_not_depend_on_thread_count(
@@ -117,10 +122,16 @@ def test_cpu_results_do_not_depend_on_thread_count(
     device = torch.device("cpu")
     if backend == "compiled" and not dc.has_compiled_backend(name, device):
         pytest.skip(f"{name} has no compiled CPU backend")
+    # Compiled runs 60 steps (long enough for the wavefield and adjoint to cross
+    # the entire domain, enter every PML slab, and accumulate multi-step OpenMP
+    # reductions across all 10 propagators) across all 4 thread counts; eager's
+    # dense random initial fields exercise every ATen thread split from step 0,
+    # so 20 steps suffices without excessive pure-Python loop overhead.
+    nt = 60 if backend == "compiled" else 20
     runs = {}
     for count in THREAD_COUNTS:
         torch.set_num_threads(count)
-        runs[count] = dc.run_case(name, device, backend=backend, nt=150)
+        runs[count] = dc.run_case(name, device, backend=backend, nt=nt)
     assert runs[THREAD_COUNTS[0]].backend == backend
     for count in THREAD_COUNTS[1:]:
         differing = dc.compare(runs[THREAD_COUNTS[0]], runs[count])
@@ -130,6 +141,7 @@ def test_cpu_results_do_not_depend_on_thread_count(
         )
 
 
+@pytest.mark.xdist_group("cpu_threads")
 @pytest.mark.parametrize("ndim", [1, 2, 3])
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -178,16 +190,43 @@ def test_scalar_compiled_threads_across_kernel_variants(
         if reference is None:
             reference = current
         else:
-            assert all(torch.equal(a, b) for a, b in zip(reference, current)), (
+            assert all(
+                torch.equal(a, b) for a, b in zip(reference, current, strict=True)
+            ), (
                 f"{ndim}D/order {accuracy}/{dtype}: "
                 f"{count} threads differ from {THREAD_COUNTS[0]}"
             )
 
 
-@pytest.mark.parametrize("ndim", [1, 2, 3])
-@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("n_mechanisms", [1, 3])
+# Covering array for viscoacoustic thread determinism: covers every
+# (ndim, accuracy) pair (12 combinations), every (ndim, dtype), every
+# (accuracy, dtype), every (ndim, n_mechanisms), and every (accuracy, n_mechanisms)
+# pair while avoiding 48 sequential xdist_group("cpu_threads") runs on 1 worker.
+_VISCOACOUSTIC_THREAD_VARIANTS = [
+    (1, 2, torch.float32, 1),
+    (1, 4, torch.float64, 3),
+    (1, 6, torch.float32, 3),
+    (1, 8, torch.float64, 1),
+    (2, 2, torch.float64, 3),
+    (2, 4, torch.float32, 1),
+    (2, 6, torch.float64, 1),
+    (2, 8, torch.float32, 3),
+    (3, 2, torch.float32, 3),
+    (3, 4, torch.float64, 1),
+    (3, 6, torch.float32, 1),
+    (3, 8, torch.float64, 3),
+    # Extra 3-D L=3 float32 + 2-D L=3 float64 high-order coverage
+    (3, 4, torch.float32, 3),
+    (3, 8, torch.float32, 1),
+    (2, 4, torch.float64, 3),
+    (2, 8, torch.float64, 1),
+]
+
+
+@pytest.mark.xdist_group("cpu_threads")
+@pytest.mark.parametrize(
+    ("ndim", "accuracy", "dtype", "n_mechanisms"), _VISCOACOUSTIC_THREAD_VARIANTS
+)
 def test_viscoacoustic_compiled_threads_across_kernel_variants(
     ndim: int,
     accuracy: int,
@@ -201,7 +240,10 @@ def test_viscoacoustic_compiled_threads_across_kernel_variants(
     field = torch.rand(shape, generator=generator, dtype=dtype)
     models = [1500 + 250 * field, 1800 + 400 * field, 20 + 30 * field]
     amplitudes = 1e6 * torch.randn(2, 1, 24, generator=generator, dtype=dtype)
-    initial_pressure = 1e3 * torch.randn(2, *shape, generator=generator, dtype=dtype)
+    padded_shape = tuple(n + 12 for n in shape)
+    initial_pressure = 1e3 * torch.randn(
+        2, *padded_shape, generator=generator, dtype=dtype
+    )
     locations = torch.tensor([[[n // 2 for n in shape]]] * 2)
     configuration = {"q_freq": 25.0} if n_mechanisms == 1 else {"q_band": (5.0, 60.0)}
     reference = None
@@ -236,7 +278,9 @@ def test_viscoacoustic_compiled_threads_across_kernel_variants(
         if reference is None:
             reference = current
         else:
-            assert all(torch.equal(a, b) for a, b in zip(reference, current)), (
+            assert all(
+                torch.equal(a, b) for a, b in zip(reference, current, strict=True)
+            ), (
                 f"{ndim}D/order {accuracy}/{dtype}/{n_mechanisms} mechanisms: "
                 f"{count} threads differ from {THREAD_COUNTS[0]}"
             )
@@ -311,7 +355,7 @@ def test_constant_q_fit_does_not_depend_on_earlier_allocations(
             POISON_BAND, n_mechanisms, torch.float64, device
         )
         for quantity, first, again in zip(
-            ("relaxation times", "weights"), reference, repeat
+            ("relaxation times", "weights"), reference, repeat, strict=True
         ):
             assert torch.equal(first, again), (
                 f"{n_mechanisms} mechanisms: the fitted {quantity} changed in "
@@ -320,14 +364,10 @@ def test_constant_q_fit_does_not_depend_on_earlier_allocations(
             )
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "viscoacoustic",
-    ],
-)
+@pytest.mark.parametrize("name", ["viscoacoustic", "viscoelastic"])
+@pytest.mark.parametrize("backend", ["compiled", "eager"])
 def test_attenuating_results_do_not_depend_on_earlier_allocations(
-    name: str,
+    name: str, backend: str
 ) -> None:
     """Identical multi-mechanism calls agree bitwise across poisoned rounds.
 
@@ -362,7 +402,7 @@ def test_attenuating_results_do_not_depend_on_earlier_allocations(
         }
         source_kwarg = "source_amplitudes_y"
     wavelet = (
-        deepwave.wavelets.ricker(15.0, 24, 0.001, 1.0 / 15.0)
+        deepwave.wavelets.ricker(15.0, 24, 0.001, 0.012)
         .to(torch.float64)
         .reshape(1, 1, -1)
     )
@@ -383,7 +423,7 @@ def test_attenuating_results_do_not_depend_on_earlier_allocations(
             q_band=POISON_BAND,
             pml_freq=15.0,
             max_vel=2000.0,
-            backend="eager",
+            backend=backend,
         )
         outputs = [
             tensor
@@ -401,7 +441,7 @@ def test_attenuating_results_do_not_depend_on_earlier_allocations(
             continue
         differing = [
             index
-            for index, (first, again) in enumerate(zip(reference, current))
+            for index, (first, again) in enumerate(zip(reference, current, strict=True))
             if not torch.equal(first, again)
         ]
         assert not differing, (

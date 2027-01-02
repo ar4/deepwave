@@ -14,8 +14,8 @@ compiled-backend or ABI change is involved, and the existing propagators are
 unaffected.
 
 There are three capabilities: volumetric source fields, on-the-fly reductions,
-and boundary record/reinject. The first is wired into :func:`deepwave.scalar` as
-the ``source_field`` keyword; the others are drivers you call on any propagator.
+and boundary record/reinject. All three are propagator-agnostic helpers that
+work with any of Deepwave's ten propagators.
 
 .. contents::
    :local:
@@ -38,13 +38,15 @@ propagator::
     import deepwave
     from deepwave.wavefields import merge_point_sources, source_field_to_sources
 
-    # A dense forcing over the whole model, differentiable w.r.t. the field.
+    # 1. Dense forcing over the whole model, differentiable w.r.t. source_field.
     source_field = torch.zeros(n_shots, nt, ny, nx, requires_grad=True)
-    amplitudes, locations = source_field_to_sources(source_field)
-    # Optional: add explicit point sources on cells the field does not use.
-    amplitudes, locations = merge_point_sources(
-        amplitudes, locations, source_amplitudes, source_locations
-    )
+    # If a point source (point_wavelet of shape [n_shots, nt]) sits inside the
+    # field's active region, add it directly into the field out of place (use
+    # index_put_(..., accumulate=True) if multiple point sources may share a cell):
+    combined_field = source_field.clone()
+    combined_field[:, :, sy, sx] = combined_field[:, :, sy, sx] + point_wavelet
+    amplitudes, locations = source_field_to_sources(combined_field)
+
     out = deepwave.scalar(
         v, dx, dt,
         sources={"u": (amplitudes, locations)},
@@ -53,16 +55,31 @@ propagator::
     )
     out.receiver_amplitudes.pow(2).sum().backward()   # d/d source_field
 
+    # 2. Sub-region or masked field combined with disjoint point sources:
+    region_amps, region_locs = source_field_to_sources(
+        sub_field, origin=[10, 10], mask=region_mask
+    )
+    merged_amps, merged_locs = merge_point_sources(
+        region_amps, region_locs, source_amplitudes, source_locations
+    )
+    out_sub = deepwave.scalar(
+        v, dx, dt,
+        sources={"u": (merged_amps, merged_locs)},
+        receivers={"u": receiver_locations},
+        pml_freq=freq,
+    )
+
 The field is implemented by mapping each (active) cell to one point source at that
 integer grid node. On a regular grid an on-node source is an *exact* single-cell
 forcing -- the Hicks windowed-sinc interpolation collapses to a Kronecker delta at
 an integer location -- so the mapping introduces no smoothing and is bit-exact
 against building the per-cell sources by hand. Because each cell is used exactly
 once, the field's sources are automatically unique: the unique-cell constraint
-that governs hand-placed point sources never applies to field forcing. If you also
-pass explicit ``source_amplitudes``/``source_locations``, the two sets are
-concatenated and their cells must be disjoint (fold any coincident point source
-into the field).
+that governs hand-placed point sources never applies to field forcing. When
+combining a field with explicit ``source_amplitudes``/``source_locations`` via
+:func:`~deepwave.wavefields.merge_point_sources`, the two sets are concatenated
+and their cells must be disjoint (fold any coincident point source into the
+field instead).
 
 Two options restrict the field to a sub-region, keeping the source count (and
 cost) down:
@@ -137,11 +154,12 @@ is always a pair, so unpacking code does not have to change when you turn the
 output on. Keeping the output does cost the final state's memory, which is
 why it is off by default.
 
-``on`` is required, and names either a **channel** of the propagator
-(``"u"`` on :func:`deepwave.scalar`, ``"p"`` on :func:`deepwave.elastic`) or
-a full output field name (``"receiver_amplitudes_p"``). Naming a channel is
-the better habit: it is stable, and it is unambiguous on a Born propagator,
-where "the first receiver output" is the *background* data.
+``on`` defaults to ``None`` (which selects the propagator's first receiver
+output) and can name either a **channel** of the propagator (``"u"`` on
+:func:`deepwave.scalar`, ``"p"`` on :func:`deepwave.elastic`) or a full output
+field name (``"receiver_amplitudes_p"``). Naming a channel explicitly is
+recommended: it is stable, and it avoids ambiguity on a Born propagator,
+where the first receiver output is the *background* data.
 
 Receiver-amplitude measurements work at any ``n_segments`` (the segment-wise
 partial DFT sums are exact regardless of where the boundaries fall). A measurement

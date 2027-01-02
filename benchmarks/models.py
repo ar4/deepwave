@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 import torch
 
@@ -397,6 +400,25 @@ def _build_inputs(case: Case) -> BuiltCase:
             bg_receiver_locations_x=locations, sc_receiver_locations_x=locations
         )
         return built
+    if case.propagator == "viscoelastic":
+        built = _build_elastic(case)
+        kwargs = built.kwargs
+        built.fn = deepwave.viscoelastic
+        q_k = torch.full_like(
+            kwargs["lamb"], 60.0, requires_grad=case.mode == "forward_backward"
+        )
+        q_s = torch.full_like(
+            kwargs["mu"], 40.0, requires_grad=case.mode == "forward_backward"
+        )
+        kwargs.update(
+            q_k=q_k,
+            q_s=q_s,
+            q_n_mechanisms=3,
+            q_band=(SOURCE_FREQ / 2, 2 * SOURCE_FREQ),
+        )
+        if q_k.requires_grad:
+            built.grad_tensors.extend([q_k, q_s])
+        return built
     if case.propagator in ("elastic_vti", "acoustic_vti"):
         built = _build_elastic(case)
         kwargs = built.kwargs
@@ -425,6 +447,15 @@ def build_inputs(case: Case) -> BuiltCase:
     """Build identical physical inputs under the candidate and released APIs."""
     built = _build_inputs(case)
     parameters = inspect.signature(built.fn).parameters
+    if case.storage_dtype is not None:
+        dtype_val = getattr(torch, case.storage_dtype)
+        built.kwargs.pop("storage_mode", None)
+        built.kwargs.pop("storage_compression", None)
+        built.kwargs["storage"] = deepwave.Storage(
+            mode=case.storage_mode,
+            lossy_compression=case.storage_compression,
+            dtype=dtype_val,
+        )
     if "backend" not in parameters:
         backend = built.kwargs.pop("backend")
         built.kwargs["python_backend"] = {

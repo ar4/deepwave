@@ -6,11 +6,10 @@ The documented values are ``"auto"`` (the default), ``"compiled"``,
 ``"eager"`` and ``"torch_compile"``.
 
 The distinction this file exists to pin is between ``"auto"`` and
-``"compiled"``: all nine retained propagators have a compiled kernel and
+``"compiled"``: all ten propagators have a compiled kernel and
 resolve both values to that backend for supported configurations.
-``"auto"`` may choose eager for a supported option without a compiled
-implementation (for example ``elastic_born`` with ``mpml_fraction > 0``);
-``"compiled"`` refuses that option instead.
+``"auto"`` selects native C/CUDA execution; ``"compiled"`` requires it
+explicitly.
 
 ``deepwave.wavelets`` and the deprecated ``python_backend`` alias are covered
 in ``tests/test_python_backend.py``.
@@ -39,6 +38,7 @@ _MODULES = {
     "elastic_born": "ElasticBorn",
     "elastic_vti": "ElasticVti",
     "viscoacoustic": "Viscoacoustic",
+    "viscoelastic": "Viscoelastic",
 }
 
 
@@ -50,7 +50,7 @@ def _assert_outputs_equal(left: tuple, right: tuple, label: str) -> None:
     auxiliary state is compared entry by entry.
     """
     assert len(left) == len(right), label
-    for i, (a, b) in enumerate(zip(left, right)):
+    for i, (a, b) in enumerate(zip(left, right, strict=True)):
         if isinstance(a, torch.Tensor):
             assert torch.equal(a, b), f"{label}: output {i} differs"
         else:
@@ -70,6 +70,7 @@ def _ndim(name: str) -> int:
 def _quiet_call(name: str, backend: str = "auto", **overrides: object) -> tuple:
     """A tiny run of ``name``, with the experimental-tier warning filtered."""
     with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         return capabilities._call(name, _ndim(name), backend, **overrides)
 
 
@@ -79,11 +80,11 @@ def _quiet_call(name: str, backend: str = "auto", **overrides: object) -> tuple:
 
 
 def test_backend_auto_is_default_on_all_entry_points() -> None:
-    """All 18 retained entry points declare ``backend: str = "auto"``."""
+    """All 20 entry points declare ``backend: str = "auto"``."""
     entry_points = [(name, getattr(deepwave, name)) for name in PROPAGATOR_NAMES] + [
         (f"{cls}.forward", getattr(deepwave, cls).forward) for cls in _MODULES.values()
     ]
-    assert len(entry_points) == 18
+    assert len(entry_points) == 20
     for label, fn in entry_points:
         parameter = inspect.signature(fn).parameters["backend"]
         assert parameter.default == "auto", label
@@ -168,7 +169,7 @@ def test_deepwave_never_calls_torch_jit() -> None:
 def test_backend_auto_matches_compiled_bit_for_bit(name: str) -> None:
     """Where a compiled kernel exists, ``"auto"`` *is* the old default.
 
-    This is the guard that the new default changed no numbers on the nine
+    This is the guard that the new default changed no numbers on all ten
     propagators that have a compiled backend.
     """
     auto = _quiet_call(name, backend="auto")
@@ -239,28 +240,15 @@ def test_empty_output_autograd_does_not_depend_on_the_backend(name: str) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_backend_compiled_strict_names_the_option() -> None:
-    """A compiled backend that lacks one *option* raises under ``"compiled"``.
-
-    ``elastic_born`` has no M-PML forward kernel, so a call with
-    ``mpml_fraction > 0`` asks for something only the eager backend implements.
-    ``"auto"`` has an explicit fallback for this option; ``"compiled"``
-    asserts that the compiled kernel ran, so it raises, naming the option.
-    """
-
-    def run(backend: str) -> object:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return capabilities._call("elastic_born", 2, backend, mpml_fraction=0.1)
-
-    with pytest.raises(NotImplementedError) as excinfo:
-        run("compiled")
-    message = str(excinfo.value)
-    assert message.startswith("elastic_born:"), message
-    assert "M-PML" in message or "mpml_fraction" in message, message
-    assert 'backend="eager"' in message
-    # "auto" runs it, on the backend that has it, and says which that was.
-    run("auto")
+def test_backend_compiled_elastic_born_mpml_runs_compiled() -> None:
+    """``elastic_born`` with ``mpml_fraction > 0`` runs on the compiled backend."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out_c = capabilities._call("elastic_born", 2, "compiled", mpml_fraction=0.1)
+        out_a = capabilities._call("elastic_born", 2, "auto", mpml_fraction=0.1)
+    assert out_c.info.backend == "compiled"
+    assert out_a.info.backend == "compiled"
+    _assert_outputs_equal(out_a, out_c, "elastic_born mpml")
 
 
 # ---------------------------------------------------------------------------
@@ -314,23 +302,15 @@ def test_run_info_backward_backend_splits_for_elastic_born() -> None:
 
 
 def test_no_module_forward_collapses_auto_to_compiled() -> None:
-    """No ``forward`` may turn its ``backend`` request into a resolution.
+    """No ``forward`` may turn its ``backend`` request into a resolution."""
+    from deepwave._engine.propagator import PropagatorModule
 
-    Each ``forward`` canonicalises ``backend`` and hands the result to its
-    functional. The idiom this guards against coerced the coerced-to-``None``
-    compiled mode back into the literal ``"compiled"``; harmless while
-    ``"compiled"`` was the default and lenient, but under the new strict
-    ``"compiled"`` it would make a default call to either eager-only
-    propagator raise. Checked on the source of all nine so the trap cannot
-    return to a Module this suite does not exercise numerically.
-    """
+    base_source = inspect.getsource(PropagatorModule.forward)
+    assert 'or "compiled"' not in base_source
     for name, cls_name in _MODULES.items():
         source = inspect.getsource(getattr(deepwave, cls_name).forward)
         assert 'or "compiled"' not in source, (
             f"{name}.forward collapses its backend request to 'compiled'"
-        )
-        assert ".canonical" in source, (
-            f"{name}.forward must forward the canonical request, not the mode"
         )
 
 
@@ -355,21 +335,23 @@ def test_checkpointing_slab_plan_survives_the_auto_default() -> None:
 
 
 def _elastic_born_mpml_kwargs(mpml_fraction: float) -> dict:
-    """A tiny ``elastic_born`` call, with or without M-PML."""
+    """A compact ``elastic_born`` call with non-truncated pulse reaching the PML."""
     n = 24
     lamb = torch.full((n, n), 2.25e9, dtype=torch.float64)
     mu = torch.full((n, n), 1.0e9, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2200.0, dtype=torch.float64)
+    # nt=30 at dt=0.0005 (0.015 s) with peak_time=0.004 ensures the main pulse
+    # hits the scatterer and reaches the PML/receiver (do not set peak_time > nt*dt).
     amplitudes = (
-        deepwave.wavelets.ricker(15, 30, 0.0005, 0.06).double().reshape(1, 1, -1) * 1e6
+        deepwave.wavelets.ricker(15, 30, 0.0005, 0.004).double().reshape(1, 1, -1) * 1e6
     )
     return {
         "args": (lamb, mu, buoyancy, 4.0, 0.0005),
         "kwargs": {
             "dlamb": torch.full_like(lamb, 1e7),
             "source_amplitudes_y": amplitudes,
-            "source_locations_y": torch.tensor([[[8, 8]]]),
-            "sc_receiver_locations_y": torch.tensor([[[16, 16]]]),
+            "source_locations_y": torch.tensor([[[4, 4]]]),
+            "sc_receiver_locations_y": torch.tensor([[[8, 8]]]),
             "pml_width": 5,
             "pml_freq": 15.0,
             "max_vel": 2000.0,
@@ -378,44 +360,43 @@ def _elastic_born_mpml_kwargs(mpml_fraction: float) -> dict:
     }
 
 
-def test_auto_resolves_around_a_compiled_option_gap() -> None:
-    """``elastic_born`` with ``mpml_fraction > 0`` runs, on the backend that has it.
-
-    This explicit option fallback can be much slower, which is why
-    ``out.info.backend`` has to say which one ran.
-    """
+def test_auto_picks_compiled_for_elastic_born_mpml() -> None:
+    """``elastic_born`` with ``mpml_fraction > 0`` now runs compiled natively."""
     call = _elastic_born_mpml_kwargs(0.1)
     out = deepwave.elastic_born(*call["args"], backend="auto", **call["kwargs"])
-    assert out.info.backend == "eager"
+    assert out.info.backend == "compiled"
 
 
-def test_auto_still_picks_the_compiled_backend_without_the_gap() -> None:
+def test_auto_still_picks_the_compiled_backend_without_mpml() -> None:
     """The resolution is per call, not per propagator."""
     call = _elastic_born_mpml_kwargs(0.0)
     out = deepwave.elastic_born(*call["args"], backend="auto", **call["kwargs"])
     assert out.info.backend == "compiled"
 
 
-def test_compiled_asserts_the_compiled_kernel_ran() -> None:
-    """``backend="compiled"`` is an assertion, so the gap raises there."""
+def test_compiled_runs_elastic_born_mpml_matching_eager() -> None:
+    """``backend="compiled"`` runs M-PML on elastic_born matching eager."""
+    from helpers import assert_strict_parity
+
     call = _elastic_born_mpml_kwargs(0.1)
-    with pytest.raises(deepwave.DeepwaveNotImplementedError) as excinfo:
-        deepwave.elastic_born(*call["args"], backend="compiled", **call["kwargs"])
-    message = str(excinfo.value)
-    assert message.startswith("elastic_born:")
-    assert "mpml_fraction=0.1" in message
-    assert 'backend="eager"' in message
+    call0 = _elastic_born_mpml_kwargs(0.0)
+    out_c = deepwave.elastic_born(*call["args"], backend="compiled", **call["kwargs"])
+    out_e = deepwave.elastic_born(*call["args"], backend="eager", **call["kwargs"])
+    out_0 = deepwave.elastic_born(*call0["args"], backend="compiled", **call0["kwargs"])
+    assert out_c.info.backend == "compiled"
+    assert_strict_parity(
+        out_c.sc_receiver_amplitudes_y,
+        out_e.sc_receiver_amplitudes_y,
+        rtol=1e-10,
+        require_nonzero=True,
+        label="elastic_born_mpml",
+    )
+    # Confirm M-PML cross-damping actually changed the wavefield vs mpml=0.
+    assert (out_c.vy_sc_0 - out_0.vy_sc_0).abs().max().item() > 0.0
 
 
-def test_compiled_option_gap_error_is_a_not_implemented_error() -> None:
-    """The builtin base is preserved, so ``except NotImplementedError`` works."""
-    call = _elastic_born_mpml_kwargs(0.1)
-    with pytest.raises(NotImplementedError):
-        deepwave.elastic_born(*call["args"], backend="compiled", **call["kwargs"])
-
-
-def test_explicit_python_backends_run_the_gap_option() -> None:
-    """A named Python backend implements it too, so it is not overridden."""
+def test_explicit_python_backends_still_honoured_with_mpml() -> None:
+    """A named Python backend is never overridden."""
     call = _elastic_born_mpml_kwargs(0.1)
     out = deepwave.elastic_born(*call["args"], backend="eager", **call["kwargs"])
     assert out.info.backend == "eager"

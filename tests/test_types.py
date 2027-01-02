@@ -10,8 +10,6 @@ Covers the three things that can silently rot about ``deepwave.types``:
 
 import functools
 import pickle
-import subprocess
-import sys
 import typing
 
 import pytest
@@ -67,7 +65,7 @@ def _module_level_deepwave_imports(module: object) -> list[str]:
     import ast
     import pathlib
 
-    tree = ast.parse(pathlib.Path(module.__file__).read_text())  # type: ignore[attr-defined]
+    tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))  # type: ignore[attr-defined]
     imported: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
@@ -222,7 +220,7 @@ def test_storage_mode_literal_matches_the_private_enum_names() -> None:
 @pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
 def test_every_accuracy_literal_value_is_actually_accepted(accuracy: int) -> None:
     """The ``Accuracy`` alias does not promise an order that then raises."""
-    from deepwave._common import set_accuracy
+    from deepwave._engine.discretise import set_accuracy
 
     assert set_accuracy(accuracy) == accuracy
 
@@ -317,59 +315,10 @@ def test_callback_protocol_rejects_a_non_callable() -> None:
     assert not isinstance("not a callback", deepwave.Callback)
 
 
-def test_callback_protocol_is_accepted_by_mypy_at_a_real_call_site() -> None:
-    """A ``lambda`` passed as ``forward_callback`` type-checks.
-
-    The runtime ``isinstance`` above cannot show this: protocol *parameter
-    naming* is a static-only failure, so it needs a static check. This is
-    the fixture that would have caught a protocol written without the ``/``.
-    """
-    pytest.importorskip("mypy")
-    source = (
-        "import deepwave\n"
-        "def cb(anything: deepwave.CallbackState) -> None: ...\n"
-        "f: deepwave.Callback = cb\n"
-        "g: deepwave.Callback = lambda s: None\n"
-        "def h(x: deepwave.CallbackState) -> None: ...\n"
-        "i: deepwave.Callback = h\n"
-    )
-    result = subprocess.run(  # noqa: S603 -- the source is the literal above
-        [sys.executable, "-m", "mypy", "--strict", "-c", source],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_initial_state_mapping_with_auxiliary_bundle_type_checks() -> None:
-    """A typed mapping can preserve the complete state at a continuation."""
-    pytest.importorskip("mypy")
-    source = """from collections.abc import Mapping
-from typing import Union
-import torch
-import deepwave
-
-def restart(v: torch.Tensor, field: torch.Tensor,
-            auxiliary: deepwave.AuxiliaryState,
-            output: deepwave.PropagatorOutput) -> None:
-    state: Mapping[str, Union[torch.Tensor, deepwave.AuxiliaryState]] = {
-        "wavefield_0": field, "auxiliary_state": auxiliary,
-    }
-    initial: deepwave.InitialState = state
-    final: Mapping[str, Union[torch.Tensor, deepwave.AuxiliaryState]] = (
-        output.final_state
-    )
-    deepwave.scalar(v, 4.0, 0.001, initial_state=state, nt=5)
-    deepwave.scalar(v, 4.0, 0.001, initial_state=final, nt=5)
-"""
-    result = subprocess.run(  # noqa: S603 -- fixed static consumer example
-        [sys.executable, "-m", "mypy", "--strict", "-c", source],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+# Static ``mypy --strict`` checks for the ``Callback`` positional-only
+# protocol and ``InitialState`` mapping with ``AuxiliaryState`` are batched
+# into ``tests/test_static_typing.py``'s single mypy invocation to avoid
+# redundant cold mypy subprocess startups.
 
 
 def test_callback_protocol_is_used_on_the_propagators() -> None:
@@ -454,6 +403,7 @@ _FUNCTIONALS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 
@@ -479,6 +429,7 @@ def test_get_type_hints_resolves_on_the_whole_public_api() -> None:
             "elastic": "Elastic",
             "elastic_born": "ElasticBorn",
             "elastic_vti": "ElasticVti",
+            "viscoelastic": "Viscoelastic",
         }[name]
         module = getattr(deepwave, cls)
         callables.append((name, getattr(deepwave, name)))
@@ -514,3 +465,57 @@ def test_locations_like_forward_reference_names_its_module() -> None:
         getattr(ref, "__forward_module__", None) == "deepwave._location_interpolation"
         for ref in refs
     )
+
+
+def test_propagator_output_readonly_mappings_pickle_and_torch_save(
+    tmp_path: object,
+) -> None:
+    """final_state, receivers, and bg_receivers are read-only AND picklable."""
+    from pathlib import Path
+
+    v = torch.full((16, 16), 1500.0, dtype=torch.float64)
+    dv = torch.zeros((16, 16), dtype=torch.float64)
+    dv[4:-4, 4:-4] = 10.0
+    src = torch.ones((1, 1, 6), dtype=torch.float64)
+    sl = torch.tensor([[[8, 8]]], dtype=torch.long)
+    rl = torch.tensor([[[8, 10]]], dtype=torch.long)
+    out = deepwave.scalar_born(
+        v,
+        10.0,
+        0.0005,
+        dv=dv,
+        source_amplitudes=src,
+        source_locations=sl,
+        bg_receiver_locations=rl,
+        sc_receiver_locations=rl,
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+    )
+
+    for label, view in (
+        ("final_state", out.final_state),
+        ("receivers", out.receivers),
+        ("bg_receivers", out.bg_receivers),
+    ):
+        assert len(view) > 0, label
+        with pytest.raises(TypeError):
+            view["injected"] = v  # type: ignore[index]
+        copied = view.copy()
+        assert isinstance(copied, dict)
+        assert view == copied
+        assert (view | {"extra": 1})["extra"] == 1
+        assert ({"extra": 1} | view)["extra"] == 1
+
+        unpickled = pickle.loads(pickle.dumps(view))  # noqa: S301
+        assert list(unpickled.keys()) == list(view.keys())
+        ckpt = Path(str(tmp_path)) / f"{label}.pt"
+        torch.save(view, ckpt)
+        loaded = torch.load(ckpt, weights_only=False)
+        assert list(loaded.keys()) == list(view.keys())
+        for k in view:
+            orig_v, load_v = view[k], loaded[k]
+            if isinstance(orig_v, torch.Tensor):
+                assert torch.equal(orig_v, load_v)
+            else:
+                assert orig_v.names == load_v.names

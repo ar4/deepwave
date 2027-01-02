@@ -88,6 +88,9 @@ def test_3d_christoffel_plane_wave_convergence(
         / omega
     )
     errors = []
+    # Do not shrink the (32, 64) refinement pair or nt = n // 4: both grids
+    # must resolve the wavelength enough for asymptotic O(dx^2) convergence
+    # while keeping boundary reflections outside the observation window.
     for n in (32, 64):
         dx, dt, nt = 32 / n, 0.06 * 32 / n, n // 4
         coords = torch.meshgrid(*[torch.arange(n, dtype=DTYPE) * dx] * 3, indexing="ij")
@@ -199,6 +202,9 @@ def test_pseudo_acoustic_vti_extra_mode_converges_to_continuum(
     stress_h = -(c13 * k[0] * polarisation[0] + c11 * k[1] * polarisation[1]) / omega
 
     errors = []
+    # Do not shrink the (32, 64) refinement pair or nt = n // 4: both grids
+    # must resolve the wavelength enough for asymptotic O(dx^2) convergence
+    # while keeping boundary reflections outside the observation window.
     for n in (32, 64):
         dx, dt, nt = 32 / n, 0.06 * 32 / n, n // 4
         y, x = torch.meshgrid(
@@ -341,3 +347,74 @@ def test_vti_welded_interface_reflection_transmission_convergence(
     record_property("continuum_relative_errors", errors)
     assert errors[1] < 0.005, errors
     assert errors[0] / errors[1] > 2.5, errors
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_elastic_vti_isotropic_limit_matches_elastic(ndim: int) -> None:
+    """elastic_vti with isotropic stiffnesses equals elastic (forward + gradients)."""
+    shape = (9, 10) if ndim == 2 else (7, 7, 8)
+    spacing = [5.0, 5.5] if ndim == 2 else [5.0, 5.5, 6.0]
+    g = torch.Generator(device="cpu").manual_seed(501 + ndim)
+    lamb = (3.0e9 + 1.5e9 * torch.rand(shape, generator=g, dtype=DTYPE)).requires_grad_(
+        True
+    )
+    mu = (1.5e9 + 1.0e9 * torch.rand(shape, generator=g, dtype=DTYPE)).requires_grad_(
+        True
+    )
+    buoy = (
+        0.0008 + 0.0004 * torch.rand(shape, generator=g, dtype=DTYPE)
+    ).requires_grad_(True)
+    # nt=8 (not 4) is required so the 3-D wave travels from the centre source
+    # to the diagonally offset receiver (+1,+1,+1) at accuracy=2 and back to
+    # produce strictly non-zero receiver traces and model gradients.
+    sa = torch.randn((1, 1, 8), generator=g, dtype=DTYPE)
+    sl = torch.tensor([[[s // 2 for s in shape]]], dtype=torch.long)
+    rl = torch.tensor([[[min(s // 2 + 1, s - 1) for s in shape]]], dtype=torch.long)
+    kwargs = {
+        "grid_spacing": spacing,
+        "dt": 4e-4,
+        "source_amplitudes_pressure_rate": sa,
+        "source_locations_pressure_rate": sl,
+        "receiver_locations_p": rl,
+        "pml_width": 2,
+        "pml_freq": 25.0,
+        "accuracy": 2,
+        "max_vel": 4500.0,
+    }
+    c11 = (lamb + 2 * mu).detach().clone().requires_grad_(True)
+    c13 = lamb.detach().clone().requires_grad_(True)
+    c33 = (lamb + 2 * mu).detach().clone().requires_grad_(True)
+    c55 = mu.detach().clone().requires_grad_(True)
+    buoy_v = buoy.detach().clone().requires_grad_(True)
+    vti_extra = {"c66": mu.detach().clone().requires_grad_(True)} if ndim == 3 else {}
+
+    out_iso = deepwave.elastic(lamb, mu, buoy, backend="compiled", **kwargs)
+    out_vti = deepwave.elastic_vti(
+        c11, c13, c33, c55, buoy_v, backend="compiled", **kwargs, **vti_extra
+    )
+    from helpers import assert_strict_parity
+
+    rec_iso, rec_vti = out_iso.receiver_amplitudes_p, out_vti.receiver_amplitudes_p
+    assert_strict_parity(
+        rec_iso, rec_vti, rtol=1e-11, require_nonzero=True, label="vti_iso/rec"
+    )
+
+    w = torch.randn_like(rec_iso)
+    g_iso = torch.autograd.grad((rec_iso * w).sum(), (lamb, mu, buoy))
+    vti_leaves = (c11, c13, c33, c55, buoy_v) + (
+        (vti_extra["c66"],) if ndim == 3 else ()
+    )
+    g_vti = torch.autograd.grad((rec_vti * w).sum(), vti_leaves)
+    g_lamb_from_vti = g_vti[0] + g_vti[1] + g_vti[2]
+    g_mu_from_vti = (
+        2 * (g_vti[0] + g_vti[2]) + g_vti[3] + (g_vti[5] if ndim == 3 else 0)
+    )
+    assert_strict_parity(
+        g_iso[0], g_lamb_from_vti, rtol=1e-11, require_nonzero=True, label="vti_iso/gl"
+    )
+    assert_strict_parity(
+        g_iso[1], g_mu_from_vti, rtol=1e-11, require_nonzero=True, label="vti_iso/gm"
+    )
+    assert_strict_parity(
+        g_iso[2], g_vti[4], rtol=1e-11, require_nonzero=True, label="vti_iso/gb"
+    )

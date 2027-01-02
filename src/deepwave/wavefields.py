@@ -10,13 +10,12 @@ or ABI change is required.
 
 Three capabilities are provided:
 
-* **Volumetric / extended source fields** (:func:`source_field_to_sources`, and
-  the ``source_field`` keyword of :func:`deepwave.scalar`): add a dense or
-  region-masked forcing ``[shot, nt, *spatial]`` to the wavefield every outer
-  step, differentiable w.r.t. the field. Used for WRI (wavefield reconstruction
-  inversion) and source encoding. The field is mapped to one exact single-cell
-  source per (masked) cell, which sidesteps the unique-cell constraint that
-  applies to hand-placed point sources.
+* **Volumetric / extended source fields** (:func:`source_field_to_sources`):
+  add a dense or region-masked forcing ``[shot, nt, *spatial]`` to the
+  wavefield every outer step, differentiable w.r.t. the field. Used for WRI
+  (wavefield reconstruction inversion) and source encoding. The field is
+  mapped to one exact single-cell source per (masked) cell, which sidesteps
+  the unique-cell constraint that applies to hand-placed point sources.
 
 * **Differentiable on-the-fly reductions** (:class:`RunningDFT`, :func:`measure`):
   accumulate a declarative reduction -- a running discrete Fourier transform at
@@ -33,20 +32,16 @@ Three capabilities are provided:
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
-from typing import (
-    Any,
-    Callable,
-    NamedTuple,
-    Optional,
-    Union,
-    cast,
-)
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, NamedTuple, cast
 
 import torch
 
 import deepwave
 from deepwave._engine import receiver_output_names as _receiver_output_names
+from deepwave._engine.validation import check_strict_int as _check_strict_int
+from deepwave._exceptions import DeepwaveRuntimeError as _DeepwaveRuntimeError
+from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
 from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
 from deepwave._exceptions import warn_at_user_call as _warn_at_user_call
 from deepwave.checkpointing import (
@@ -54,13 +49,13 @@ from deepwave.checkpointing import (
     _absorb_survey_kwargs,
     _get_spec,
     _ndim_of,
+    _normalize_segment_compat,
     _nt_of,
+    _reject_renamed_kwargs,
     _reject_storage_mode_kwarg,
     _validate_step_ratio,
 )
-from deepwave.checkpointing import (
-    run_segments as _run_segments,
-)
+from deepwave.checkpointing import run_segments as _run_segments
 from deepwave.types import InitialState as _InitialState
 from deepwave.types import PropagatorOutput as _PropagatorOutput
 
@@ -95,7 +90,7 @@ class MeasureResult(NamedTuple):
     """
 
     measurements: tuple[torch.Tensor, ...]
-    output: Optional[_PropagatorOutput]
+    output: _PropagatorOutput | None
 
 
 class BoundaryRecording(NamedTuple):
@@ -119,16 +114,11 @@ class BoundaryRecording(NamedTuple):
     surface_locations: torch.Tensor
 
 
-# ---------------------------------------------------------------------------
-# (a) Volumetric / extended source fields
-# ---------------------------------------------------------------------------
-
-
 def source_field_to_sources(
     source_field: torch.Tensor,
     *,
-    origin: Optional[Sequence[int]] = None,
-    mask: Optional[torch.Tensor] = None,
+    origin: Sequence[int] | None = None,
+    mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Convert a volumetric source field into per-cell point sources.
 
@@ -170,14 +160,15 @@ def source_field_to_sources(
         ``source_locations`` of shape ``[shot, n_cell, ndim]`` (integer,
         model-relative), ready to pass to any Deepwave propagator.
     """
+    if not isinstance(source_field, torch.Tensor):
+        raise _DeepwaveTypeError("source_field must be a torch.Tensor.")
     if source_field.dim() < 3:
         raise _DeepwaveValueError(
             "source_field must have shape [shot, nt, *region_shape] (at least 3 "
             f"dimensions: shot, time, and >= 1 spatial), got shape "
             f"{tuple(source_field.shape)}."
         )
-    n_shots = source_field.shape[0]
-    nt = source_field.shape[1]
+    n_shots, nt = source_field.shape[0], source_field.shape[1]
     region_shape = source_field.shape[2:]
     ndim = len(region_shape)
     device = source_field.device
@@ -185,27 +176,30 @@ def source_field_to_sources(
     if origin is None:
         origin_list = [0] * ndim
     else:
-        origin_list = [int(o) for o in origin]
+        if isinstance(origin, (str, bytes)):
+            raise _DeepwaveTypeError("origin must be a sequence of ints.")
+        origin_list = [
+            _check_strict_int(o, f"origin[{i}]") for i, o in enumerate(origin)
+        ]
         if len(origin_list) != ndim:
             raise _DeepwaveValueError(
                 f"origin must have {ndim} entries (one per spatial dimension), "
                 f"got {len(origin_list)}."
             )
 
-    # Build the [n_cell, ndim] integer coordinates of the (masked) region cells,
-    # in the row-major order of a flattened region so amplitudes line up.
     coord_axes = [
         torch.arange(n, device=device) + origin_list[d]
         for d, n in enumerate(region_shape)
     ]
     grids = torch.meshgrid(*coord_axes, indexing="ij")
-    coords = torch.stack([g.reshape(-1) for g in grids], dim=-1)  # [prod, ndim]
-
-    # Amplitudes: move time to the end and flatten the spatial dims -> per cell.
-    # [shot, nt, *region] -> [shot, *region, nt] -> [shot, prod, nt]
-    amp = source_field.movedim(1, -1).reshape(n_shots, -1, nt)
+    coords = torch.stack([g.reshape(-1) for g in grids], dim=-1)
+    amp = source_field.movedim(1, -1).reshape(n_shots, coords.shape[0], nt)
 
     if mask is not None:
+        if not isinstance(mask, torch.Tensor):
+            raise _DeepwaveTypeError(
+                f"mask must be a bool torch.Tensor, got {type(mask).__name__}."
+            )
         if mask.dtype != torch.bool:
             raise _DeepwaveValueError("mask must have dtype torch.bool.")
         if tuple(mask.shape) != tuple(region_shape):
@@ -221,7 +215,6 @@ def source_field_to_sources(
         raise _DeepwaveValueError(
             "source_field / mask selected zero cells; nothing to inject."
         )
-
     locations = coords.unsqueeze(0).expand(n_shots, -1, -1).to(torch.long)
     return amp.contiguous(), locations.contiguous()
 
@@ -229,8 +222,8 @@ def source_field_to_sources(
 def merge_point_sources(
     field_amplitudes: torch.Tensor,
     field_locations: torch.Tensor,
-    source_amplitudes: Optional[torch.Tensor],
-    source_locations: Optional[torch.Tensor],
+    source_amplitudes: torch.Tensor | None,
+    source_locations: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Concatenates field-derived sources with explicit point sources.
 
@@ -260,13 +253,14 @@ def merge_point_sources(
             :func:`source_field_to_sources`.
         field_locations: The locations returned by
             :func:`source_field_to_sources`.
-        source_amplitudes: The explicit point sources' amplitudes, or
-            ``None`` for "no point sources", in which case the field's own
-            amplitudes and locations are returned unchanged.
-        source_locations: The explicit point sources' locations, as an
-            integer torch.Tensor. Off-grid (floating-point or
-            :class:`deepwave.Hicks`) point sources cannot share the field's
-            exact-node source slot and are rejected.
+        source_amplitudes: The explicit point sources' amplitudes of shape
+            ``[shot, point, nt]``, or ``None`` for "no point sources", in which
+            case the field's own amplitudes and locations are returned
+            unchanged.
+        source_locations: The explicit point sources' locations of shape
+            ``[shot, point, ndim]``, as an integer torch.Tensor. Off-grid
+            (floating-point or :class:`deepwave.Hicks`) point sources cannot
+            share the field's exact-node source slot and are rejected.
 
     Returns:
         Tuple:
@@ -275,47 +269,125 @@ def merge_point_sources(
             - The concatenated source locations.
 
     Raises:
-        ValueError: If ``source_amplitudes`` is given without
-            ``source_locations``, if the two sets have different numbers of
-            time samples, or if ``source_locations`` is not an integer
+        DeepwaveValueError: If ``source_amplitudes`` and ``source_locations``
+            are not supplied together, if shapes or time lengths do not match,
+            or if ``field_locations`` or ``source_locations`` is not an integer
             tensor.
+        DeepwaveTypeError: If any tensor argument has the wrong type or if
+            ``field_amplitudes`` and ``source_amplitudes`` have different
+            dtypes.
+        DeepwaveRuntimeError: If amplitudes or locations are on mismatched
+            devices.
 
     """
+    if not isinstance(field_amplitudes, torch.Tensor) or not isinstance(
+        field_locations, torch.Tensor
+    ):
+        raise _DeepwaveTypeError(
+            "field_amplitudes and field_locations must be torch.Tensors."
+        )
+    if (
+        torch.is_floating_point(field_locations)
+        or field_locations.is_complex()
+        or field_locations.dtype is torch.bool
+    ):
+        raise _DeepwaveValueError(
+            f"field_locations must be an integer tensor, got {field_locations.dtype}."
+        )
+    if field_amplitudes.dim() != 3 or field_locations.dim() != 3:
+        raise _DeepwaveValueError(
+            "field_amplitudes and field_locations must be 3-D tensors, got "
+            f"{tuple(field_amplitudes.shape)} and {tuple(field_locations.shape)}."
+        )
+    if field_amplitudes.shape[:2] != field_locations.shape[:2]:
+        raise _DeepwaveValueError(
+            "field_amplitudes and field_locations must have matching [shot, point] "
+            f"shapes, got {tuple(field_amplitudes.shape[:2])} and "
+            f"{tuple(field_locations.shape[:2])}."
+        )
     if source_amplitudes is None:
+        if source_locations is not None:
+            raise _DeepwaveValueError(
+                "source_amplitudes must be provided when source_locations is given "
+                "to merge_point_sources."
+            )
         return field_amplitudes, field_locations
     if source_locations is None:
         raise _DeepwaveValueError(
             "source_locations must be provided when source_amplitudes is given "
-            "together with source_field."
+            "to merge_point_sources."
+        )
+    if not isinstance(source_amplitudes, torch.Tensor):
+        raise _DeepwaveTypeError("source_amplitudes must be a torch.Tensor.")
+    if source_amplitudes.dim() != 3:
+        raise _DeepwaveValueError(
+            "source_amplitudes must have shape [shot, point, nt], got "
+            f"{tuple(source_amplitudes.shape)}."
+        )
+    if source_amplitudes.shape[0] != field_amplitudes.shape[0]:
+        raise _DeepwaveValueError(
+            "field_amplitudes and source_amplitudes must have the same number of "
+            f"shots, got {field_amplitudes.shape[0]} (field) and "
+            f"{source_amplitudes.shape[0]} (points)."
         )
     if source_amplitudes.shape[-1] != field_amplitudes.shape[-1]:
         raise _DeepwaveValueError(
-            "source_field and source_amplitudes must have the same number of "
+            "field_amplitudes and source_amplitudes must have the same number of "
             f"time samples, got {field_amplitudes.shape[-1]} (field) and "
             f"{source_amplitudes.shape[-1]} (points)."
         )
-    if not torch.is_floating_point(source_locations):
-        loc = source_locations.to(field_locations.dtype)
-    else:
+    if source_amplitudes.dtype != field_amplitudes.dtype:
+        raise _DeepwaveTypeError(
+            "field_amplitudes and source_amplitudes must have the same dtype, got "
+            f"{field_amplitudes.dtype} and {source_amplitudes.dtype}."
+        )
+    if source_amplitudes.device != field_amplitudes.device:
+        raise _DeepwaveRuntimeError(
+            "field_amplitudes and source_amplitudes must be on the same device, got "
+            f"{field_amplitudes.device} and {source_amplitudes.device}."
+        )
+    if (
+        not isinstance(source_locations, torch.Tensor)
+        or torch.is_floating_point(source_locations)
+        or source_locations.is_complex()
+        or source_locations.dtype is torch.bool
+    ):
         raise _DeepwaveValueError(
             "source_locations must be an integer tensor when combined with "
-            "source_field (off-grid / Hicks point sources cannot share the "
+            "field_locations (off-grid / Hicks point sources cannot share the "
             "field's exact-node source slot)."
         )
-    amp = torch.cat([field_amplitudes, source_amplitudes], dim=1)
-    locations = torch.cat([field_locations, loc], dim=1)
-    return amp, locations
+    if source_locations.dim() != 3 or (
+        source_locations.shape[0] != field_locations.shape[0]
+        or source_locations.shape[2] != field_locations.shape[2]
+    ):
+        raise _DeepwaveValueError(
+            "source_locations must have shape "
+            f"[{field_locations.shape[0]}, point, {field_locations.shape[2]}], "
+            f"got {tuple(source_locations.shape)}."
+        )
+    if source_locations.shape[1] != source_amplitudes.shape[1]:
+        raise _DeepwaveValueError(
+            "source_locations and source_amplitudes must have the same number of "
+            f"points per shot, got {source_locations.shape[1]} and "
+            f"{source_amplitudes.shape[1]}."
+        )
+    if source_locations.device != field_locations.device:
+        raise _DeepwaveRuntimeError(
+            "source_locations must be on the same device as field_locations "
+            f"({field_locations.device}), got {source_locations.device}."
+        )
+    common_dtype = torch.promote_types(field_locations.dtype, source_locations.dtype)
+    return (
+        torch.cat([field_amplitudes, source_amplitudes], dim=1),
+        torch.cat(
+            [field_locations.to(common_dtype), source_locations.to(common_dtype)],
+            dim=1,
+        ),
+    )
 
 
-#: The pre-0.1.0 private name of :func:`merge_point_sources`, kept as a thin
-#: alias so that internal callers and any code that reached for it keep
-#: working.
 _merge_point_sources = merge_point_sources
-
-
-# ---------------------------------------------------------------------------
-# (b) Differentiable on-the-fly reductions
-# ---------------------------------------------------------------------------
 
 
 @dataclasses.dataclass(frozen=True)
@@ -334,13 +406,16 @@ class RunningDFT:
     Args:
         frequencies: The frequencies at which to evaluate the transform, in the
             reciprocal of ``dt``'s time unit (Hz when ``dt`` is in seconds).
-        on: The name of the propagator output to transform. For receiver
-            transforms this is a receiver-amplitude output name (e.g.
-            ``"receiver_amplitudes"`` for scalar, ``"receiver_amplitudes_p"`` for
-            acoustic); ``None`` (default) selects the propagator's first
-            receiver-amplitude output. It may instead be a *wavefield* name (e.g.
-            ``"wavefield_0"``), which requires per-step segmentation (see
-            :func:`measure`), or one of the keys of the propagator's
+        on: The propagator channel or output to transform. For receiver
+            transforms, pass a short channel name (e.g. ``"u"`` for scalar,
+            ``"p"`` for acoustic/elastic — resolving to scattered data on Born
+            propagators) or a full receiver-amplitude output name (e.g.
+            ``"receiver_amplitudes"``, ``"receiver_amplitudes_p"``). ``None``
+            (default) selects the propagator's first receiver-amplitude output
+            (which on Born propagators is the *background* data, so naming a
+            channel explicitly is recommended). It may instead be a *wavefield*
+            name (e.g. ``"wavefield_0"``), which requires per-step segmentation
+            (see :func:`measure`), or one of the keys of the propagator's
             ``auxiliary_state`` (e.g. ``"psiy_m1"``), which is treated the same
             way. Those keys are implementation state, not part of the public
             interface: their names, number and shapes may change in any
@@ -348,23 +423,42 @@ class RunningDFT:
     """
 
     frequencies: Sequence[float]
-    on: Optional[str] = None
+    on: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate and freeze ``frequencies`` as a non-empty tuple of finite floats."""
+        if isinstance(self.frequencies, (str, bytes)) or not isinstance(
+            self.frequencies, Sequence
+        ):
+            raise _DeepwaveTypeError(
+                "RunningDFT frequencies must be a sequence of finite real numbers."
+            )
+        if len(self.frequencies) == 0:
+            raise _DeepwaveValueError(
+                "RunningDFT frequencies must contain at least one frequency."
+            )
+        validated: list[float] = []
+        for idx, freq in enumerate(self.frequencies):
+            if isinstance(freq, bool) or not isinstance(freq, (int, float)):
+                raise _DeepwaveTypeError(
+                    f"RunningDFT frequencies[{idx}] must be a real number, got "
+                    f"{type(freq).__name__}."
+                )
+            f_val = float(freq)
+            if not math.isfinite(f_val):
+                raise _DeepwaveValueError(
+                    f"RunningDFT frequencies[{idx}] must be finite, got {freq!r}."
+                )
+            validated.append(f_val)
+        object.__setattr__(self, "frequencies", tuple(validated))
 
 
 def _resolve_measurement_target(
-    on: Optional[str],
+    on: str | None,
     spec: Any,
     ndim: int,
     output_names: Sequence[str],
-    boundary_targets: object,
 ) -> str:
-    """Resolves a :attr:`RunningDFT.on` to a concrete output/state field name.
-
-    A *channel* name (``"p"``, ``"u"``, ``"sigma_v"``) is resolved first,
-    through :func:`deepwave.spec`, so that callers can name the physical
-    quantity rather than a field spelling; anything else is taken as a field
-    name and looked up as before.
-    """
     if on is None:
         receiver_names = _receiver_output_names(spec)
         return next(name for name in output_names if name in receiver_names)
@@ -372,7 +466,6 @@ def _resolve_measurement_target(
     canonical = public.channel_aliases().get(on, on)
     if canonical in public.receiver_channels(ndim):
         return public.receiver_output_name(canonical)
-    del output_names, boundary_targets
     return on
 
 
@@ -397,16 +490,16 @@ def _dft_kernel(
     avoids losing precision for float64 runs before the transform begins.
     """
     complex_dtype = torch.complex128 if real_dtype == torch.float64 else torch.complex64
-    phase_dtype = torch.float64 if real_dtype == torch.float32 else real_dtype
+    # Always accumulate DFT phases in float64 (including for float16/bfloat16)
+    # before wrapping modulo 2*pi so long traces never lose phase accuracy.
+    phase_dtype = torch.float64
     t = torch.arange(
         sample_offset, sample_offset + length, device=device, dtype=phase_dtype
     )
     freqs = torch.as_tensor(frequencies, dtype=phase_dtype, device=device)
+    if freqs.numel() > 0 and not bool(torch.isfinite(freqs).all()):
+        raise _DeepwaveValueError("RunningDFT frequencies must be finite.")
     phase = (-2.0 * torch.pi * dt) * freqs.reshape(-1, 1) * t.reshape(1, -1)
-    # Reducing in float64 before casting is essential for long float32 traces:
-    # the unreduced phase grows with the sample index, and casting a large
-    # phase to float32 loses enough precision to move the complex exponential
-    # by far more than float32 round-off.
     phase = torch.remainder(phase + math.pi, 2.0 * math.pi) - math.pi
     return torch.exp(phase.to(complex_dtype) * 1j)
 
@@ -414,13 +507,13 @@ def _dft_kernel(
 def measure(
     propagator: Callable[..., Any],
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     source_amplitudes: Mapping[str, torch.Tensor],
     measurements: Sequence[RunningDFT],
     *,
     n_segments: int = 1,
-    initial_state: Optional[_InitialState] = None,
+    initial_state: _InitialState | None = None,
     return_output: bool = False,
     **kwargs: Any,
 ) -> MeasureResult:
@@ -468,7 +561,9 @@ def measure(
             ``nt``) if any measurement is on a wavefield.
         initial_state: Optional starting state threaded into the first segment.
         return_output: If True, populate the result's ``output`` field with the
-            final :class:`~deepwave.PropagatorOutput`; it is ``None``
+            final segment's :class:`~deepwave.PropagatorOutput` (carrying the
+            end-of-run final wavefields and auxiliary state, and the final
+            segment's receiver traces when ``n_segments > 1``); it is ``None``
             otherwise. The shape of the return value does not depend on this:
             :class:`MeasureResult` is a ``tuple`` subclass, so a result that
             was sometimes a bare list and sometimes a pair would make
@@ -486,56 +581,65 @@ def measure(
         ``measurements[i]``). Receiver transforms have shape
         ``[shot, receiver, n_freq]``; wavefield transforms have shape
         ``[shot, *wavefield_spatial, n_freq]``. ``output`` is the final
-        :class:`~deepwave.PropagatorOutput` if ``return_output`` is True, and
-        ``None`` otherwise.
+        segment's :class:`~deepwave.PropagatorOutput` if ``return_output`` is
+        True, and ``None`` otherwise.
     """
     _reject_storage_mode_kwarg(
-        kwargs, "measure", ("storage_mode", *_SEGMENT_DRIVER_RESERVED)
+        kwargs, "measure", ("storage", "storage_mode", *_SEGMENT_DRIVER_RESERVED)
+    )
+    spec = _get_spec(propagator)
+    source_amplitudes, _ = _normalize_segment_compat(
+        spec.name, source_amplitudes, None, kwargs
     )
     source_amplitudes = _absorb_survey_kwargs(propagator, kwargs, source_amplitudes)
+    _reject_renamed_kwargs(kwargs, "measure")
     if not source_amplitudes:
         raise _DeepwaveValueError(
             "measure() requires at least one source-amplitude tensor to define "
             "the number of time steps."
         )
+    n_segments = _check_strict_int(n_segments, "n_segments", min_value=1)
+    if isinstance(measurements, (str, bytes)) or not isinstance(measurements, Sequence):
+        raise _DeepwaveTypeError(
+            "measure() measurements must be a sequence of RunningDFT."
+        )
     if not measurements:
         raise _DeepwaveValueError("measure() requires at least one measurement.")
+    for idx, m in enumerate(measurements):
+        if not isinstance(m, RunningDFT):
+            raise _DeepwaveTypeError(
+                f"measure() measurements[{idx}] must be a RunningDFT, got "
+                f"{type(m).__name__}."
+            )
 
-    spec = _get_spec(propagator)
     ndim = _ndim_of(model_args, kwargs)
     output_names = spec.output_names(ndim)
-    # Not "everything that is not a wavefield name": the opaque
-    # ``auxiliary_state`` field is state, and is not one of the internal
-    # wavefield names it replaces, so it would otherwise be taken for a
-    # receiver output -- and, being first, would become the default target.
     receiver_names = _receiver_output_names(spec)
     recv_names = [n for n in output_names if n in receiver_names]
-    # The public state fields, which are what a wavefield measurement may name.
-    # Taken from the public output names rather than the internal
-    # ``wavefield_names``, since the two spell the Born propagators' scattered
-    # fields differently and a state field mistaken for a receiver one would be
-    # measured against the wrong index.
     state_field_names = {
         n for n in output_names if n not in receiver_names and n != "auxiliary_state"
     }
-    # The individual tensors carried inside ``auxiliary_state``. They may be
-    # named too: each is a field of the state at one time step, so it is a
-    # wavefield target for segmentation purposes, but it is read out of the
-    # mapping rather than off the output object.
-    boundary_names = list(spec.auxiliary_state_names(ndim))
+    raw_n_mech = kwargs.get("q_n_mechanisms", 1)
+    q_n_mechanisms = (
+        deepwave._engine.check_q_n_mechanisms(raw_n_mech)  # noqa: SLF001
+        if "q_n_mechanisms" in spec.supported_options
+        else 1
+    )
+    aux_names_fn = cast("Callable[..., list[str]]", spec.auxiliary_state_names)
+    boundary_names = list(
+        aux_names_fn(ndim, q_n_mechanisms)
+        if "q_n_mechanisms" in spec.supported_options
+        else aux_names_fn(ndim)
+    )
     boundary_targets = set(boundary_names)
     if not recv_names:
         raise _DeepwaveValueError("propagator has no receiver-amplitude outputs.")
 
     nt = _nt_of(source_amplitudes)
-
-    # Resolve each measurement's target output name and whether it is a wavefield.
     targets: list[str] = []
     on_wavefield = False
     for m in measurements:
-        name = _resolve_measurement_target(
-            m.on, spec, ndim, output_names, boundary_targets
-        )
+        name = _resolve_measurement_target(m.on, spec, ndim, output_names)
         if name not in output_names and name not in boundary_targets:
             raise _DeepwaveValueError(
                 f"measurement target {m.on!r} is not something that can be "
@@ -561,6 +665,10 @@ def measure(
         targets.append(name)
 
     if on_wavefield:
+        if nt == 0:
+            raise _DeepwaveValueError(
+                "measure() on a wavefield requires nt >= 1 (got nt=0)."
+            )
         if n_segments != 1 and n_segments != nt:
             _warn_at_user_call(
                 "a wavefield measurement needs the wavefield at every outer "
@@ -573,14 +681,6 @@ def measure(
         n_segments = nt
 
     if n_segments > 1:
-        # A segmented run is only bit-exact (and hence the accumulated reduction
-        # only matches an offline reduction of the whole trace) when there is no
-        # internal sub-stepping. run_segments lifts that restriction for itself
-        # by resampling the whole trace and driving its segments at the internal
-        # time step, but this streaming DFT is defined on user-rate samples: its
-        # kernel dt, its sample indices, and the cumulative_step scaling would
-        # all have to move to the internal rate to follow, so the restriction is
-        # deliberately kept here.
         from deepwave._plan import plan
 
         prepared = plan(
@@ -603,58 +703,100 @@ def measure(
             kwargs,
         )
 
-    # Streaming accumulation over segments. The DFT of each segment is added on
-    # the fly (via run_segments' per-boundary callback), so only the running
-    # accumulators -- O(n_freqs) -- are kept, never the full trace. The two
-    # indexing views share the callback's running outer-step count: for receiver
-    # measurements the trace sample index is the global outer-step count; for
-    # wavefield measurements the field after k outer steps is indexed at k-1
-    # (0-based), matching a per-step DFT.
-    # Kept as plain float lists, not tensors, until each use site inside
-    # `accumulate` knows the run's actual `real_dtype` -- see `_dft_kernel`'s
-    # docstring for why constructing the tensor any earlier loses precision.
     freqs_by_measurement = [list(m.frequencies) for m in measurements]
-    accumulators: list[Optional[torch.Tensor]] = [None] * len(measurements)
+    for freqs in freqs_by_measurement:
+        if any(not math.isfinite(float(f)) for f in freqs):
+            raise _DeepwaveValueError("RunningDFT frequencies must be finite.")
+    accumulators: list[torch.Tensor | None] = [None] * len(measurements)
+
+    if on_wavefield and initial_state is not None and nt > 0:
+        zero_sources = {k: v[..., :0] for k, v in source_amplitudes.items()}
+        out0: _PropagatorOutput = propagator(
+            *model_args,
+            grid_spacing,
+            dt,
+            **zero_sources,
+            initial_state=initial_state,
+            **{k: v for k, v in kwargs.items() if k != "nt"},
+        )
+        for mi, target in enumerate(targets):
+            if target in state_field_names or target in boundary_targets:
+                x0 = (
+                    out0.auxiliary_state[target]
+                    if target in boundary_targets
+                    else getattr(out0, target)
+                )
+                real_dtype = (
+                    x0.dtype
+                    if torch.is_floating_point(x0)
+                    else torch.get_default_dtype()
+                )
+                kernel0 = _dft_kernel(
+                    freqs_by_measurement[mi], 0, 1, dt, real_dtype, x0.device
+                )
+                accumulators[mi] = x0.to(kernel0.dtype).unsqueeze(-1) * kernel0.reshape(
+                    *([1] * x0.dim()), -1
+                )
 
     def accumulate(cumulative_step: int, out: _PropagatorOutput) -> None:
         for mi, target in enumerate(targets):
-            # ``out.auxiliary_state[name]``, never ``getattr(out, name)``: the
-            # attribute path is the deprecated pre-fold spelling, so it would
-            # warn at a caller who did nothing deprecated, and it does not
-            # exist at all on the propagators that were never released with
-            # these fields at the top level.
             x = (
                 out.auxiliary_state[target]
                 if target in boundary_targets
                 else getattr(out, target)
             )
             if target in state_field_names or target in boundary_targets:
-                # One time sample (this segment's final field) at sample index
-                # cumulative_step - 1.
                 real_dtype = (
                     x.dtype if torch.is_floating_point(x) else torch.get_default_dtype()
                 )
-                kernel = _dft_kernel(
-                    freqs_by_measurement[mi],
-                    cumulative_step - 1,
-                    1,
-                    dt,
-                    real_dtype,
-                    x.device,
+                complex_dtype = (
+                    torch.complex128 if real_dtype == torch.float64 else torch.complex64
                 )
-                # Broadcast the length-one-freq kernel across the wavefield's
-                # shot and spatial axes to form a per-cell frequency contribution.
-                contrib = x.to(kernel.dtype).unsqueeze(-1) * kernel.reshape(
-                    *([1] * x.dim()), -1
-                )
+                # Pre-step alignment: segment k finishes at t = cumulative_step * dt.
+                # Samples t = 0..nt-1 match receiver_amplitudes[..., 0..nt-1] exactly
+                # (t = 0 is accumulated from initial_state above, or 0 from rest;
+                # t = 1..nt-1 come from cumulative_step < nt).
+                if cumulative_step < nt:
+                    kernel = _dft_kernel(
+                        freqs_by_measurement[mi],
+                        cumulative_step,
+                        1,
+                        dt,
+                        real_dtype,
+                        x.device,
+                    )
+                    contrib = x.to(kernel.dtype).unsqueeze(-1) * kernel.reshape(
+                        *([1] * x.dim()), -1
+                    )
+                else:
+                    if accumulators[mi] is None:
+                        accumulators[mi] = torch.zeros(
+                            (*x.shape, len(freqs_by_measurement[mi])),
+                            dtype=complex_dtype,
+                            device=x.device,
+                        )
+                    continue
             else:
-                # Receiver path: x is [shot, receiver, seg_len].
+                real_dtype = (
+                    x.dtype if torch.is_floating_point(x) else torch.get_default_dtype()
+                )
+                complex_dtype = (
+                    torch.complex128 if real_dtype == torch.float64 else torch.complex64
+                )
                 if x.numel() == 0 or x.shape[-1] == 0:
+                    # Preserve [n_shots, n_receivers, n_freq] shape and autograd
+                    # connectivity even when there are 0 receivers or 0 steps.
+                    if accumulators[mi] is None:
+                        empty_acc = torch.zeros(
+                            (*x.shape[:-1], len(freqs_by_measurement[mi])),
+                            dtype=complex_dtype,
+                            device=x.device,
+                        )
+                        if x.requires_grad:
+                            empty_acc = empty_acc + x.sum().to(complex_dtype) * 0
+                        accumulators[mi] = empty_acc
                     continue
                 seg_len = x.shape[-1]
-                real_dtype = (
-                    x.dtype if torch.is_floating_point(x) else torch.get_default_dtype()
-                )
                 kernel = _dft_kernel(
                     freqs_by_measurement[mi],
                     cumulative_step - seg_len,
@@ -667,7 +809,7 @@ def measure(
             acc = accumulators[mi]
             accumulators[mi] = contrib if acc is None else acc + contrib
 
-    final_output: Optional[_PropagatorOutput] = _run_segments(
+    final_output: _PropagatorOutput | None = _run_segments(
         propagator,
         model_args,
         grid_spacing,
@@ -681,41 +823,26 @@ def measure(
         **kwargs,
     )
 
-    # Derive the empty-receiver fallback dtype/device from the source amplitudes
-    # (complex128 for float64 sources, else complex64) so an all-empty result
-    # matches what a populated result would have produced.
     sample_src = next(iter(source_amplitudes.values()))
-    fallback_complex_dtype = (
+    fallback_complex = (
         torch.complex128 if sample_src.dtype == torch.float64 else torch.complex64
     )
-    results: list[torch.Tensor] = []
-    for mi in range(len(measurements)):
-        acc = accumulators[mi]
-        if acc is None:
-            # Only reachable if a receiver target had no receivers at all.
-            n_freq = len(list(measurements[mi].frequencies))
-            results.append(
-                torch.zeros(
-                    0,
-                    0,
-                    n_freq,
-                    dtype=fallback_complex_dtype,
-                    device=sample_src.device,
-                )
-            )
-        else:
-            results.append(acc)
+    results = [
+        acc
+        if acc is not None
+        else torch.zeros(
+            0,
+            0,
+            len(list(measurements[mi].frequencies)),
+            dtype=fallback_complex,
+            device=sample_src.device,
+        )
+        for mi, acc in enumerate(accumulators)
+    ]
     return MeasureResult(tuple(results), final_output if return_output else None)
 
 
-# ---------------------------------------------------------------------------
-# (c) Boundary record / reinject
-# ---------------------------------------------------------------------------
-
-
-def boundary_surface_locations(
-    box: Sequence[tuple[int, int]],
-) -> torch.Tensor:
+def boundary_surface_locations(box: Sequence[tuple[int, int]]) -> torch.Tensor:
     """Integer cell coordinates of the surface (faces) of a rectangular box.
 
     Stability: provisional (see :doc:`/stability`).
@@ -733,31 +860,60 @@ def boundary_surface_locations(
         An integer tensor of shape ``[n_surface, ndim]`` of the surface cell
         coordinates.
     """
-    axes = [torch.arange(int(s0), int(s1)) for (s0, s1) in box]
-    grids = torch.meshgrid(*axes, indexing="ij")
-    coords = torch.stack([g.reshape(-1) for g in grids], dim=-1)  # [prod, ndim]
-    # A cell is on the surface if any coordinate is at a face (start or stop-1).
-    on_face = torch.zeros(coords.shape[0], dtype=torch.bool)
-    for d, (s0, s1) in enumerate(box):
-        cd = coords[:, d]
-        on_face |= (cd == int(s0)) | (cd == int(s1) - 1)
-    return coords[on_face].contiguous()
+    if isinstance(box, (str, bytes)) or not isinstance(box, Sequence):
+        raise _DeepwaveTypeError("box must be a sequence of (start, stop) int pairs.")
+    if not box:
+        raise _DeepwaveValueError("box must be non-empty.")
+    bounds: list[tuple[int, int]] = []
+    for d, entry in enumerate(box):
+        if (
+            isinstance(entry, (str, bytes))
+            or not isinstance(entry, Sequence)
+            or len(entry) != 2
+        ):
+            raise _DeepwaveValueError(f"box[{d}] must be a (start, stop) pair of ints.")
+        s0 = _check_strict_int(entry[0], f"box[{d}][0]")
+        s1 = _check_strict_int(entry[1], f"box[{d}][1]")
+        bounds.append((s0, s1))
+    ndim = len(bounds)
+    for d, (s0, s1) in enumerate(bounds):
+        if s1 < s0:
+            raise _DeepwaveValueError(f"box[{d}] has stop ({s1}) < start ({s0}).")
+    if any(s1 == s0 for s0, s1 in bounds):
+        return torch.empty((0, ndim), dtype=torch.long)
+
+    parts: list[torch.Tensor] = []
+    for d, (s0, s1) in enumerate(bounds):
+        for fv in [s0] if s1 - s0 == 1 else [s0, s1 - 1]:
+            axis_tensors: list[torch.Tensor] = []
+            empty_face = False
+            for k, (k0, k1) in enumerate(bounds):
+                if k == d:
+                    axis_tensors.append(torch.tensor([fv], dtype=torch.long))
+                elif k < d:
+                    if k1 - 1 <= k0 + 1:
+                        empty_face = True
+                        break
+                    axis_tensors.append(torch.arange(k0 + 1, k1 - 1, dtype=torch.long))
+                else:
+                    axis_tensors.append(torch.arange(k0, k1, dtype=torch.long))
+            if empty_face:
+                continue
+            grids = torch.meshgrid(*axis_tensors, indexing="ij")
+            parts.append(torch.stack([g.reshape(-1) for g in grids], dim=-1))
+    if not parts:
+        return torch.empty((0, ndim), dtype=torch.long)
+    return torch.cat(parts, dim=0).contiguous()
 
 
 def _resolve_receiver_target(
     caller: str,
     propagator: Callable[..., Any],
     ndim: int,
-    channel: Optional[str],
-    receiver_kwarg: Optional[str],
-    output_name: Optional[str],
+    channel: str | None,
+    receiver_kwarg: str | None,
+    output_name: str | None,
 ) -> tuple[str, str]:
-    """Resolves a channel (or explicit overrides) to a kwarg/output pair.
-
-    Naming a *channel* is stable in a way that naming a keyword spelling is
-    not, and it is unambiguous on the Born propagators, where "the first
-    receiver output" is the *background* data.
-    """
     if channel is not None and (receiver_kwarg is not None or output_name is not None):
         raise _DeepwaveValueError(
             f"{caller}: pass either channel= or the explicit "
@@ -776,16 +932,16 @@ def _resolve_receiver_target(
 def record_boundary(
     propagator: Callable[..., Any],
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     source_amplitudes: torch.Tensor,
     source_locations: torch.Tensor,
     box: Sequence[tuple[int, int]],
     *,
-    channel: Optional[str] = None,
-    source_channel: Optional[str] = None,
-    receiver_kwarg: Optional[str] = None,
-    output_name: Optional[str] = None,
+    channel: str | None = None,
+    source_channel: str | None = None,
+    receiver_kwarg: str | None = None,
+    output_name: str | None = None,
     **kwargs: Any,
 ) -> BoundaryRecording:
     """Record the wavefield on a rectangular surface with dense receivers.
@@ -844,8 +1000,9 @@ def record_boundary(
         source_channel if source_channel is not None else spec.source_channels(ndim)[0]
     )
     surface = boundary_surface_locations(box)
-    n_shots = source_amplitudes.shape[0]
-    recv_locations = surface.unsqueeze(0).expand(n_shots, -1, -1).contiguous()
+    recv_locations = (
+        surface.unsqueeze(0).expand(source_amplitudes.shape[0], -1, -1).contiguous()
+    )
     out = propagator(
         *model_args,
         grid_spacing,
@@ -857,19 +1014,18 @@ def record_boundary(
         },
         **kwargs,
     )
-    recording = getattr(out, output_name)
-    return BoundaryRecording(recording, surface)
+    return BoundaryRecording(getattr(out, output_name), surface)
 
 
 def reinject_boundary(
     propagator: Callable[..., Any],
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     recording: torch.Tensor,
     surface_locations: torch.Tensor,
     *,
-    channel: Optional[str] = None,
+    channel: str | None = None,
     amplitude_scale: float = 1.0,
     **kwargs: Any,
 ) -> _PropagatorOutput:
@@ -895,7 +1051,8 @@ def reinject_boundary(
             :func:`record_boundary`.
         surface_locations: Surface cell coordinates ``[n_surface, ndim]``.
         channel: The physical channel to inject into, e.g. ``"u"`` on
-            :func:`deepwave.scalar`, ``"p"`` on :func:`deepwave.elastic`. The
+            :func:`deepwave.scalar`, ``"pressure_rate"`` on
+            :func:`deepwave.elastic`. The
             source amplitude and location keywords are resolved from it
             through :func:`deepwave.spec`, so this works on every propagator
             rather than only the ones that spell their source keywords the
@@ -915,18 +1072,19 @@ def reinject_boundary(
         if channel is not None
         else spec.source_channels(surface_locations.shape[-1])[0]
     )
-    amplitudes_kwarg = spec.source_amplitudes_kwarg(resolved)
-    locations_kwarg = spec.source_locations_kwarg(resolved)
-    n_shots = recording.shape[0]
-    src_locations = surface_locations.unsqueeze(0).expand(n_shots, -1, -1).contiguous()
-    amplitudes = recording * amplitude_scale
+    src_locations = (
+        surface_locations.unsqueeze(0).expand(recording.shape[0], -1, -1).contiguous()
+    )
     return cast(
         "_PropagatorOutput",
         propagator(
             *model_args,
             grid_spacing,
             dt,
-            **{amplitudes_kwarg: amplitudes, locations_kwarg: src_locations},
+            **{
+                spec.source_amplitudes_kwarg(resolved): recording * amplitude_scale,
+                spec.source_locations_kwarg(resolved): src_locations,
+            },
             **kwargs,
         ),
     )

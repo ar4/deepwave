@@ -15,15 +15,15 @@ to be read, not parsed.
 
 import platform
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 
-from deepwave._backend_utils import (
+from deepwave._engine.native import (
     _CPU_FEATURE_NAMES,
     _cpu_supports,
     _required_baseline,
 )
+from deepwave._engine.native import cuda_available as _native_cuda_available
 from deepwave._version import __version__
 
 __all__ = ["Report", "report"]
@@ -51,6 +51,8 @@ class Report:
         cuda_available: Whether ``torch.cuda.is_available()``.
         cuda_devices: The name of each visible CUDA device, in device
             order. Empty when CUDA is unavailable.
+        native_cuda_available: Whether Deepwave's native CUDA fatbin bundle
+            and driver bridge are loaded and available for GPU execution.
 
     Stability: provisional (see :doc:`/stability`).
     """
@@ -59,10 +61,11 @@ class Report:
     torch_version: str
     python_version: str
     machine: str
-    required_baseline: Optional[str]
-    simd_features: dict[str, Optional[bool]]
+    required_baseline: str | None
+    simd_features: dict[str, bool | None]
     cuda_available: bool
     cuda_devices: tuple[str, ...]
+    native_cuda_available: bool = False
 
     def __str__(self) -> str:
         """A multi-line report, formatted for pasting into a bug report."""
@@ -72,6 +75,8 @@ class Report:
         )
         if self.cuda_available:
             devices = ", ".join(self.cuda_devices) or "none visible"
+            if not self.native_cuda_available:
+                devices += " (Deepwave native CUDA unavailable)"
         else:
             devices = "not available"
         baseline = (
@@ -102,7 +107,7 @@ def report() -> Report:
 
         >>> import deepwave
         >>> print(deepwave.diagnostics.report())  # doctest: +SKIP
-        Deepwave 0.1.0
+        Deepwave 0.2.0
         PyTorch  2.5.1
         ...
 
@@ -113,7 +118,7 @@ def report() -> Report:
 
     Stability: provisional (see :doc:`/stability`).
     """
-    features: dict[str, Optional[bool]] = {}
+    features: dict[str, bool | None] = {}
     for name in _CPU_FEATURE_NAMES:
         supported = _cpu_supports(name)
         features[name] = None if supported is None or supported < 0 else bool(supported)
@@ -132,4 +137,5 @@ def report() -> Report:
         simd_features=features,
         cuda_available=cuda_available,
         cuda_devices=devices,
+        native_cuda_available=_native_cuda_available(),
     )

@@ -232,6 +232,7 @@ def test_set_wavefield_rejects_wrong_shape_dtype_device() -> None:
     assert "float64" in errors["dtype"]
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_set_wavefield_rejects_wrong_device() -> None:
     """A tensor on the wrong device raises, naming both devices."""
@@ -482,12 +483,14 @@ def test_writable_agrees_with_the_accessor_on_a_deprecated_alias() -> None:
 
     v = p["v"].clone().requires_grad_(True)
     dv = torch.zeros_like(v).requires_grad_(True)
+    sb_kwargs = dict(p["kwargs"])
+    sb_kwargs["sc_receiver_locations"] = sb_kwargs.pop("receiver_locations")
     out = deepwave.scalar_born(
         v,
         p["dx"],
         p["dt"],
         dv=dv,
-        **p["kwargs"],
+        **sb_kwargs,
         backward_callback=cb,
         callback_frequency=1,
     )
@@ -724,7 +727,7 @@ def test_callbacks_do_not_change_sampled_gradient_or_forward_fields(
         )
     assert torch.allclose(forward_only.receiver_amplitudes, chunked.receiver_amplitudes)
     assert len(no_grad_snapshots) == len(observations)
-    for no_grad, (_, with_grad) in zip(no_grad_snapshots, observations):
+    for no_grad, (_, with_grad) in zip(no_grad_snapshots, observations, strict=True):
         assert torch.allclose(no_grad, with_grad)
 
 
@@ -977,10 +980,11 @@ def test_opt_in_history_does_not_change_numbers(backend: str) -> None:
                 v.grad.clone(),
             )
         )
-    for a, b in zip(results[0], results[1]):
+    for a, b in zip(results[0], results[1], strict=True):
         assert torch.equal(a, b)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_opt_in_history_is_not_allocated_by_default() -> None:
     """The default really does not allocate the second history.
@@ -1268,7 +1272,8 @@ def test_continuation_location_outside_stored_region_raises() -> None:
 
 
 def _clear_warning_registry() -> None:
-    from deepwave import _common, _engine
+    from deepwave import _engine
+    from deepwave._engine import validation as _common
 
     _engine._warned_once_causes.clear()
     _common._warned_once_causes.clear()
@@ -1348,7 +1353,7 @@ def test_final_state_mapping_recovers_origin_from_auxiliary_state() -> None:
 
 def test_default_courant_number_is_single_sourced() -> None:
     """The exported default is the very constant the propagators use."""
-    from deepwave._common import _DEFAULT_COURANT_NUMBER
+    from deepwave._engine.discretise import _DEFAULT_COURANT_NUMBER
 
     assert deepwave.DEFAULT_COURANT_NUMBER == 0.6
     assert deepwave.DEFAULT_COURANT_NUMBER is _DEFAULT_COURANT_NUMBER
@@ -1453,6 +1458,8 @@ def _one_medium() -> dict[str, torch.Tensor]:
         "c13": rho * vp**2 - 2.0 * mu,
         "c55": mu,
         "q": 30.0 + y + x,
+        "q_k": 30.0 + y + x,
+        "q_s": 20.0 + 2.0 * y + x,
         "qp": 30.0 + y + x,
         "qs": 20.0 + 2.0 * y + x,
         "zero": torch.zeros(n, n, dtype=DTYPE),
@@ -1472,6 +1479,7 @@ def _public_models(name: str, medium: dict[str, torch.Tensor]) -> dict[str, Any]
         "elastic": ("lamb", "mu", "buoyancy"),
         "elastic_born": ("lamb", "mu", "buoyancy"),
         "elastic_vti": ("c11", "c13", "c33", "c55", "buoyancy"),
+        "viscoelastic": ("lamb", "mu", "buoyancy", "q_k", "q_s"),
     }[name]
     keyword: dict[str, Any] = {}
     if name == "scalar_born":
@@ -1533,10 +1541,12 @@ def test_a_name_valid_publicly_and_internally_is_one_quantity(
     passes this only if the internal tensor really is the argument.
     """
     medium = _one_medium()
+    built = _public_models(name, medium)
     public = dict(
         zip(
             deepwave.spec(name).model_names(2),
-            _public_models(name, medium)["positional"],
+            [*built["positional"], *built["keyword"].values()],
+            strict=True,
         )
     )
     shared = sorted(set(public) & set(callback_models[name]))

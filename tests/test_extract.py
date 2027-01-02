@@ -1,86 +1,87 @@
 """Tests for deepwave.extract."""
 
 import re
+import warnings
 
 import pytest
 import torch
 
 import deepwave
-import deepwave._common
+from deepwave._engine import survey_prep as _dw_sp
 
 
 def test_set_survey_pad() -> None:
     """Check set_survey_pad."""
-    survey_pad = deepwave._common.set_survey_pad(1, 2)
+    survey_pad = _dw_sp.set_survey_pad(1, 2)
     assert survey_pad == [1, 1, 1, 1]
-    survey_pad = deepwave._common.set_survey_pad(None, 2)
+    survey_pad = _dw_sp.set_survey_pad(None, 2)
     assert survey_pad == [-1, -1, -1, -1]
-    survey_pad = deepwave._common.set_survey_pad([1, 2, 3, 4], 2)
+    survey_pad = _dw_sp.set_survey_pad([1, 2, 3, 4], 2)
     assert survey_pad == [1, 2, 3, 4]
-    survey_pad = deepwave._common.set_survey_pad([1, None, None, 4], 2)
+    survey_pad = _dw_sp.set_survey_pad([1, None, None, 4], 2)
     assert survey_pad == [1, -1, -1, 4]
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad must have length 2 \* dims in model, but got 1.",
     ):
-        deepwave._common.set_survey_pad([1], 2)
+        _dw_sp.set_survey_pad([1], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad must have length 2 \* dims in model, but got 2.",
     ):
-        deepwave._common.set_survey_pad([1, 2], 2)
+        _dw_sp.set_survey_pad([1, 2], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad must have length 2 \* dims in model, but got 3.",
     ):
-        deepwave._common.set_survey_pad([1, 2, 3], 2)
+        _dw_sp.set_survey_pad([1, 2, 3], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad must have length 2 \* dims in model, but got 5.",
     ):
-        deepwave._common.set_survey_pad([1, 2, 3, 4, 5], 2)
+        _dw_sp.set_survey_pad([1, 2, 3, 4, 5], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad must have length 2 \* dims in model, but got 6.",
     ):
-        deepwave._common.set_survey_pad([1, 2, 3, 4, 5, 6], 2)
+        _dw_sp.set_survey_pad([1, 2, 3, 4, 5, 6], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad entries must be None or non-negative ints.",
     ):
-        deepwave._common.set_survey_pad([-1, 2, 3, 4], 2)
+        _dw_sp.set_survey_pad([-1, 2, 3, 4], 2)
     with pytest.raises(
         RuntimeError,
         match=r"survey_pad entries must be None or non-negative ints.",
     ):
-        deepwave._common.set_survey_pad([1, 2, 3, -4], 2)
+        _dw_sp.set_survey_pad([1, 2, 3, -4], 2)
     with pytest.raises(RuntimeError, match=r"survey_pad must be non-negative."):
-        deepwave._common.set_survey_pad(-1, 2)
+        _dw_sp.set_survey_pad(-1, 2)
     with pytest.raises(RuntimeError, match=r"ndim must be positive."):
-        deepwave._common.set_survey_pad(1, 0)
+        _dw_sp.set_survey_pad(1, 0)
     with pytest.raises(RuntimeError, match=r"ndim must be positive."):
-        deepwave._common.set_survey_pad(1, -1)
+        _dw_sp.set_survey_pad(1, -1)
     with pytest.raises(
         RuntimeError,
         match=re.escape("survey_pad entries must be None or non-negative ints."),
     ):
-        deepwave._common.set_survey_pad([1, "a", 3, 4], 2)
+        _dw_sp.set_survey_pad([1, "a", 3, 4], 2)
 
 
 def test_check_locations_are_within_model() -> None:
     """Test check_locations_are_within_model with valid inputs."""
     model_shape = [2, 3]
     locations = [None, None]
-    deepwave._common.check_locations_are_within_model(model_shape, locations)
+    _dw_sp.check_locations_are_within_model(model_shape, locations)
     locations = [None, torch.ones(2, 3, 2)]
-    deepwave._common.check_locations_are_within_model(model_shape, locations)
+    _dw_sp.check_locations_are_within_model(model_shape, locations)
     locations[1][1, 1, 1] = -1
     with pytest.raises(RuntimeError):
-        deepwave._common.check_locations_are_within_model(model_shape, locations)
+        _dw_sp.check_locations_are_within_model(model_shape, locations)
     locations = [None, torch.ones(2, 3, 2)]
     locations[1][1, 1, 1] = 3
     with pytest.raises(RuntimeError):
-        deepwave._common.check_locations_are_within_model(model_shape, locations)
+        _dw_sp.check_locations_are_within_model(model_shape, locations)
 
 
 def test_check_locations_are_within_model_empty_model_shape() -> None:
@@ -88,7 +89,7 @@ def test_check_locations_are_within_model_empty_model_shape() -> None:
     model_shape = []
     locations = [torch.zeros(1, 1, 0)]
     with pytest.raises(ValueError, match=r"model_shape must not be empty."):
-        deepwave._common.check_locations_are_within_model(model_shape, locations)
+        _dw_sp.check_locations_are_within_model(model_shape, locations)
 
 
 def test_check_locations_are_within_model_non_positive_model_shape() -> None:
@@ -96,7 +97,7 @@ def test_check_locations_are_within_model_non_positive_model_shape() -> None:
     model_shape = [2, 0]
     locations = [torch.zeros(1, 1, 2)]
     with pytest.raises(ValueError, match=r"model_shape elements must be positive."):
-        deepwave._common.check_locations_are_within_model(model_shape, locations)
+        _dw_sp.check_locations_are_within_model(model_shape, locations)
 
 
 def test_check_locations_are_within_model_negative_model_shape() -> None:
@@ -104,7 +105,7 @@ def test_check_locations_are_within_model_negative_model_shape() -> None:
     model_shape = [2, -1]
     locations = [torch.zeros(1, 1, 2)]
     with pytest.raises(ValueError, match=r"model_shape elements must be positive."):
-        deepwave._common.check_locations_are_within_model(model_shape, locations)
+        _dw_sp.check_locations_are_within_model(model_shape, locations)
 
 
 def test_get_extents_from_locations() -> None:
@@ -112,32 +113,32 @@ def test_get_extents_from_locations() -> None:
     model_shape = [8, 9]
     locations = [None, None]
     survey_pad = None
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
     ) == [(0, 8), (0, 9)]
     survey_pad = [1, 2, 3, 4]
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
     ) == [(0, 8), (0, 9)]
     locations = [None, 3 * torch.ones(2, 3, 2)]
     survey_pad = None
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
     ) == [(0, 8), (0, 9)]
     survey_pad = [None, 2, None, 4]
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
     ) == [(0, 6), (0, 8)]
     survey_pad = [1, 2, 3, 4]
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
@@ -146,13 +147,13 @@ def test_get_extents_from_locations() -> None:
     locations[0][1, 1, 0] = 2
     locations[1][1, 2, 1] = 8
     survey_pad = [None, 2, None, 4]
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
     ) == [(0, 6), (0, 9)]
     survey_pad = [1, 2, 3, 4]
-    assert deepwave._common.get_survey_extents_from_locations(
+    assert _dw_sp.get_survey_extents_from_locations(
         model_shape,
         locations,
         survey_pad,
@@ -165,7 +166,7 @@ def test_get_extents_from_locations_empty_model_shape() -> None:
     locations = [None]
     survey_pad = None
     with pytest.raises(ValueError, match=r"model_shape must not be empty."):
-        deepwave._common.get_survey_extents_from_locations(
+        _dw_sp.get_survey_extents_from_locations(
             model_shape,
             locations,
             survey_pad,
@@ -178,7 +179,7 @@ def test_get_extents_from_locations_non_positive_model_shape() -> None:
     locations = [None]
     survey_pad = None
     with pytest.raises(ValueError, match=r"model_shape elements must be positive."):
-        deepwave._common.get_survey_extents_from_locations(
+        _dw_sp.get_survey_extents_from_locations(
             model_shape,
             locations,
             survey_pad,
@@ -191,7 +192,7 @@ def test_get_extents_from_locations_negative_model_shape() -> None:
     locations = [None]
     survey_pad = None
     with pytest.raises(ValueError, match=r"model_shape elements must be positive."):
-        deepwave._common.get_survey_extents_from_locations(
+        _dw_sp.get_survey_extents_from_locations(
             model_shape,
             locations,
             survey_pad,
@@ -203,40 +204,46 @@ def test_get_extents_from_wavefields() -> None:
     wavefields = [None, torch.zeros(2, 8, 9)]
     origin = None
     pml_width = [0, 0, 0, 0]
-    assert deepwave._common.get_survey_extents_from_wavefields(
-        wavefields,
-        origin,
-        pml_width,
-    ) == [(0, 8), (0, 9)]
-    pml_width = [1, 2, 3, 4]
-    assert deepwave._common.get_survey_extents_from_wavefields(
-        wavefields,
-        origin,
-        pml_width,
-    ) == [(0, 5), (0, 2)]
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*Survey extents were inferred.*",
+            category=UserWarning,
+        )
+        assert _dw_sp.get_survey_extents_from_wavefields(
+            wavefields,
+            origin,
+            pml_width,
+        ) == [(0, 8), (0, 9)]
+        pml_width = [1, 2, 3, 4]
+        assert _dw_sp.get_survey_extents_from_wavefields(
+            wavefields,
+            origin,
+            pml_width,
+        ) == [(0, 5), (0, 2)]
     origin = [1, 2]
-    assert deepwave._common.get_survey_extents_from_wavefields(
+    assert _dw_sp.get_survey_extents_from_wavefields(
         wavefields,
         origin,
         pml_width,
     ) == [(1, 6), (2, 4)]
     origin = [1, -2]
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
         )
     origin = [1, 2, 3]
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
         )
     origin = [1, None]
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
@@ -244,21 +251,21 @@ def test_get_extents_from_wavefields() -> None:
     origin = [1, 2]
     pml_width = [1, 2]
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
         )
     pml_width = [1, -2, 1, 1]
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
         )
     pml_width = None
     with pytest.raises(RuntimeError):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
@@ -271,7 +278,7 @@ def test_get_extents_from_wavefields_empty_wavefields() -> None:
     origin = [1, 2]
     pml_width = [1, 2, 3, 4]
     with pytest.raises(RuntimeError, match=r"At least one wavefield must be non-None."):
-        deepwave._common.get_survey_extents_from_wavefields(
+        _dw_sp.get_survey_extents_from_wavefields(
             wavefields,
             origin,
             pml_width,
@@ -301,7 +308,7 @@ def test_extract_survey() -> None:
     n_dims = 2
     device = torch.device("cpu")
     dtype = torch.float32
-    out = deepwave._common.extract_survey(
+    out = _dw_sp.extract_survey(
         models,
         source_locations,
         receiver_locations,
@@ -363,7 +370,7 @@ def test_extract_survey() -> None:
     # y in [1, 5], x in [0, 12]. This sort of conflict is why specifying both
     # survey_pad and origin is not allowed and should raise an error.
     with pytest.raises(RuntimeError):
-        out = deepwave._common.extract_survey(
+        out = _dw_sp.extract_survey(
             models,
             source_locations,
             receiver_locations,
@@ -380,7 +387,7 @@ def test_extract_survey() -> None:
         )
     survey_pad = None
     # As survey_pad is no longer specified, it should now run.
-    out = deepwave._common.extract_survey(
+    out = _dw_sp.extract_survey(
         models,
         source_locations,
         receiver_locations,
@@ -446,7 +453,7 @@ def test_extract_survey_zero_n_batch() -> None:
     n_dims = 2
     device = torch.device("cpu")
     dtype = torch.float32
-    out = deepwave._common.extract_survey(
+    out = _dw_sp.extract_survey(
         models,
         source_locations,
         receiver_locations,
@@ -474,7 +481,7 @@ def test_check_extents_match_wavefields_shape() -> None:
     pad = [0, 1, 2, 3]
     # Wavefields are None, so all extents match
     wavefields = [None, None]
-    deepwave._common.check_extents_match_wavefields_shape(
+    _dw_sp.check_extents_match_wavefields_shape(
         survey_extents,
         wavefields,
         pad,
@@ -483,7 +490,7 @@ def test_check_extents_match_wavefields_shape() -> None:
     # so the size of the extents should be (4-1, 8-5) = (3, 3),
     # which it is.
     wavefields = [None, torch.zeros(2, 4, 8)]
-    deepwave._common.check_extents_match_wavefields_shape(
+    _dw_sp.check_extents_match_wavefields_shape(
         survey_extents,
         wavefields,
         pad,
@@ -491,7 +498,7 @@ def test_check_extents_match_wavefields_shape() -> None:
     # The extracted model region itself, (3, 3), is also accepted: it will be
     # zero-padded to the simulation domain by prepare_wavefields.
     wavefields = [None, torch.zeros(2, 3, 3)]
-    deepwave._common.check_extents_match_wavefields_shape(
+    _dw_sp.check_extents_match_wavefields_shape(
         survey_extents,
         wavefields,
         pad,
@@ -504,7 +511,7 @@ def test_check_extents_match_wavefields_shape() -> None:
         deepwave.DeepwaveValueError,
         match=r"accepted shapes are \[4, 8\] .* or \[3, 3\] ",
     ):
-        deepwave._common.check_extents_match_wavefields_shape(
+        _dw_sp.check_extents_match_wavefields_shape(
             survey_extents,
             wavefields,
             pad,
@@ -512,7 +519,7 @@ def test_check_extents_match_wavefields_shape() -> None:
     # Similarly, when it is bigger, it will not match.
     wavefields = [None, torch.zeros(2, 4, 9)]
     with pytest.raises(deepwave.DeepwaveValueError):
-        deepwave._common.check_extents_match_wavefields_shape(
+        _dw_sp.check_extents_match_wavefields_shape(
             survey_extents,
             wavefields,
             pad,
@@ -532,7 +539,7 @@ def test_check_extents_match_wavefields_shape_incorrect_extents_length():
     pad = [0, 1]  # 2 * ndims for the 1-D extents above, so this alone is valid
     wavefields = [None, torch.zeros(2, 4, 8)]  # rank 3: batch + 2 spatial dims
     with pytest.raises(RuntimeError):
-        deepwave._common.check_extents_match_wavefields_shape(
+        _dw_sp.check_extents_match_wavefields_shape(
             survey_extents,
             wavefields,
             pad,
@@ -545,7 +552,7 @@ def test_check_extents_match_wavefields_shape_incorrect_pad_length():
     pad = [0, 1, 2]  # Should be 4 elements for 2D
     wavefields = [None, torch.zeros(2, 4, 8)]
     with pytest.raises(AssertionError):
-        deepwave._common.check_extents_match_wavefields_shape(
+        _dw_sp.check_extents_match_wavefields_shape(
             survey_extents,
             wavefields,
             pad,
@@ -557,7 +564,7 @@ def test_check_extents_match_wavefields_shape_empty_wavefields():
     survey_extents = [(2, 5), (6, 9)]
     pad = [0, 1, 2, 3]
     wavefields = []
-    deepwave._common.check_extents_match_wavefields_shape(
+    _dw_sp.check_extents_match_wavefields_shape(
         survey_extents,
         wavefields,
         pad,

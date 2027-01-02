@@ -50,6 +50,7 @@ def _models(name: str) -> list[torch.Tensor]:
         "elastic": [lamb, mu, buoyancy],
         "elastic_born": [lamb, mu, buoyancy],
         "elastic_vti": [stiff, weak, stiff, mu, buoyancy],
+        "viscoelastic": [lamb, mu, buoyancy, q, q],
     }[name]
 
 
@@ -165,7 +166,7 @@ def test_pm_is_recorded_as_experimental_in_the_stability_policy() -> None:
     import pathlib
 
     policy = pathlib.Path(__file__).resolve().parent.parent / "docs" / "stability.rst"
-    text = policy.read_text()
+    text = policy.read_text(encoding="utf-8")
     assert 'surface_method="pm"' in text
     assert "surface_method" in (deepwave.elastic.__doc__ or "")
 
@@ -239,11 +240,10 @@ def test_merge_point_sources_is_public() -> None:
 
 
 def test_capability_probes_are_behavioural() -> None:
-    """A probe's answer follows ``supported_options``, not the signature.
+    """A probe's answer follows ``supported_options``, not an assumption.
 
-    Every signature declares every option, so a signature-reading
-    probe would report universal support -- a lie the capability table
-    publishes. Monkeypatching the declared set must change the answer.
+    Monkeypatching the declared ``supported_options`` set must change the
+    probe result.
     """
     from deepwave import _capabilities
 

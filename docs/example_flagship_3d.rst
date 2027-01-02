@@ -87,7 +87,10 @@ builds the :func:`deepwave.checkpointing.run_segments` call described in
 At the size this example uses by default (a 100\ :sup:`3` grid, 600 time
 steps, 8 shots split across two GPUs), none of these levers alone is enough
 -- see :doc:`scaling` for the measured progression from "out of memory" down
-to comfortably fitting once all four are composed.
+to comfortably fitting once all four are composed. A central y-slice through
+the initial, recovered, and true 3-D velocity blocks:
+
+.. image:: example_flagship_3d.jpg
 
 ``DEEPWAVE_SMOKE=1`` shrinks the grid, ``nt``, shot count, and epochs so the
 script runs in seconds as an automated check, using the same code path,

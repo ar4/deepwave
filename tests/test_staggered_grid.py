@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from deepwave._staggered_grid import set_pml_profiles
+from deepwave._physics.pml import set_staggered_pml_profiles as set_pml_profiles
 
 
 def _profiles(width: list[int], spacing: list[float]) -> list[torch.Tensor]:
@@ -80,7 +80,7 @@ def test_staggered_zero_widths_have_no_memory_profile() -> None:
 
 import importlib  # noqa: E402
 
-import deepwave._common  # noqa: E402
+from deepwave._engine import discretise as _dw_disc  # noqa: E402
 
 # ``deepwave.acoustic`` (etc.) resolve to the propagator *functions* (the
 # ``__init__`` re-export shadows the submodule), so load the modules explicitly.
@@ -133,7 +133,7 @@ def _ref_acoustic(
                 fd_pad_shifted = list(fd_pad_list)
                 if half_grid[i][dim]:
                     fd_pad_shifted[2 * dim + 1] += 1
-                wavefields[i] = deepwave._common.zero_interior(
+                wavefields[i] = _dw_disc.zero_interior(
                     wavefields[i], fd_pad_shifted, pml_width, dim
                 )
 
@@ -177,7 +177,7 @@ def _ref_viscoacoustic(
                 fd_pad_shifted = list(fd_pad_list)
                 if half_grid[i][dim]:
                     fd_pad_shifted[2 * dim + 1] += 1
-                wavefields[i] = deepwave._common.zero_interior(
+                wavefields[i] = _dw_disc.zero_interior(
                     wavefields[i], fd_pad_shifted, pml_width, dim
                 )
 
@@ -232,21 +232,21 @@ def _ref_elastic(
     if not interior:
         return
     if mpml:
-        for i in sorted({idx for idx_list in pml_edge_idx for idx in idx_list}):
-            fd_pad_shifted = list(fd_pad_list)
-            for dim in range(ndim):
+        for dim, idx_list in enumerate(pml_edge_idx):
+            for i in idx_list:
+                fd_pad_shifted = list(fd_pad_list)
                 if half_grid[i][dim]:
                     fd_pad_shifted[2 * dim + 1] += 1
-            wavefields[i] = deepwave._common.zero_interior_box(
-                wavefields[i], fd_pad_shifted, pml_width
-            )
+                wavefields[i] = _dw_disc.zero_interior_box(
+                    wavefields[i], fd_pad_shifted, pml_width
+                )
     else:
         for dim in range(ndim):
             for i in pml_edge_idx[dim]:
                 fd_pad_shifted = list(fd_pad_list)
                 if half_grid[i][dim]:
                     fd_pad_shifted[2 * dim + 1] += 1
-                wavefields[i] = deepwave._common.zero_interior(
+                wavefields[i] = _dw_disc.zero_interior(
                     wavefields[i], fd_pad_shifted, pml_width, dim
                 )
 
@@ -283,7 +283,7 @@ def test_zero_pinning_acoustic(ndim: int, interior: bool) -> None:
     acoustic.zero_edges_and_interiors(
         new, ndim, fd_pad, fd_pad_list, pml_width, interior=interior
     )
-    for r, x in zip(ref, new):
+    for r, x in zip(ref, new, strict=True):
         assert torch.equal(r, x)
 
 
@@ -299,8 +299,45 @@ def test_zero_pinning_viscoacoustic(ndim: int, interior: bool) -> None:
     viscoacoustic.zero_edges_and_interiors(
         new, ndim, fd_pad, fd_pad_list, pml_width, interior=interior
     )
-    for r, x in zip(ref, new):
+    for r, x in zip(ref, new, strict=True):
         assert torch.equal(r, x)
+
+
+# Permutation from legacy dimension-grouped order (used by _ref_elastic) to
+# canonical kind-grouped order (used by elastic.elastic_wavefield_names).
+_ELASTIC_OLD_TO_CANONICAL: dict[int, list[int]] = {
+    1: [0, 1, 2, 3],
+    2: [0, 9, 1, 2, 10, 3, 4, 5, 11, 6, 7, 8, 12],
+    3: [
+        0,
+        14,
+        23,
+        1,
+        2,
+        3,
+        15,
+        16,
+        24,
+        4,
+        5,
+        6,
+        7,
+        8,
+        17,
+        18,
+        19,
+        25,
+        9,
+        10,
+        11,
+        12,
+        13,
+        20,
+        21,
+        22,
+        26,
+    ],
+}
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
@@ -309,14 +346,80 @@ def test_zero_pinning_viscoacoustic(ndim: int, interior: bool) -> None:
 def test_zero_pinning_elastic(ndim: int, interior: bool, mpml: bool) -> None:
     """elastic.zero_edges_and_interiors matches the original (incl. mpml)."""
     fd_pad, fd_pad_list, pml_width = _params(ndim)
-    base = _make_wavefields(_ELASTIC_NVARS[ndim], ndim, seed=300 + ndim)
-    ref = [w.clone() for w in base]
-    new = [w.clone() for w in base]
+    perm = _ELASTIC_OLD_TO_CANONICAL[ndim]
+    base_old = _make_wavefields(_ELASTIC_NVARS[ndim], ndim, seed=300 + ndim)
+    ref_old = [w.clone() for w in base_old]
+    new_canon = [base_old[i].clone() for i in perm]
     _ref_elastic(
-        ref, ndim, fd_pad, fd_pad_list, pml_width, interior=interior, mpml=mpml
+        ref_old, ndim, fd_pad, fd_pad_list, pml_width, interior=interior, mpml=mpml
     )
+    ref_canon = [ref_old[i] for i in perm]
     elastic.zero_edges_and_interiors(
-        new, ndim, fd_pad, fd_pad_list, pml_width, interior=interior, mpml=mpml
+        new_canon, ndim, fd_pad, fd_pad_list, pml_width, interior=interior, mpml=mpml
     )
-    for r, x in zip(ref, new):
+    for r, x in zip(ref_canon, new_canon, strict=True):
         assert torch.equal(r, x)
+
+
+@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
+@pytest.mark.parametrize(
+    ("axis_name", "axis_idx"),
+    [("x", -1), ("y", -2), ("z", -3)],
+)
+def test_directional_staggered_grid_shims_polynomial_exactness_and_autograd(
+    accuracy: int, axis_name: str, axis_idx: int
+) -> None:
+    """``staggered_grid.diff{x,y,z}h?1`` differentiate polynomials & support grad."""
+    import deepwave
+    import deepwave.staggered_grid as sg
+
+    with pytest.warns(deepwave.DeepwaveFutureWarning):
+        d1_fn = getattr(sg, f"diff{axis_name}1")
+    with pytest.warns(deepwave.DeepwaveFutureWarning):
+        d1h_fn = getattr(sg, f"diff{axis_name}h1")
+
+    # Need size >= 2*(accuracy//2) + 3 so interior nodes away from zero-padded
+    # boundary collars are exact for polynomials up to degree ``accuracy``.
+    n = 2 * (accuracy // 2) + 5
+    h = 0.5
+    coords = (torch.arange(n, dtype=torch.float64) - n // 2) * h
+    zz, yy, xx = torch.meshgrid(coords, coords, coords, indexing="ij")
+    c = (zz, yy, xx)[axis_idx + 3]
+
+    p = accuracy
+    # diff{x,y,z}1 evaluates at integer index i from half-grid values shifted
+    # by -h/2 -> derivative of f(x) at (x_i - h/2) matches exact df/dx at x_i - h/2.
+    # diff{x,y,z}h1 evaluates at half-grid index i + 1/2 -> exact df/dx at x_i + h/2.
+    field = (c**p + 0.3 * c**2 - 0.7 * c + 1.2).unsqueeze(0).requires_grad_(True)
+    c_minus = c - 0.5 * h
+    c_plus = c + 0.5 * h
+    expected_d1 = (p * c_minus ** (p - 1) + 0.6 * c_minus - 0.7).unsqueeze(0)
+    expected_d1h = (p * c_plus ** (p - 1) + 0.6 * c_plus - 0.7).unsqueeze(0)
+
+    out1 = d1_fn(field, accuracy, 1.0 / h)
+    out1h = d1h_fn(field, accuracy, 1.0 / h)
+    r = accuracy // 2
+    sl1 = [slice(None)] * 4
+    sl1[axis_idx] = slice(r, n - (r - 1))
+    sl1h = [slice(None)] * 4
+    sl1h[axis_idx] = slice(r, n - r)
+    torch.testing.assert_close(
+        out1[tuple(sl1)], expected_d1[tuple(sl1)], rtol=1e-11, atol=1e-11
+    )
+    torch.testing.assert_close(
+        out1h[tuple(sl1h)], expected_d1h[tuple(sl1h)], rtol=1e-11, atol=1e-11
+    )
+
+    # Autograd backward: verify linear operator adjoint matches dot-product test.
+    torch.manual_seed(20 + accuracy)
+    w1 = torch.randn_like(out1)
+    w1h = torch.randn_like(out1h)
+    (g_field,) = torch.autograd.grad((out1 * w1 + out1h * w1h).sum(), (field,))
+    assert torch.isfinite(g_field).all()
+    assert g_field.abs().max().item() > 0.0
+    probe = torch.randn_like(field)
+    lhs = (d1_fn(probe, accuracy, 1.0 / h) * w1).sum() + (
+        d1h_fn(probe, accuracy, 1.0 / h) * w1h
+    ).sum()
+    rhs = (probe * g_field).sum()
+    torch.testing.assert_close(lhs, rhs, rtol=1e-11, atol=1e-11)

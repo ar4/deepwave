@@ -9,14 +9,15 @@ designs from.
 import math
 import pathlib
 import warnings
+from collections.abc import Callable
 from fractions import Fraction
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 import torch
 
 import deepwave
-from deepwave._common import check_points_per_wavelength
+from deepwave._engine.discretise import check_points_per_wavelength
 from deepwave.discretisation import (
     _DISPERSION_ERRORS,
     _MIN_POINTS_PER_WAVELENGTH,
@@ -145,7 +146,7 @@ def test_generated_table_carries_every_tabulated_value() -> None:
 
 def test_docs_include_the_generated_table_rather_than_a_copy() -> None:
     """``discretisation.rst`` includes the table instead of duplicating it."""
-    page = (DOCS / "discretisation.rst").read_text()
+    page = (DOCS / "discretisation.rst").read_text(encoding="utf-8")
     assert ".. include:: _generated/points_per_wavelength_table.rst" in page
     assert ".. list-table:: Minimum points-per-wavelength" not in page
 
@@ -162,9 +163,9 @@ def test_resolution_check_threshold_is_the_one_the_library_warns_at(
     # Other tests may already have emitted this once-per-process warning.
     # Isolate just this cause and restore the caller's original state afterwards.
     monkeypatch.setattr(
-        deepwave._common,
+        deepwave._engine.validation,
         "_warned_once_causes",
-        deepwave._common._warned_once_causes - {"points_per_wavelength"},
+        deepwave._engine.validation._warned_once_causes - {"points_per_wavelength"},
     )
     floor = _RESOLUTION_CHECK_POINTS_PER_WAVELENGTH
     wavelength = 1500.0 / 25.0
@@ -185,7 +186,7 @@ def test_resolution_warning_says_what_its_velocity_is_and_what_to_do() -> None:
     ``pml_freq``, a higher ``accuracy``, and the helper that computes a grid
     satisfying this check and the CFL condition together.
     """
-    deepwave._common._warned_once_causes.discard("points_per_wavelength")
+    deepwave._engine.validation._warned_once_causes.discard("points_per_wavelength")
     with pytest.warns(UserWarning, match="six grid cells per wavelength") as record:
         check_points_per_wavelength(1500.0, 25.0, [30.0, 30.0])
     message = str(record[0].message)
@@ -210,7 +211,7 @@ def test_resolution_warning_velocity_excludes_zero_cells() -> None:
     rho = torch.full((ny, nx), 1000.0, dtype=torch.float64)
     v[:4] = 0.0
     rho[:4] = 0.0
-    deepwave._common._warned_once_causes.discard("points_per_wavelength")
+    deepwave._engine.validation._warned_once_causes.discard("points_per_wavelength")
     with pytest.warns(UserWarning, match="six grid cells per wavelength") as record:
         deepwave.acoustic(
             v,
@@ -480,17 +481,23 @@ def test_the_suggestion_runs_a_propagator_without_warnings() -> None:
     suggestion = suggest_discretisation(1500.0, 25.0, 2, propagator=deepwave.scalar)
     nt = 20
     v = torch.full((30, 30), 1500.0)
+    src = deepwave.wavelets.ricker(
+        25.0, nt, suggestion.dt, 0.5 * nt * suggestion.dt
+    ).reshape(1, 1, nt)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        deepwave.scalar(
+        out = deepwave.scalar(
             v,
             suggestion.grid_spacing,
             suggestion.dt,
-            source_amplitudes=torch.zeros(1, 1, nt),
+            source_amplitudes=src,
             source_locations=torch.tensor([[[15, 15]]]),
+            receiver_locations=torch.tensor([[[15, 16]]]),
             pml_freq=25.0,
             accuracy=suggestion.accuracy,
         )
+    assert torch.isfinite(out.receiver_amplitudes).all()
+    assert out.receiver_amplitudes.abs().max().item() > 0.0
 
 
 # ---------------------------------------------------------------------------

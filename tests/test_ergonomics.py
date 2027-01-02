@@ -196,7 +196,7 @@ def test_check_output_finite_does_not_change_a_healthy_result(
     ]
     assert len(checked) == len(unchecked)
     assert checked._names == unchecked._names
-    for name_, a, b in zip(checked._names, checked, unchecked):
+    for name_, a, b in zip(checked._names, checked, unchecked, strict=True):
         assert elements_equal(a, b), f"{name} ndim={ndim}: {name_} differs"
 
 
@@ -482,7 +482,6 @@ def _real_storage_bytes(
         storage = manager.storages[-1]
         for tensor in (
             storage.store_1a,
-            storage.store_1b,
             storage.store_2,
             storage.store_3,
         ):
@@ -570,12 +569,14 @@ def test_estimate_memory_storage_compression_matches_storage_manager(
 
 
 def test_estimate_memory_storage_compression_disk_costed_same_as_device() -> None:
-    """Disk stays costed identically to device with compression on or off.
+    """Disk mode adds StorageManager's single-step staging buffer on top of device.
 
-    ``storage_mode="disk"``'s real footprint is much smaller (it streams
-    per-step to files rather than keeping the whole history resident), but
-    the documented simplification treats it as an upper bound equal to
-    device mode; that equivalence must hold with compression too.
+    ``storage_mode="disk"`` streams the history to files and holds a single-step
+    uncompressed staging buffer (``store_1a``) plus, when compressed, a
+    single-step compressed staging buffer (``store_2``) alongside the history.
+    On CPU, ``disk`` therefore exceeds ``device`` by one uncompressed step when
+    uncompressed (``device`` has no staging buffer) and by one compressed step
+    when compressed (``device`` already has ``store_1a``).
     """
     for storage_compression in (False, True):
         kwargs: dict[str, Any] = {
@@ -589,13 +590,33 @@ def test_estimate_memory_storage_compression_disk_costed_same_as_device() -> Non
         }
         est_disk = estimate_memory("acoustic", storage_mode="disk", **kwargs)
         est_device = estimate_memory("acoustic", storage_mode="device", **kwargs)
+        est_one = estimate_memory(
+            "acoustic",
+            storage_mode="device",
+            **{**kwargs, "nt": 1},
+        )
+        # With nt=1, uncompressed device has 1 step; compressed device has
+        # 1 compressed step + 1 uncompressed store_1a, so subtract the latter
+        # by comparing nt=2 vs nt=1.
+        est_two = estimate_memory(
+            "acoustic",
+            storage_mode="device",
+            **{**kwargs, "nt": 2},
+        )
+        one_step_bytes = (
+            est_two["backward_storage_bytes"] - est_one["backward_storage_bytes"]
+        )
         assert (
-            est_disk["backward_storage_bytes"] == est_device["backward_storage_bytes"]
+            est_disk["backward_storage_bytes"]
+            == est_device["backward_storage_bytes"] + one_step_bytes
         )
 
 
 def test_estimate_memory_storage_compression_ignored_when_storage_mode_none() -> None:
     """storage_compression is a no-op under storage_mode='none' (per StorageManager)."""
+    from deepwave._engine.validation import _warned_once_causes
+
+    _warned_once_causes.discard("storage_compression_ignored")
     est_off = estimate_memory(
         "scalar",
         model_shape=(10, 10),
@@ -604,14 +625,15 @@ def test_estimate_memory_storage_compression_ignored_when_storage_mode_none() ->
         storage_mode="none",
         storage_compression=False,
     )
-    est_on = estimate_memory(
-        "scalar",
-        model_shape=(10, 10),
-        nt=100,
-        n_shots=3,
-        storage_mode="none",
-        storage_compression=True,
-    )
+    with pytest.warns(UserWarning, match="lossy_compression=True is ignored"):
+        est_on = estimate_memory(
+            "scalar",
+            model_shape=(10, 10),
+            nt=100,
+            n_shots=3,
+            storage_mode="none",
+            storage_compression=True,
+        )
     assert est_off == est_on
     assert est_on["backward_storage_bytes"] == 0
 
@@ -662,16 +684,33 @@ def test_estimate_memory_storage_compression_reduces_backward_storage(
 def test_estimate_memory_propagator_fills_n_forward_wavefields(
     propagator, ndim, expected
 ) -> None:
-    """propagator= fills the forward-wavefield count from the docstring's table."""
+    """propagator= fills the forward-wavefield count from the docstring's table.
+
+    ``_spec_n_wavefields`` matches the documented table count exactly, and
+    ``forward_wavefields_bytes`` matches ``_forward_wavefield_elements``
+    exactly (accounting for 2-D/3-D compact C-PML boundary slabs, so it is
+    always bounded above by ``expected * n_shots * padded_elements * 4``).
+    """
+    from deepwave._engine.memory import _forward_wavefield_elements, _spec_n_wavefields
+
     model_shape = (10,) * ndim
     est_propagator = estimate_memory(
         model_shape=model_shape, nt=10, n_shots=2, propagator=propagator
     )
-    # dtype defaults to float32 (4 bytes/element); padded_model_elements is
-    # 10 (+ 2*2 fd_pad + 2*20 pml_width by default) per dimension.
     padded_elements = est_propagator["padded_model_elements"]
+    spec = deepwave._engine.propagator_spec(propagator)
+    assert _spec_n_wavefields(spec, ndim, 1) == expected
+    compact_elements = _forward_wavefield_elements(
+        spec,
+        ndim,
+        1,
+        est_propagator["padded_model_shape"],
+        4,
+        [20] * (2 * ndim),
+    )
+    assert est_propagator["forward_wavefields_bytes"] == compact_elements * 2 * 4
     assert (
-        est_propagator["forward_wavefields_bytes"] == expected * 2 * padded_elements * 4
+        est_propagator["forward_wavefields_bytes"] <= expected * 2 * padded_elements * 4
     )
 
 
@@ -727,6 +766,7 @@ _USER_MODELS = {
     "viscoacoustic": ("v", "rho", "q"),
     "elastic_born": ("lamb", "mu", "buoyancy", "dlamb", "dmu", "dbuoyancy"),
     "elastic_vti": ("c11", "c13", "c33", "c55", "buoyancy"),
+    "viscoelastic": ("lamb", "mu", "buoyancy", "q_k", "q_s"),
 }
 
 # The dimensionalities each retained propagator accepts.
@@ -740,6 +780,7 @@ _TABLE_NDIMS = {
     "viscoacoustic": (1, 2, 3),
     "elastic_born": (1, 2, 3),
     "elastic_vti": (2, 3),
+    "viscoelastic": (2, 3),
 }
 
 
@@ -904,53 +945,79 @@ def _propagate_tiny(propagator: str, ndim: int, requires_grad: dict[str, bool]) 
             **extra,
             **common,
         )
+    elif propagator == "viscoelastic":
+        lamb = (3.3e9 * torch.ones(shape)).requires_grad_(requires_grad["lamb"])
+        mu = (1.5e9 * torch.ones(shape)).requires_grad_(requires_grad["mu"])
+        buoyancy = (torch.ones(shape) / 2000).requires_grad_(requires_grad["buoyancy"])
+        q_k = (50.0 * torch.ones(shape)).requires_grad_(requires_grad["q_k"])
+        q_s = (40.0 * torch.ones(shape)).requires_grad_(requires_grad["q_s"])
+        deepwave.viscoelastic(
+            lamb,
+            mu,
+            buoyancy,
+            q_k,
+            q_s,
+            dx,
+            dt,
+            **channels,
+            q_freq=25.0,
+            **common,
+        )
     else:
         raise AssertionError(f"no tiny-propagation recipe for {propagator}")
 
 
-def _real_storage_slots(
+def _real_engine_storage_bytes(
     propagator: str,
     ndim: int,
     requires_grad: dict[str, bool],
     monkeypatch: pytest.MonkeyPatch,
 ) -> int:
-    """The number of populated backward-storage slots a real forward pass takes.
-
-    Counts the ``StorageManager.allocate(requires_grad=True)`` calls the engine
-    makes, which is the ground truth ``estimate_memory``'s stored-history term
-    is supposed to mirror.
-    """
+    """Exact backward-storage bytes a real forward pass allocates."""
     from deepwave import _storage
 
-    allocated: list[bool] = []
+    allocated_bytes: list[int] = []
     real_allocate = _storage.StorageManager.allocate
 
     def counting_allocate(
         self: Any, requires_grad_flag: bool, *args: Any, **kwargs: Any
     ) -> Any:
-        allocated.append(bool(requires_grad_flag))
-        return real_allocate(self, requires_grad_flag, *args, **kwargs)
+        real_allocate(self, requires_grad_flag, *args, **kwargs)
+        if requires_grad_flag:
+            slot = self.storages[-1]
+            allocated_bytes.append(
+                sum(
+                    t.numel() * t.element_size()
+                    for t in (slot.store_1a, slot.store_2, slot.store_3)
+                )
+            )
 
     monkeypatch.setattr(_storage.StorageManager, "allocate", counting_allocate)
     _propagate_tiny(propagator, ndim, requires_grad)
-    return sum(allocated)
+    return sum(allocated_bytes)
 
 
-def _estimated_storage_slots(
-    propagator: str, ndim: int, models_requiring_grad: list[str]
+def _estimated_storage_bytes(
+    propagator: str,
+    ndim: int,
+    models_requiring_grad: list[str],
+    *,
+    model_shape: tuple[int, ...] | None = None,
+    nt: int = 2,
+    pml_width: int = 3,
+    accuracy: int = 2,
 ) -> int:
-    """The slot count implied by estimate_memory's backward_storage_bytes."""
-    nt = 7
+    """Backward-storage bytes charged by ``estimate_memory``."""
     est = estimate_memory(
-        model_shape=(10,) * ndim,
+        model_shape=(12,) * ndim if model_shape is None else model_shape,
         nt=nt,
         n_shots=1,
         propagator=propagator,
+        pml_width=pml_width,
+        accuracy=accuracy,
         models_requiring_grad=models_requiring_grad,
     )
-    per_slot = nt * est["padded_model_elements"] * 4
-    assert est["backward_storage_bytes"] % per_slot == 0
-    return est["backward_storage_bytes"] // per_slot
+    return int(est["backward_storage_bytes"])
 
 
 @pytest.mark.parametrize("propagator", sorted(_USER_MODELS))
@@ -958,14 +1025,14 @@ def _estimated_storage_slots(
 def test_estimate_memory_storage_slots_match_the_engine(
     propagator: str, ndim: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The anti-drift test: the estimate's slot count is the engine's slot count.
+    """The anti-drift test: estimate_memory bytes exactly match engine allocation.
 
     For every propagator, dimensionality, and combination of models requiring
-    a gradient, the number of stored wavefield histories
-    ``estimate_memory(models_requiring_grad=...)`` charges for must equal the
-    number of populated ``StorageManager`` slots a real forward pass of that
-    configuration allocates. This is what stops the single-sourced
-    ``storage_slot_flags`` functions and the estimator from diverging.
+    a gradient, the backward storage bytes
+    ``estimate_memory(models_requiring_grad=...)``
+    charges for must equal the exact bytes the engine's ``StorageManager``
+    allocates (including carrier compression, compact PML collars, and
+    algebraic trace/transverse reductions).
     """
     if ndim not in _TABLE_NDIMS[propagator]:
         pytest.skip(f"{propagator} does not support ndim={ndim}")
@@ -978,13 +1045,15 @@ def test_estimate_memory_storage_slots_match_the_engine(
         }
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            real = _real_storage_slots(propagator, ndim, requires_grad, monkeypatch)
-        estimated = _estimated_storage_slots(
+            real = _real_engine_storage_bytes(
+                propagator, ndim, requires_grad, monkeypatch
+            )
+        estimated = _estimated_storage_bytes(
             propagator, ndim, [name for name in names if requires_grad[name]]
         )
         assert estimated == real, (
             f"{propagator} {ndim}-D with {requires_grad}: estimate_memory "
-            f"charges for {estimated} stored histories, engine allocates {real}"
+            f"charges {estimated} B, engine allocates {real} B"
         )
 
 
@@ -992,7 +1061,8 @@ def test_estimate_memory_storage_slots_match_the_engine(
     ("propagator", "ndim", "expected"),
     [
         # acoustic: rho alone already stores K's history plus one buoyancy
-        # history per axis, so one model is worth 1 + ndim slots.
+        # history per axis, so one model is worth 1 + ndim slots (when wide PML
+        # disables pressure carrier).
         ("acoustic", 2, 3),
         ("acoustic", 3, 4),
         # elastic: mu alone is the worst single model (every slot but the
@@ -1005,7 +1075,7 @@ def test_estimate_memory_storage_slots_match_the_engine(
 def test_estimate_memory_n_models_requiring_grad_is_a_worst_case(
     propagator: str, ndim: int, expected: int
 ) -> None:
-    """With propagator but no names, the slot count is a worst-case upper bound."""
+    """With propagator but no names, the byte estimate is a worst-case upper bound."""
     nt = 7
     est = estimate_memory(
         model_shape=(10,) * ndim,
@@ -1018,7 +1088,18 @@ def test_estimate_memory_n_models_requiring_grad_is_a_worst_case(
     assert est["backward_storage_bytes"] == expected * per_slot
     # It really is an upper bound over every single-model choice.
     for name in _USER_MODELS[propagator]:
-        assert _estimated_storage_slots(propagator, ndim, [name]) <= expected
+        assert (
+            _estimated_storage_bytes(
+                propagator,
+                ndim,
+                [name],
+                model_shape=(10,) * ndim,
+                nt=nt,
+                pml_width=20,
+                accuracy=4,
+            )
+            <= est["backward_storage_bytes"]
+        )
 
 
 def test_estimate_memory_unrecognised_model_name_raises() -> None:
@@ -1157,7 +1238,7 @@ def test_forward_oom_message_mentions_estimate_and_levers() -> None:
     """The message-formatting helper reports the estimate figure and levers."""
     from deepwave import _engine
 
-    spec = deepwave.scalar.__globals__["SPEC"]
+    spec = _engine.propagator_spec("scalar")
     message = _engine._forward_oom_message(
         spec,
         (140, 140, 140),
@@ -1189,7 +1270,7 @@ def test_forward_oom_estimate_accounts_for_sampled_history() -> None:
     """Sampling four times less often removes three quarters of stored history."""
     from deepwave import _engine
 
-    spec = deepwave.scalar.__globals__["SPEC"]
+    spec = _engine.propagator_spec("scalar")
     estimates = []
     for interval in (1, 4):
         message = _engine._forward_oom_estimate_line(
@@ -1246,8 +1327,10 @@ def test_forward_oom_message_estimate_uses_the_real_models_requiring_grad() -> N
     pattern = r"predicts at least ([0-9.]+) GB"
     exact_gb = float(re.search(pattern, exact).group(1))  # type: ignore[union-attr]
     worst_case_gb = float(re.search(pattern, worst_case).group(1))  # type: ignore[union-attr]
-    # 0.28 GiB of forward wavefields plus 3 (not 6) stored histories.
-    assert exact_gb == pytest.approx(1.61, abs=0.01)
+    # Compact C-PML slabs reduce forward wavefields to ~0.16 GB, plus 1 trace
+    # strain history (e_zz+e_yy+e_xx) via algebraic trace reduction (~0.44 GB)
+    # -> ~0.60 GB total, vs up to 6 histories (or velocity-carrier) for mu.
+    assert exact_gb == pytest.approx(0.60, abs=0.01)
     assert worst_case_gb > exact_gb
 
 
@@ -1259,7 +1342,7 @@ def test_forward_oom_message_omits_storage_compression_lever_when_already_on() -
     """
     from deepwave import _engine
 
-    spec = deepwave.scalar.__globals__["SPEC"]
+    spec = _engine.propagator_spec("scalar")
     message = _engine._forward_oom_message(
         spec,
         (140, 140, 140),
@@ -1281,7 +1364,7 @@ def test_forward_oom_message_omits_estimate_when_unavailable() -> None:
     """An unpaddable (negative) shape drops the estimate line, not the rest."""
     from deepwave import _engine
 
-    spec = deepwave.scalar.__globals__["SPEC"]
+    spec = _engine.propagator_spec("scalar")
     # pml_width alone (40 per side) exceeds the padded model shape (10), so
     # the derived "unpadded" shape used for estimate_memory would be
     # negative; the helper must skip the estimate rather than raise.
@@ -1309,20 +1392,14 @@ def test_run_forward_engine_augments_oom_and_chains_original(
 
     It is also chained onto the original error via ``raise ... from e``.
     """
-    from deepwave import _engine
+    from deepwave._engine import runtime as _engine_rt
 
-    real_storage_manager = _engine.StorageManager
+    real_storage_manager = _engine_rt.StorageManager
 
     def raise_oom(*args: object, **kwargs: object) -> None:
         raise torch.cuda.OutOfMemoryError("simulated allocator failure")
 
-    # ``_engine.StorageManager`` (the name imported into _engine's namespace)
-    # is only used inside run_forward_engine's try block (for the propagator's
-    # *backward*-storage manager); scalar.py's own second, raw-forward
-    # storage manager referenced via ``_storage.StorageManager`` is a
-    # separate name and is unaffected, so this patch lands exactly at the
-    # engine's chokepoint rather than upstream of it.
-    monkeypatch.setattr(_engine, "StorageManager", raise_oom)
+    monkeypatch.setattr(_engine_rt, "StorageManager", raise_oom)
 
     v = 1500 * torch.ones(10, 10)
     with pytest.raises(torch.cuda.OutOfMemoryError) as excinfo:
@@ -1345,19 +1422,19 @@ def test_run_forward_engine_augments_oom_and_chains_original(
     assert "simulated allocator failure" in str(original)
 
     # Sanity: the monkeypatch is what triggered this, not the real class.
-    assert _engine.StorageManager is not real_storage_manager
+    assert _engine_rt.StorageManager is not real_storage_manager
 
 
 def test_run_forward_engine_does_not_catch_non_oom_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A non-OOM error from the same call site is left completely alone."""
-    from deepwave import _engine
+    from deepwave._engine import runtime as _engine_rt
 
     def raise_value_error(*args: object, **kwargs: object) -> None:
         raise ValueError("unrelated failure")
 
-    monkeypatch.setattr(_engine, "StorageManager", raise_value_error)
+    monkeypatch.setattr(_engine_rt, "StorageManager", raise_value_error)
 
     v = 1500 * torch.ones(10, 10)
     with pytest.raises(ValueError, match="unrelated failure"):
@@ -1407,7 +1484,7 @@ def test_propagator_output_pickle_roundtrip_preserves_values_and_names() -> None
     assert isinstance(restored, deepwave.PropagatorOutput)
     assert restored._names == out._names
     assert len(restored) == len(out)
-    for got, want in zip(restored, out):
+    for got, want in zip(restored, out, strict=True):
         assert elements_equal(got, want)
     assert restored.info == out.info
 
@@ -1425,7 +1502,9 @@ def test_propagator_output_checkpoint_preserves_requires_grad() -> None:
     ny, nx = 16, 16
     v = 1500.0 * torch.ones(ny, nx)
     v[ny // 2 :] = 1600.0
-    source_amplitudes = deepwave.wavelets.ricker(25.0, 8, 0.001, 1.5 / 25.0).reshape(
+    # nt=24 at dt=0.001 (0.024 s) with peak_time=0.008 keeps the main pulse
+    # inside the window so checkpoint gradients are genuinely non-trivial.
+    source_amplitudes = deepwave.wavelets.ricker(25.0, 24, 0.001, 0.008).reshape(
         1, 1, -1
     )
 
@@ -1485,12 +1564,9 @@ def test_propagator_output_not_reconstructible_from_single_iterable() -> None:
     """
     out = _small_named_output()
     assert not hasattr(out, "_fields")  # confirms _is_namedtuple(out) is False
-    # ``gather_map`` writes ``zip(*outputs, strict=True)``; ``strict`` is
-    # Python 3.10+ and Deepwave supports 3.9, so a plain ``zip`` is used
-    # here -- the two stand-in replicas have equal length, which is the only
-    # thing ``strict`` would add.
+    # ``gather_map`` writes ``zip(*outputs, strict=True)``.
     with pytest.raises(TypeError, match="cannot be reconstructed from a single"):
-        type(out)(v for v in zip(*[out, out]))
+        type(out)(v for v in zip(*[out, out], strict=True))
 
 
 def test_propagator_output_single_tensor_survives_gather_style_call() -> None:
@@ -1508,6 +1584,7 @@ def test_propagator_output_single_tensor_survives_gather_style_call() -> None:
     assert torch.equal(gathered[:, : receiver_amplitudes.shape[1]], receiver_amplitudes)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2+ GPUs")
 def test_propagator_output_dataparallel_two_gpu_smoke() -> None:
     """Real 2-GPU ``DataParallel`` smoke test.
@@ -1674,7 +1751,7 @@ def _extract_readme_quick_example() -> str:
     example a user copies and pastes.
     """
     readme_path = Path(__file__).resolve().parent.parent / "README.md"
-    text = readme_path.read_text()
+    text = readme_path.read_text(encoding="utf-8")
     match = re.search(r"## Quick Example\n.*?```python\n(.*?)```", text, re.DOTALL)
     assert match is not None, "README.md's Quick Example code block was not found."
     code = match.group(1)

@@ -31,8 +31,8 @@ API reference
 * :doc:`reference_scalar` -- the ``scalar`` and ``scalar_born`` propagators.
 * :doc:`reference_acoustic` -- the ``acoustic``, ``acoustic_born``,
   ``viscoacoustic`` and ``acoustic_vti`` propagators.
-* :doc:`reference_elastic` -- the ``elastic``, ``elastic_born`` and
-  ``elastic_vti`` propagators.
+* :doc:`reference_elastic` -- the ``elastic``, ``elastic_born``,
+  ``elastic_vti`` and ``viscoelastic`` propagators.
 * :doc:`reference_utilities` -- everything the propagators share: the output
   and callback types, the type aliases, checkpointing, storage, planning and
   diagnostics, the discretisation helpers, off-grid locations, wavelets,
@@ -40,6 +40,65 @@ API reference
   parameter converters.
 * :doc:`reference_errors` -- the exception and warning classes Deepwave
   raises.
+
+Propagator quick reference
+--------------------------
+
+Every propagator takes ``grid_spacing`` and ``dt`` immediately after its model
+tensors, then keyword-only survey and solver options. The table below lists
+each propagator's model arguments, primary scalar source channel, and recorded
+receiver attribute so you can switch families without guessing argument names:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 16 26 28 30
+
+   * - Propagator
+     - Positional model args
+     - Scalar source channel
+     - Primary receiver output
+   * - :func:`~deepwave.scalar`
+     - ``v``
+     - ``source_amplitudes``
+     - ``out.receiver_amplitudes``
+   * - :func:`~deepwave.scalar_born`
+     - ``v`` (+ kw ``dv``)
+     - ``source_amplitudes``
+     - ``out.sc_receiver_amplitudes`` / ``out.bg_receiver_amplitudes``
+   * - :func:`~deepwave.acoustic`
+     - ``v, rho``
+     - ``source_amplitudes_volume_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.acoustic_born`
+     - ``v, rho`` (+ kw ``dv, drho``)
+     - ``source_amplitudes_volume_rate``
+     - ``out.sc_receiver_amplitudes_p`` / ``out.bg_receiver_amplitudes_p``
+   * - :func:`~deepwave.viscoacoustic`
+     - ``v, rho, q`` (+ ``q_freq`` or ``q_band``)
+     - ``source_amplitudes_pressure_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.acoustic_vti`
+     - ``c11, c13, c33, buoyancy``
+     - ``source_amplitudes_pressure_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_sigma_v/_sigma_h/_z/_y/_x``)
+   * - :func:`~deepwave.elastic`
+     - ``lamb, mu, buoyancy``
+     - ``source_amplitudes_pressure_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.elastic_born`
+     - ``lamb, mu, buoyancy`` (+ kw ``dlamb, dmu, dbuoyancy``)
+     - ``source_amplitudes_pressure_rate``
+     - ``out.sc_receiver_amplitudes_p`` / ``_z/_y/_x``
+   * - :func:`~deepwave.elastic_vti`
+     - ``c11, c13, c33, c55, buoyancy`` (+ kw ``c66`` in 3-D)
+     - ``source_amplitudes_pressure_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+   * - :func:`~deepwave.viscoelastic`
+     - ``lamb, mu, buoyancy, q_k, q_s`` (+ ``q_freq`` or ``q_band``)
+     - ``source_amplitudes_pressure_rate``
+     - ``out.receiver_amplitudes_p`` (plus ``_z/_y/_x``)
+
+See :doc:`units` for the physical quantity and SI unit of every channel.
 
 .. _axis-convention:
 
@@ -98,6 +157,65 @@ because of an enclosing autocast context, cast it back explicitly (e.g.
 ``v = v.float()``) before calling the propagator. ``source_amplitudes`` and
 any initial wavefields must match the model's dtype exactly.
 
+While propagation itself runs in ``float32`` or ``float64``, the compiled
+backend can store its backward checkpoint wavefield history in
+``torch.bfloat16`` via ``storage=deepwave.Storage(dtype=torch.bfloat16)``
+(halving snapshot memory in ``float32`` and quartering it in ``float64`` with
+fused native conversion, typically changing model gradients by ~0.1–0.4%).
+``out.info.lossy_compression_used`` reports 8-bit ``lossy_compression=True``
+only; inspect ``out.info.storage.dtype`` to check whether ``bfloat16``
+snapshots were used.
+
+Zero-synchronisation GPU execution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, propagators validate model domain/finiteness and source/receiver
+location bounds before launching kernels (``check_inputs=True``) and verify
+finite outputs afterwards (``check_output_finite=True``). In latency-sensitive
+GPU loops or ``torch.cuda.CUDAGraph`` capture, pass explicit ``max_vel=`` and
+``pml_freq=``, set ``check_inputs=False`` and ``check_output_finite=False``,
+keep ``storage_mode="device"`` (default) or ``"none"``, and supply locations
+as **integer (``torch.long``) tensors** or **pre-built :class:`~deepwave.Hicks`
+objects**. Any floating-point location tensor on CUDA triggers a device-to-host
+check (even if its values happen to lie on grid nodes or
+``location_interpolation="none"`` is set) and cannot be captured in a CUDA
+graph. Note also that ``check_inputs=False`` skips location-based
+disambiguation of bare initial wavefields, so always pre-pad bare initial
+wavefields to the full simulation-domain shape when ``check_inputs=False``:
+
+.. code-block:: python
+
+    # Warm up on a side stream, then capture forward + backward with zero host syncs:
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            v.grad = None
+            out = deepwave.scalar(
+                v, dx, dt,
+                source_amplitudes=sa,
+                source_locations=sl_long,       # torch.long (or pre-built Hicks)
+                receiver_locations=rl_long,
+                max_vel=max_vel, pml_freq=freq,
+                check_inputs=False, check_output_finite=False,
+            )
+            out.receiver_amplitudes.sum().backward()
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s):
+        v.grad = None
+        out = deepwave.scalar(
+            v, dx, dt,
+            source_amplitudes=sa,
+            source_locations=sl_long,
+            receiver_locations=rl_long,
+            max_vel=max_vel, pml_freq=freq,
+            check_inputs=False, check_output_finite=False,
+        )
+        out.receiver_amplitudes.sum().backward()
+    graph.replay()
+
 .. _model-parameterisations:
 
 Model parameterisations
@@ -135,15 +253,8 @@ reparameterisation -- there is nothing propagator-specific about them.
 common request is to update the model only inside a known region -- for
 example, freezing a well-constrained overburden and inverting only a target
 zone, or excluding a known-correct block from gradient updates entirely.
-This does not need any propagator-level masking feature. (`GitHub PR #114
-<https://github.com/ar4/deepwave/pull/114>`_ proposed one and it was
-declined on cost/benefit grounds: the model gradient is a single
-model-sized accumulator, so masking it saves only a small fraction of the
-adjoint's peak memory, which is dominated by wavefield snapshot storage.
-Adding a mask argument would also mean threading it through every compiled
-kernel signature.) The supported route is the same chain-rule pattern as any
-other reparameterisation, applied with a fixed background and a masked
-update::
+This does not need any propagator-level masking feature; apply the standard
+chain-rule pattern with a fixed background and a masked update::
 
     v_fixed = v_init.clone()                 # the known-correct background
     update = torch.zeros_like(v_init, requires_grad=True)  # the only leaf
@@ -260,15 +371,25 @@ which makes a multichannel gather one line::
 The returned **wavefields** cover the *padded* domain, not the region of the
 model you gave: their spatial shape is the extracted model region
 (``out.info.extent``) plus ``out.info.pml_width`` cells on each face for the
-absorbing layer, plus the finite-difference halo the stencil needs (which
-grows with ``accuracy``). Index ``0`` along a dimension is therefore the
-outermost halo cell, not model cell ``out.info.origin``; the model region
-starts ``halo + pml_width`` cells in. This is deliberate -- an output has to
-be re-feedable as an ``initial_state``, and stripping the padding would throw
-away exactly the state a continuation needs. To look at the field over your
-own model region, slice that padding off, or use a ``forward_callback``,
-whose accessors take a ``view=`` argument (:data:`deepwave.WavefieldView`)
-and default to ``"inner"``, the model region alone.
+absorbing layer (the internal finite-difference halo is stripped before
+returning). Index ``0`` along a dimension is therefore the outermost PML cell,
+not model cell ``out.info.origin``; the model region starts ``pml_width`` cells
+in (specifically ``out.info.pml_width[2 * d]`` along dimension ``d``). This is
+deliberate -- an output has to be re-feedable as an ``initial_state``, and
+stripping the PML padding would throw away exactly the state a continuation
+needs. To extract the model region alone, slice using ``out.info.pml_width``
+(writing ``s - pw[2 * d + 1]`` rather than ``-pw[2 * d + 1]`` so faces with
+``pml_width == 0`` stay intact)::
+
+    pw = out.info.pml_width
+    interior = out.wavefield_0[
+        (slice(None), *(slice(pw[2 * d], s - pw[2 * d + 1])
+                        for d, s in enumerate(out.wavefield_0.shape[1:])))
+    ]
+
+Alternatively, use a ``forward_callback``, whose accessors take a ``view=``
+argument (:data:`deepwave.WavefieldView`) and default to ``"inner"``, the
+model region alone.
 
 Each output wavefield is named identically to the matching initial-wavefield
 argument (``wavefield_0``, ``wavefield_m1``, ...), so an output can be fed
@@ -333,9 +454,9 @@ rather than reconstructed. Its fields are ``dt``, ``grid_spacing``,
 ``wavefield_names``, ``receiver_names``, ``location_interpolation_used``,
 ``backend``, ``backward_backend``, ``storage`` and
 ``lossy_compression_used``. Each is the value the run used, not the value you
-passed: ``pml_width`` is expanded to one entry per face, ``boundary`` names
-every face including the ones a zero ``pml_width`` turned into something
-else, ``pml_freq`` and ``max_vel`` are the inferred values when you gave
+passed: ``pml_width`` is expanded to one entry per face, ``boundary`` is
+expanded to one entry per face (faces with ``pml_width == 0`` and no explicit
+``boundary=`` stay ``"pml"``), ``pml_freq`` and ``max_vel`` are the inferred values when you gave
 none, and ``storage`` is the resolved policy including the directory
 ``mode="disk"`` chose. :class:`deepwave.RunInfo`'s own reference entry
 describes each one.
@@ -343,6 +464,112 @@ describes each one.
 The three classes named here -- :class:`deepwave.PropagatorOutput`,
 :class:`deepwave.AuxiliaryState` and :class:`deepwave.RunInfo` -- are
 documented in :doc:`reference_utilities`.
+
+Supplying bare initial wavefields
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When starting a simulation from a custom initial condition (for example,
+photoacoustic initial pressure) rather than continuing from
+``initial_state=out``, pass the wavefield keywords listed by
+:func:`deepwave.wavefield_names` (e.g. ``wavefield_0`` and ``wavefield_m1``
+for :func:`~deepwave.scalar`; ``pressure_0``, ``vy_0``, ``vx_0`` — with no
+``pressure_m1`` — for 2-D :func:`~deepwave.acoustic`). Three rules prevent
+shape and warning surprises:
+
+1. **Always include the leading shot dimension.** Every initial wavefield must
+   have rank ``ndim + 1`` with shape ``[n_shots, *spatial]`` (matching the
+   shot count of any sources/receivers). Passing an unbatched 2-D tensor
+   ``[ny, nx]`` causes Deepwave to infer ``ndim = 1`` from the wavefield's
+   rank: when 2-D locations are present this fails with a coordinate-count
+   mismatch error, and when **no** locations are passed (for example an
+   initial-pressure-only run) it silently executes a batched 1-D simulation.
+2. **Pad to the simulation-domain shape and pass ``origin`` explicitly.**
+   Zero-pad the spatial axes to
+   ``extent[d] + pml_width[2 * d] + pml_width[2 * d + 1]`` and pass
+   ``origin=[0, ...]`` (or the extracted sub-region origin)::
+
+       # 2-D model of shape (ny, nx), uniform pml_width on all four faces:
+       p0_padded = torch.nn.functional.pad(
+           p0_inner, (pml_width, pml_width, pml_width, pml_width)
+       ).unsqueeze(0)  # shape [1, ny + 2 * pml_width, nx + 2 * pml_width]
+       out = deepwave.acoustic(
+           v, rho, dx, dt, pressure_0=p0_padded, origin=[0, 0],
+           pml_width=pml_width, pml_freq=freq, nt=nt, ...
+       )
+
+   Unlike ``initial_state=out`` (whose ``RunInfo`` records the region
+   automatically), a bare tensor carries no origin metadata, so omitting
+   ``origin`` emits a ``UserWarning`` explaining that survey extents were
+   inferred from the wavefield shape.
+3. **Avoid unpadded model-shaped bare tensors when PML is active.** Although a
+   bare tensor with spatial shape equal to the unpadded model is sometimes
+   accepted when sources or receivers force that reading, whenever the same
+   shape could also be read as a smaller padded domain that still contains all
+   sources and receivers, Deepwave warns and uses the *padded-domain* reading
+   (cropping the model by ``2 * pml_width``), even if ``origin=[0, 0]`` is
+   supplied. Padding explicitly as above eliminates this ambiguity.
+
+Time reversal with negative ``dt``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+All ten propagators accept a negative time step ``dt < 0`` on both compiled
+and eager backends. The absorbing PML profiles are built from ``abs(dt)``, so
+PML edges remain dissipative rather than blowing up. On a closed reflecting or
+periodic domain (``pml_width=0``, with ``step_ratio == 1`` and pinned
+``pml_freq``/``max_vel``), reversing a forward run back to ``t = 0`` to
+machine precision depends on the time-stepping scheme:
+
+* **Scalar family** (second-order leapfrog): the update uses ``dt ** 2``, so
+  passing ``dt = -dt`` with ``initial_state=out`` keeps marching forward. Swap
+  the two wavefield time levels instead::
+
+      back = deepwave.scalar(
+          v, dx, -dt, nt=nt,
+          wavefield_0=fwd.wavefield_m1, wavefield_m1=fwd.wavefield_0,
+          pml_width=0, boundary="periodic", origin=[0, 0], pml_freq=10.0,
+      )
+      # back.wavefield_m1 recovers initial wavefield_0; back.wavefield_0 recovers wavefield_m1
+
+* **Staggered families** (``acoustic``, ``elastic``, ``acoustic_vti``,
+  ``elastic_vti``, ``viscoacoustic``, ``viscoelastic``): velocities sit half a
+  step behind pressure/stress at the end of a forward run
+  (:math:`\mathbf{v}^{N-1/2}` alongside :math:`p^N`). To invert every discrete
+  step to machine precision, take one extra forward step to obtain
+  :math:`\mathbf{v}^{N+1/2}`, then run ``-dt`` from ``fwd``'s pressure/stress
+  paired with that advanced velocity (and
+  ``initial_state={"auxiliary_state": fwd.auxiliary_state}`` for attenuating
+  propagators)::
+
+      fwd1 = deepwave.acoustic(
+          v, rho, dx, dt, nt=1, initial_state=fwd,
+          pml_width=0, boundary="rigid", origin=[0, 0], pml_freq=10.0,
+      )
+      back = deepwave.acoustic(
+          v, rho, dx, -dt, nt=nt,
+          pressure_0=fwd.pressure_0, vy_0=fwd1.vy_0, vx_0=fwd1.vx_0,
+          pml_width=0, boundary="rigid", origin=[0, 0], pml_freq=10.0,
+      )
+      # back.pressure_0 recovers initial pressure_0 at t = 0
+      # (note: back.vy_0 / back.vx_0 land at t = +h/2, half a step after t = 0,
+      # not at the initial velocity level t = -h/2)
+
+* **Attenuating propagators** (``viscoacoustic``, ``viscoelastic``): ``dt < 0``
+  inverts the Crank–Nicolson GSLS relaxation exactly, which amplifies energy
+  exponentially over many attenuation periods; use it only for short-time
+  reversibility checks.
+
+Pinning ``max_vel`` on heterogeneous, anisotropic, or attenuating models
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When you pin ``max_vel`` explicitly (for fixed-step inversions, ``vmap``,
+``torch.compile``, or CUDA graphs), note that the required stability speed
+bound can exceed pointwise ``vp.max()``: attenuating propagators
+(``viscoacoustic``, ``viscoelastic``) use the higher unrelaxed modulus even on
+homogeneous models, heterogeneous staggered propagators include a
+density-weighted spatial-stencil bound at sharp contrasts, and VTI propagators
+include anisotropic stiffness bounds. Omit ``max_vel`` or inspect
+``deepwave.plan(...).info.max_vel`` on your model to obtain a valid bound
+instead of hard-coding ``float(vp.max())``.
 
 .. _auxiliary-state-checkpoint:
 
@@ -432,11 +659,16 @@ segment.
 
 ``checkpoint_segments=k`` is shorthand for
 :func:`deepwave.checkpointing.run_segments` with ``n_segments=k`` and
-``checkpoint=True``, and returns the same combined output. Call the driver
-directly for anything the shorthand cannot say: ``seg_lengths=`` for uneven
-segments, ``segment_callback=`` to observe each segment as it completes, or
-``checkpoint_device`` to park the auxiliary states on another device (e.g.
-``"cpu"``) between segments.
+``checkpoint=True`` (using non-reentrant checkpointing), returning the same
+combined output. Propagators themselves and :func:`deepwave.survey` accept
+``checkpoint_segments=`` only — they do not take ``schedule=`` or
+``max_checkpoints=``. For uneven segments (``seg_lengths=``),
+``segment_callback=``, host-offloaded states (``checkpoint_device="cpu"``), or
+optimal Griewank–Walther binomial checkpointing, call
+:func:`deepwave.checkpointing.revolve` or
+``run_segments(..., schedule="revolve", max_checkpoints=c)`` directly. For
+single-process multi-GPU execution and automatic shot-batching across any
+propagator, see :func:`deepwave.survey` and :doc:`example_distributed`.
 
 The states carried across a segment boundary are shrunk automatically.
 A PML memory variable is exactly zero away from the PML, so only its two
@@ -483,14 +715,30 @@ step than a 2-D or 3-D grid actually allows).
 :func:`deepwave.checkpointing.run_segments` is documented in
 :doc:`reference_utilities`.
 
-``run_segments`` uses reentrant checkpointing by default. This retains less
-native simulation history and is the lower-memory choice, but PyTorch's
-reentrant checkpoint implementation does not support calling
-``torch.autograd.grad`` through the checkpoint. Pass ``use_reentrant=False``
-to ``run_segments`` when you need ``torch.autograd.grad``; the non-reentrant
-implementation supports it at the cost of retaining more native history.
-Setting ``use_reentrant=False`` is a compatibility choice for that autograd
-interface, not a requirement for ordinary ``loss.backward()`` calls.
+**``torch.autograd.grad`` and second-order differentiation across
+checkpointing entry points.**
+
+* ``propagator(..., checkpoint_segments=k)`` and
+  :func:`deepwave.survey` with ``checkpoint_segments=k`` use non-reentrant
+  checkpointing automatically, so ``loss.backward()``,
+  ``torch.autograd.grad()``, and ``create_graph=True`` (on propagators that
+  support second-order differentiation) work without extra flags. Under
+  ``torch.compile``, use ``fullgraph=False`` around ``checkpoint_segments=k``
+  (segmentation runs a Python checkpoint loop) or compile a single
+  unsegmented propagator call with ``fullgraph=True``.
+* :func:`deepwave.checkpointing.revolve` and
+  ``run_segments(..., schedule="revolve")`` support both ``loss.backward()``
+  and ``torch.autograd.grad()``, but do not support ``create_graph=True`` or
+  repeated backward passes via ``retain_graph=True`` (a second backward raises;
+  use ``checkpoint_segments=k`` or
+  ``run_segments(..., schedule="uniform", use_reentrant=False)`` instead when
+  computing second-order derivatives).
+* Direct ``run_segments(..., checkpoint=True, schedule="uniform")`` also
+  defaults to ``use_reentrant=False`` starting in ``0.2.0``, so
+  ``loss.backward()``, ``torch.autograd.grad()``, and ``create_graph=True``
+  work out of the box while retaining only one segment's native wavefield
+  history at a time (pass ``use_reentrant=True`` only if you explicitly want
+  legacy reentrant checkpointing).
 
 .. _differentiable-snapshots:
 
@@ -505,8 +753,8 @@ the autograd graph**, so you can build a loss on a mid-propagation wavefield and
 differentiate it w.r.t. the model and source. It is a thin layer over
 ``run_segments`` (it breaks the run at the requested steps and threads the state
 through ``initial_state``), so it inherits that function's handling of internal
-sub-stepping: snapshots work at any ``step_ratio``, with ``max_vel`` required
-when the user ``dt`` needs sub-stepping::
+sub-stepping: snapshots work at any ``step_ratio`` (resolving ``max_vel``
+automatically from the whole call if omitted, or using an explicit ``max_vel``)::
 
     from deepwave.checkpointing import snapshots
 
@@ -526,7 +774,14 @@ when the user ``dt`` needs sub-stepping::
 ``final`` is the whole propagation's output (all receiver amplitudes and the
 final state), exactly as a direct call would return. ``snaps`` maps each
 requested step to a ``{wavefield_name: tensor}`` dict of that step's wavefield
-state. The snapshot at step ``s`` is the wavefield *after* ``s`` outer steps --
+state, keyed by the propagator's wavefield names from
+:func:`deepwave.wavefield_names` (e.g. ``"wavefield_0"`` for ``scalar``,
+``"pressure_0"``/``"vy_0"``/``"vx_0"`` for 2-D ``acoustic`` — not source or
+receiver channel names such as ``"u"`` or ``"p"``). Note also that
+``source_amplitudes`` is passed to ``snapshots`` as a mapping keyed by the
+propagator's flat source-amplitude argument name (e.g.
+``{"source_amplitudes": s}`` or ``{"source_amplitudes_volume_rate": s}``). The
+snapshot at step ``s`` is the wavefield *after* ``s`` outer steps --
 bit-identical to what a ``forward_callback`` observes at ``step == s`` (in the
 "pml" view). This surfaces wavefield-space objectives such as wavefield matching,
 field regularisation, and WRI-style formulations.
@@ -601,7 +856,7 @@ Each propagator's channels are:
    * - ``viscoacoustic``
      - ``"pressure_rate"``, ``"z"`` (3-D), ``"y"``, ``"x"``
      - ``"p"``, ``"z"`` (3-D), ``"y"``, ``"x"``
-   * - ``elastic``, ``elastic_vti``, ``elastic_born``
+   * - ``elastic``, ``elastic_vti``, ``elastic_born``, ``viscoelastic``
      - ``"pressure_rate"``, ``"z"`` (3-D), ``"y"``, ``"x"``
      - ``"p"``, ``"z"`` (3-D), ``"y"``, ``"x"``
    * - ``acoustic_vti``
@@ -651,10 +906,10 @@ Off-grid sources and receivers
 Source and receiver locations are given in **grid cells** relative to the model
 origin. An integer (``torch.long``) location is an exact array index and is
 injected/recorded exactly (bit-for-bit identical across versions). A
-floating-point location instead places the point off-grid: **all nine**
+floating-point location instead places the point off-grid: **all ten**
 propagators interpolate it onto the grid using the method of Hicks (a
 Kaiser-windowed sinc), on every source and receiver channel they take. On
-the seven staggered-grid propagators (everything except ``scalar`` and
+the eight staggered-grid propagators (everything except ``scalar`` and
 ``scalar_born``) the interpolation is about the nodes of the channel's own
 field component, so a coordinate that names a point in space means the same
 point whichever component records it: the half-cell offset of a velocity
@@ -686,23 +941,40 @@ float32 over a whole survey can land a few ulp away, which routes an exactly
 on-node survey through the interpolated path and changes the numbers. Pass
 ``snap=True`` to clean that up::
 
-    coords = torch.tensor([[[175.0, 250.0]]])          # metres
-    cells = deepwave.to_cells(coords, 12.5, snap=True)  # exactly [[14., 20.]]
+    coords = torch.tensor([[[175.0, 250.0]]])                     # metres
+    cells = deepwave.to_cells(coords, 12.5, grid_origin=0.0, snap=True)  # [[14., 20.]]
 
 ``snap`` removes floating-point error, it does not round: a coordinate that
 is genuinely 0.4 cells off a node comes back unchanged and is still
 interpolated. Pass a float instead of ``True`` for a different tolerance.
 The default, ``snap=False``, is the plain division, bit for bit.
 
-The staggered propagators (``acoustic``, ``elastic``, ``viscoacoustic``,
-``elastic_vti``) are handled per-component: pressure / normal-stress points
-live on the integer grid, while a
-velocity component is staggered half a cell in its own dimension. The binding
-convention is that **integer index N and float N+offset denote the same physical
-point**, so a ``vx`` source at integer ``3`` is the same as one at float ``3.5``.
-You can therefore move it continuously with fractional coordinates and it
-stays consistent with the integer placement. The spread (source) and gather (receiver)
-are differentiable, so gradients flow to the source amplitudes and model.
+The staggered propagators (``acoustic``, ``acoustic_born``, ``viscoacoustic``,
+``acoustic_vti``, ``elastic``, ``elastic_born``, ``elastic_vti``,
+``viscoelastic``) are handled per-component: pressure / normal-stress points
+live on the integer grid, while a velocity component is staggered half a cell
+in its own dimension. The binding convention is that **integer index N and
+float N+0.5 along that component's axis denote the same physical point**, so a
+``vx`` source at integer ``3`` is the same as one at float ``3.5``. You can
+therefore move it continuously with fractional coordinates and it stays
+consistent with the integer placement.
+
+.. warning::
+
+   **Casting integer coordinates to float on staggered velocity channels.**
+   Because a staggered velocity component's nodes lie at half-integers
+   (``i + 0.5`` along its own axis), converting an integer location such as
+   ``[[[2, 10]]]`` to float ``[[[2.0, 10.0]]]`` for ``receiver_locations_y``
+   does **not** keep it on-node — it shifts the point by half a cell to an
+   off-node coordinate. That triggers Hicks interpolation (requiring
+   ``location_interpolation_halfwidth`` cells of margin from the domain edge,
+   default 4, so shallow coordinates like ``y = 2.0`` raise an out-of-bounds
+   error). When mixing on-node geophones with floating-point locations (such as
+   DAS endpoints) in a single float tensor, place on-node staggered velocity
+   points at ``i + 0.5`` along the component's own axis.
+
+The spread (source) and gather (receiver) are differentiable, so gradients
+flow to the source amplitudes and model.
 
 For full control — dipole sources/receivers, a custom component ``offset``, or
 free surfaces — pass a :class:`deepwave.Hicks` object as
@@ -711,7 +983,7 @@ spread/gather for you and uses the object's ``offset`` as given (it does not
 override it with the component's default).
 
 Differentiable positions
-^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~
 
 The source and receiver **positions themselves** can also be differentiable:
 the Kaiser-windowed-sinc weights are a smooth, analytic function of the

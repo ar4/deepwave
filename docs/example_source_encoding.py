@@ -219,7 +219,7 @@ titles = [
     f"Encoded, {n_realisations} realisations averaged",
 ]
 limit = grad_sequential.abs().max().item()
-for a, grad, title in zip(ax[:3], grads, titles):
+for a, grad, title in zip(ax[:3], grads, titles, strict=True):
     a.imshow(
         grad.detach().cpu().T,
         cmap="seismic",

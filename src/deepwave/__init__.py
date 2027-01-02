@@ -1,23 +1,17 @@
-"""Wave propagation modules for PyTorch.
+"""Differentiable wave propagation modules for PyTorch.
 
-Provides forward modelling and backpropagation of the scalar wave
-equation (regular and Born), variable-density acoustic wave equation
-(regular and Born), elastic wave equation (regular and Born), viscoacoustic
-(SLS attenuation) wave equation, elastic VTI (anisotropic) wave equation,
-and pseudo-acoustic VTI (Duveneck
-2008) wave equation. It also
-provides distributed acoustic sensing (DAS) strain-rate receivers
-(:mod:`deepwave.das`), transducer-array helpers for ultrasound/NDT
-(:mod:`deepwave.transducers`), and cycle-skipping-resistant FWI misfit
-functions (:mod:`deepwave.misfits`).
-It can thus be used to generate synthetic data, and to perform
-FWI and LSRTM.
+Provides forward modelling and backpropagation for ten compiled CPU/CUDA wave
+equations across 1-D, 2-D, and 3-D: scalar (regular and Born), variable-density
+acoustic (regular and Born), constant-Q GSLS viscoacoustic, pseudo-acoustic VTI
+(Duveneck 2008), isotropic elastic (regular and Born), elastic VTI, and
+constant-Q GSLS viscoelastic (2-D plane strain and 3-D). It also provides
+composable differentiable primitives (:mod:`deepwave.ops`), distributed acoustic
+sensing (DAS) strain-rate receivers (:mod:`deepwave.das`), ultrasound/NDT
+transducer helpers (:mod:`deepwave.transducers`), and cycle-skip-resistant
+misfit functions (:mod:`deepwave.misfits`).
 
-Module and functional interfaces are provided, and allow the propagators
-to be easily integrated into a larger computational graph, if desired.
-
-For better computational performance, the code is written in C and
-CUDA.
+Both ``nn.Module`` and functional interfaces compose directly with PyTorch
+autograd for synthetic modelling, RTM, LSRTM, and full-waveform inversion.
 """
 
 __all__ = [
@@ -69,6 +63,7 @@ __all__ = [
     "StorageMode",
     "StoragePath",
     "Viscoacoustic",
+    "Viscoelastic",
     "WavefieldView",
     "ZeroWidthFaceWarning",
     "__version__",
@@ -90,16 +85,19 @@ __all__ = [
     "introspection",
     "lambmubuoyancy_to_vpvsrho",
     "misfits",
+    "ops",
     "plan",
     "receiver_names",
     "scalar",
     "scalar_born",
     "spec",
     "suggest_discretisation",
+    "survey",
     "time_dispersion",
     "to_cells",
     "transducers",
     "viscoacoustic",
+    "viscoelastic",
     "vpvsrho_to_lambmubuoyancy",
     "wavefield_names",
     "wavefields",
@@ -110,6 +108,7 @@ __all__ = [
 from deepwave._plan import Plan as Plan
 from deepwave._plan import plan as plan
 from deepwave._storage import Storage as Storage
+from deepwave._survey import survey as survey
 from deepwave.acoustic import Acoustic, acoustic
 from deepwave.acoustic_born import AcousticBorn, acoustic_born
 from deepwave.acoustic_vti import AcousticVti, acoustic_vti
@@ -152,15 +151,8 @@ from deepwave.types import (
     WavefieldView,
 )
 from deepwave.viscoacoustic import Viscoacoustic, viscoacoustic
+from deepwave.viscoelastic import Viscoelastic, viscoelastic
 
-# The public submodules, imported here so that they are documented by autodoc
-# and reachable as ``deepwave.<name>`` after a bare ``import deepwave``.
-# Five of them are *not* in ``__all__``: ``backend_utils``, ``common``,
-# ``location_interpolation``, ``regular_grid`` and ``staggered_grid`` are
-# deprecated compatibility shims for module spellings that shipped in v0.0.27
-# (see their module docstrings). They are imported here so that a bare
-# ``import deepwave`` still makes them reachable as ``deepwave.<name>``, which
-# is how v0.0.27 exposed them -- importable, but not advertised.
 from . import (
     anisotropy,
     attenuation,
@@ -170,16 +162,12 @@ from . import (
     discretisation,
     introspection,
     misfits,
+    ops,
     time_dispersion,
     transducers,
     wavefields,
     wavelets,
 )
-from . import backend_utils as backend_utils
-from . import common as common
-from . import location_interpolation as location_interpolation
-from . import regular_grid as regular_grid
-from . import staggered_grid as staggered_grid
 
 # Re-export the IGNORE_LOCATION sentinel and the ergonomics helpers at the
 # package root so users can refer to them as ``deepwave.IGNORE_LOCATION`` /
@@ -202,27 +190,29 @@ from . import staggered_grid as staggered_grid
 # (lambda, mu, buoyancy) and (vp, vs, rho) parameterisations, and ``to_cells``
 # converts physical-unit coordinates to the float grid-cell coordinates the
 # propagators' float location arguments expect.
-from ._common import IGNORE_LOCATION as _IGNORE_LOCATION
-from ._common import (
-    boundaries as boundaries,
-)
-from ._common import (
-    check_finite as check_finite,
-)
-from ._common import (
-    estimate_memory as estimate_memory,
-)
-from ._common import (
-    lambmubuoyancy_to_vpvsrho as lambmubuoyancy_to_vpvsrho,
-)
-from ._common import (
-    to_cells as to_cells,
-)
-from ._common import (
-    vpvsrho_to_lambmubuoyancy as vpvsrho_to_lambmubuoyancy,
+from ._engine import (
+    IGNORE_LOCATION as _IGNORE_LOCATION,
 )
 from ._engine import (
     AuxiliaryState as AuxiliaryState,
+)
+from ._engine import (
+    boundaries as boundaries,
+)
+from ._engine import (
+    check_finite as check_finite,
+)
+from ._engine import (
+    estimate_memory as estimate_memory,
+)
+from ._engine import (
+    lambmubuoyancy_to_vpvsrho as lambmubuoyancy_to_vpvsrho,
+)
+from ._engine import (
+    to_cells as to_cells,
+)
+from ._engine import (
+    vpvsrho_to_lambmubuoyancy as vpvsrho_to_lambmubuoyancy,
 )
 
 # Deepwave's own warning and exception types. They are defined in a private
@@ -342,3 +332,35 @@ ON_NODE_TOLERANCE = _ON_NODE_TOLERANCE
 #:
 #: Stability: stable (see :doc:`/stability`).
 DEFAULT_COURANT_NUMBER = _DEFAULT_COURANT_NUMBER
+
+# Pre-register custom_op definitions and propagator spec cache at import time so
+# ``torch.compile(fullgraph=True)`` never hits lazy ``importlib.import_module``
+# during Dynamo tracing.
+import importlib as _importlib  # noqa: E402
+from typing import Any as _Any  # noqa: E402
+
+from ._engine import custom_ops as _dw_custom_ops  # noqa: E402
+from ._engine.spec import PROPAGATOR_NAMES as _PROPAGATOR_NAMES  # noqa: E402
+from ._engine.spec import get_propagator_spec as _get_propagator_spec  # noqa: E402
+
+for _prop_name in _PROPAGATOR_NAMES:
+    _get_propagator_spec(_prop_name)
+del _dw_custom_ops, _PROPAGATOR_NAMES, _get_propagator_spec
+globals().pop("_prop_name", None)
+
+_DEPRECATED_SHIM_SUBMODULES = frozenset(
+    {
+        "backend_utils",
+        "common",
+        "location_interpolation",
+        "regular_grid",
+        "staggered_grid",
+    }
+)
+
+
+def __getattr__(name: str) -> _Any:
+    """Lazily expose the five deprecated v0.0.27 shim submodules."""
+    if name in _DEPRECATED_SHIM_SUBMODULES:
+        return _importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

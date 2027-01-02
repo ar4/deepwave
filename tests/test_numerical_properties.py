@@ -1,13 +1,14 @@
 """Reproducible generated checks with bounded, one-dimensional allocations."""
 
 import math
+import warnings
 
 import pytest
 import torch
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from deepwave._common import cfl_condition_n, setup_pml
+from deepwave._engine.discretise import cfl_condition_n, setup_pml
 
 
 @pytest.mark.parametrize(
@@ -49,7 +50,13 @@ def test_cfl_matches_exact_rational_oracle(
     expected_ratio = max(
         1, (numerator * numerator_factor + denominator - 1) // denominator
     )
-    inner_dt, ratio = cfl_condition_n(spacings, dt, speed, courant_number=0.5)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*exceeds the .*stable internal time step.*",
+            category=UserWarning,
+        )
+        inner_dt, ratio = cfl_condition_n(spacings, dt, speed, courant_number=0.5)
     assert ratio == expected_ratio
     assert inner_dt == dt / expected_ratio
 
@@ -99,7 +106,7 @@ def test_pml_is_invariant_to_exact_time_unit_changes(
         )
         for shift in (0, exponent)
     ]
-    for reference, transformed in zip(*profiles):
+    for reference, transformed in zip(*profiles, strict=True):
         assert torch.isfinite(transformed).all()
         torch.testing.assert_close(transformed, reference, rtol=0, atol=0)
     a, b = profiles[0]

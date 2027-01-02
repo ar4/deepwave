@@ -3,7 +3,7 @@
 ``deepwave._capabilities`` publishes declared support and checks it with
 runtime probes. The tests below fall into two groups:
 
-* Structural sanity: declarations cover all nine propagators and the
+* Structural sanity: declarations cover all ten propagators and the
   rendered table names every one of them. The probes must match the promises.
 * Independent re-derivation of the trickiest, most rot-prone facts (the
   best-available-backend fallback, the ``role="forward"`` nuance, and the
@@ -26,6 +26,7 @@ import warnings
 
 import pytest
 import torch
+from helpers import primary_receiver
 from test_adjoint_dot_product import _grid, _media, _survey
 from torch.func import jvp, vmap
 
@@ -70,6 +71,8 @@ def _positional(prop: str, m: dict) -> tuple:
         return (m["c11"], m["c13"], m["c33"], m["buoyancy"], 5.0)
     if prop in ("elastic_vti",):
         return (m["c11"], m["c13"], m["c33"], m["c55"], m["buoyancy"], 5.0)
+    if prop == "viscoelastic":
+        return (m["lamb"], m["mu"], m["buoyancy"], m["q"], m["q"], 5.0)
     raise AssertionError(prop)
 
 
@@ -99,7 +102,7 @@ def _survey_and_backend_kwargs(prop: str, ndim: int, backend) -> dict:
     # the keyword is resolved from the spec rather than assumed.
     sc_prefix = "sc_" if spec.has_bg_receivers else ""
     kwargs[f"{sc_prefix}receiver_locations{receiver_prefix}"] = rec_loc
-    if prop in ("viscoacoustic",):
+    if prop in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = 25.0
     zeros = torch.zeros((n,) * ndim, dtype=DTYPE)
     if prop == "scalar_born":
@@ -166,9 +169,9 @@ def test_nonfinite_promised_result_fails_probe_without_shrinking_docs(
 
 
 def test_probe_capabilities_covers_every_propagator() -> None:
-    """Every one of the nine retained propagators gets a row."""
+    """Every one of the ten propagators gets a row."""
     assert tuple(_ROWS) == PROPAGATOR_NAMES
-    assert len(PROPAGATOR_NAMES) == 9
+    assert len(PROPAGATOR_NAMES) == 10
 
 
 def test_capabilities_rst_mentions_every_propagator_and_table() -> None:
@@ -231,7 +234,7 @@ def test_mpml_p_placement_matches_runtime(name: str) -> None:
     assert claim.startswith("yes"), (
         f"unexpected mpml_fraction claim for {name}: {claim!r}"
     )
-    for backend in ("auto", "eager"):
+    for backend in ("compiled", "eager"):
         try:
             _minimal_call(name, backend=backend, mpml_fraction=0.1)
             worked = True
@@ -242,12 +245,11 @@ def test_mpml_p_placement_matches_runtime(name: str) -> None:
             )
         except Exception:  # noqa: BLE001 - see the per-backend check below
             worked = False
-        backend_label = "default" if backend == "auto" else "eager"
-        if claim == "yes (all backends)" or f"{backend_label} only" in claim:
-            assert worked, f"{name}: {backend_label} should accept mpml_fraction > 0"
+        if claim == "yes (all backends)" or backend in claim:
+            assert worked, f"{name}: {backend} should accept mpml_fraction > 0"
         else:
             assert not worked, (
-                f"{name}: {backend_label} should NOT accept "
+                f"{name}: {backend} should NOT accept "
                 f"mpml_fraction > 0 (claim: {claim})"
             )
 
@@ -316,7 +318,7 @@ def test_role_forward_is_scalar_only_independently() -> None:
     ``elastic`` (its own minimal, independently-built problem) and checks
     that only ``scalar``'s callback can call ``role="forward"`` without a
     ``NotImplementedError``, cross-checked against ``probe_capabilities()``'s
-    ``role_forward`` field for all nine propagators (not just these three).
+    ``role_forward`` field for all ten propagators (not just these three).
     """
     results = {}
     for name in ("scalar", "acoustic", "elastic"):
@@ -346,9 +348,7 @@ def test_role_forward_is_scalar_only_independently() -> None:
             warnings.simplefilter("ignore")
             fn = getattr(deepwave, name)
             out = fn(primary, *rest, **kwargs)
-            # scalar's/acoustic's/elastic's primary receiver output is the
-            # last element of the returned tuple for these three propagators.
-            out[-1].sum().backward()
+            primary_receiver(out).sum().backward()
         results[name] = outcome["role_forward"]
 
     assert results == {"scalar": True, "acoustic": False, "elastic": False}
@@ -384,7 +384,7 @@ def test_backward_callback_support_matches_runtime(name: str) -> None:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 out = fn(primary, *rest, **kwargs)
-                out[-1].sum().backward()
+                primary_receiver(out).sum().backward()
         except Exception:  # noqa: BLE001, S112 - that backend rejects it
             continue
         if fired:
@@ -410,7 +410,7 @@ def test_jvp_support_matches_runtime(name: str) -> None:
         def f(v, backend=backend, rest=rest):
             kwargs = _survey_and_backend_kwargs(name, 2, backend)
             fn = getattr(deepwave, name)
-            return fn(v, *rest, **kwargs)[-1]
+            return primary_receiver(fn(v, *rest, **kwargs))
 
         try:
             with warnings.catch_warnings():
@@ -474,7 +474,7 @@ def test_second_order_unsupported_backend_raises(name: str) -> None:
                 model_gradient_sampling_interval=sampling_interval,
             )
             (grad,) = torch.autograd.grad(
-                (out[-1] ** 2).sum(), primary, create_graph=True
+                (primary_receiver(out) ** 2).sum(), primary, create_graph=True
             )
             torch.autograd.grad((grad * torch.ones_like(grad)).sum(), primary)
 
@@ -496,28 +496,26 @@ def test_second_order_unsupported_backend_raises(name: str) -> None:
                     run()
 
 
-@pytest.mark.parametrize("name", PROPAGATOR_NAMES)
-def test_batching_unsupported_raises(name: str) -> None:
-    """Where ``batching`` is "not supported", ``vmap`` over the model raises."""
-    if _ROWS[name].batching != "not supported":
-        pytest.skip(f"{name} supports batching per probe_capabilities()")
-    m = _media(2, _grid(2)["n"])
-    primary = _positional(name, m)[0]
-    batch = torch.stack([primary, primary * 1.001, primary * 1.002])
-    rest = _positional(name, m)[1:]
-    kwargs = _survey_and_backend_kwargs(name, 2, "auto")
-    fn = getattr(deepwave, name)
+def test_batching_unsupported_raises() -> None:
+    """Every propagator supports vmap batching or raises NotImplementedError."""
+    unsupported = [n for n in PROPAGATOR_NAMES if _ROWS[n].batching == "not supported"]
+    for name in unsupported:
+        m = _media(2, _grid(2)["n"])
+        primary = _positional(name, m)[0]
+        batch = torch.stack([primary, primary * 1.001, primary * 1.002])
+        rest = _positional(name, m)[1:]
+        kwargs = _survey_and_backend_kwargs(name, 2, "auto")
+        fn = getattr(deepwave, name)
 
-    def f(v: torch.Tensor) -> torch.Tensor:
-        return fn(v, *rest, **kwargs)[-1]
+        def f(v: torch.Tensor, _fn=fn, _rest=rest, _kw=kwargs) -> torch.Tensor:
+            return primary_receiver(_fn(v, *_rest, **_kw))
 
-    def run() -> None:
-        vmap(f)(batch)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with pytest.raises(NotImplementedError, match="vmap"):
-            run()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(NotImplementedError, match="vmap"):
+                vmap(f)(batch)
+    # Currently all 10 propagators support vmap batching.
+    assert unsupported == []
 
 
 #: The ``boundary``/``pml_width`` pair behind each face label the "Boundary
@@ -644,16 +642,21 @@ def test_python_backend_storage_modes_match_runtime(name: str) -> None:
             with tempfile.TemporaryDirectory() as storage_path:
                 if mode == "disk":
                     overrides["storage_path"] = storage_path
-                if mode in supported:
-                    _minimal_call(name, backend=backend, **overrides)
-                else:
-                    expected = (
-                        re.escape(f'storage_mode="{mode}"')
-                        + r".*"
-                        + re.escape(f'backend="{reported_backend}"')
-                    )
-                    with pytest.raises(RuntimeError, match=expected):
+                with warnings.catch_warnings():
+                    if backend == "torch_compile":
+                        warnings.filterwarnings(
+                            "ignore", category=deepwave.DeepwaveFutureWarning
+                        )
+                    if mode in supported:
                         _minimal_call(name, backend=backend, **overrides)
+                    else:
+                        expected = (
+                            re.escape(f'storage_mode="{mode}"')
+                            + r".*"
+                            + re.escape(f'backend="{reported_backend}"')
+                        )
+                        with pytest.raises(RuntimeError, match=expected):
+                            _minimal_call(name, backend=backend, **overrides)
 
 
 @pytest.mark.parametrize("name", PROPAGATOR_NAMES)
@@ -684,7 +687,7 @@ def test_backward_callback_unsupported_backend_raises(name: str) -> None:
 
         def run() -> None:
             out = fn(primary, *rest, **kwargs)
-            out[-1].sum().backward()
+            primary_receiver(out).sum().backward()
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -714,6 +717,7 @@ def test_experimental_status_matches_the_documented_set() -> None:
         "viscoacoustic",
         "elastic_born",
         "elastic_vti",
+        "viscoelastic",
     }
     assert expected_experimental <= set(PROPAGATOR_NAMES)
     for name in PROPAGATOR_NAMES:
@@ -746,55 +750,49 @@ def test_unsupported_storage_mode_typo_raises_standard_value_error(name: str) ->
         fn(*_positional(name, m), **kwargs)
 
 
-#: The statement ``docs/capabilities.rst`` makes about wrapping a propagator
-#: in an *outer* ``torch.compile`` (as opposed to the supported
-#: ``backend="torch_compile"`` option, which compiles Deepwave's own eager
-#: reference implementation). Kept as fragments rather than one block of
-#: prose so that rewrapping the page does not break the test.
+#: Key fragments ``docs/capabilities.rst`` states about outer ``torch.compile``
+#: (as distinct from ``backend="torch_compile"``), CUDA graphs, and ``torch.export``.
 _OUTER_COMPILE_DOC_FRAGMENTS = (
-    "Deepwave's compiled backend enters C/CUDA through ``ctypes``",
-    "will graph-break",
-    "and is untested",
-    "cannot serialise it",
-    'The ``backend="torch_compile"``',
-    "**option** is different and is supported",
+    "fullgraph=True",
+    "torch.library.custom_op",
+    "max_vel=",
+    "deepwave::validate_locations",
+    'deprecated ``backend="torch_compile"``',
+    "**CUDA Graph capture**",
+    "``torch.export`` is not supported",
 )
 
 
-def test_outer_torch_compile_is_documented_as_unsupported() -> None:
-    """Documents the outer-``torch.compile`` graph break; claims no support.
-
-    Deepwave's compiled backend reaches C/CUDA through ``ctypes``, which
-    Dynamo cannot trace, so ``torch.compile`` around a propagator call can
-    only graph-break at that call. Whether Dynamo then falls back and runs
-    the call eagerly (what it does today) or gives up and raises is an
-    implementation detail of whichever PyTorch version is installed, and
-    Deepwave supports neither outcome: this test therefore accepts both and
-    asserts only what the documentation actually claims, so that a future
-    PyTorch release changing the outcome does not read as a capability
-    Deepwave has measured and can promise.
-    """
+def test_outer_torch_compile_fullgraph_supported_and_documented() -> None:
+    """Outer ``torch.compile(fullgraph=True)`` works end-to-end and is documented."""
     m = _media(2, _grid(2)["n"])
-    kwargs = _survey_and_backend_kwargs("scalar", 2, "auto")
+    kwargs = _survey_and_backend_kwargs("scalar", 2, "compiled")
+    v_ref = m["v"].clone().requires_grad_(True)
+    v_cmp = m["v"].clone().requires_grad_(True)
 
-    def run() -> torch.Tensor:
-        return deepwave.scalar(*_positional("scalar", m), **kwargs)[-1]
+    def run(v: torch.Tensor) -> torch.Tensor:
+        return deepwave.scalar(v, 5.0, **kwargs)[-1]
 
+    compiled = torch.compile(run, fullgraph=True)
+    out_ref = run(v_ref)
+    w = torch.randn_like(out_ref)
+    (out_ref * w).sum().backward()
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            out = torch.compile(run)()
-        except Exception:  # noqa: BLE001, S110 - either outcome is "not supported"
-            pass
-        else:
-            # If it did run, it must at least have produced the same answer
-            # the uncompiled call does -- a wrong answer would be worse than
-            # the documented graph break.
-            assert torch.allclose(out, run())
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*Torchinductor does not support code generation for complex.*",
+            category=UserWarning,
+        )
+        out_cmp = compiled(v_cmp)
+        (out_cmp * w).sum().backward()
+    assert torch.allclose(out_cmp, out_ref, rtol=1e-10, atol=1e-10)
+    assert v_ref.grad is not None
+    assert v_cmp.grad is not None
+    assert torch.allclose(v_cmp.grad, v_ref.grad, rtol=1e-10, atol=1e-10)
 
     page = pathlib.Path(__file__).resolve().parents[1] / "docs" / "capabilities.rst"
     if not page.is_file():  # pragma: no cover - source checkout only
         pytest.skip("docs/capabilities.rst is not present in this checkout")
-    text = page.read_text()
+    text = page.read_text(encoding="utf-8")
     for fragment in _OUTER_COMPILE_DOC_FRAGMENTS:
         assert fragment in text, fragment

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _tree(name, marker=None):
-    source = (ROOT / "docs" / name).read_text()
+    source = (ROOT / "docs" / name).read_text(encoding="utf-8")
     if name.endswith(".rst"):
         blocks = []
         lines = source.splitlines()
@@ -93,7 +93,9 @@ def test_ddp_lbfgs_closure_returns_shared_loss():
     expected = 1e6 * (0.7 * x - target).square().mean()
     expected_gradient = 2e6 * ((0.7 * x - target) * x).mean()
     contributions, gradients = [], []
-    for local_x, local_target in zip(x.tensor_split(3), target.tensor_split(3)):
+    for local_x, local_target in zip(
+        x.tensor_split(3), target.tensor_split(3), strict=True
+    ):
         parameter = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
 
         def all_reduce(value):
@@ -148,7 +150,7 @@ def test_flagship_batches_cover_every_shot_and_synchronise_once(suffix, world_si
     target = x.flip(0) / 3
     gradients = []
     for local_x, local_target in zip(
-        x.tensor_split(world_size), target.tensor_split(world_size)
+        x.tensor_split(world_size), target.tensor_split(world_size), strict=True
     ):
         parameter = torch.tensor(0.7, dtype=torch.float64, requires_grad=True)
         seen, synced = [], []

@@ -1,17 +1,51 @@
 Distributed (multi-GPU) execution
 =================================
 
-PyTorch can spread work over the multiple GPUs of a single machine, with
-some flexibility in how this is done to suit different situations. Because
-Deepwave is a PyTorch module like any other, it shares these abilities: in
-practice, Deepwave is used shot-parallel across the GPUs of one node, not
-across multiple nodes (see :doc:`comparison` for how this compares to
-distributed-memory codes such as Devito, which do scale across nodes). The
-one way to use multiple GPUs with Deepwave is to divide the shots
-between them: with two GPUs and one hundred shots to propagate, fifty could
-run on each. PyTorch takes care of combining gradients correctly during
-backpropagation, so both GPUs end up with the same model parameters for the
-optimiser's next step.
+Deepwave scales across all GPUs of a single node by splitting shots across
+devices and summing model gradients during backpropagation (see
+:doc:`comparison` for multi-node MPI codes). Three approaches are available,
+from a one-line single-process API to multi-process DDP.
+
+Single-process multi-GPU with ``deepwave.survey``
+-------------------------------------------------
+
+For most single-node multi-GPU workstations, :func:`deepwave.survey` is the
+simplest option: no process spawning, no ``DataParallel`` wrapper, and automatic
+shot-batching when a survey exceeds one GPU's memory::
+
+    out = deepwave.survey(
+        deepwave.scalar,
+        v,
+        dx,
+        dt,
+        sources={"u": (source_amplitudes, source_locations)},
+        receivers={"u": receiver_locations},
+        devices="auto",          # use all visible CUDA GPUs concurrently
+        max_shots_per_batch=8,   # optional per-GPU microbatch cap
+        checkpoint_segments=4,   # optional per-microbatch time checkpointing
+        storage=deepwave.Storage(dtype=torch.bfloat16),  # optional bf16 snapshots
+        pml_freq=freq,
+        max_vel=max_vel,
+    )
+    loss = loss_fn(out.receiver_amplitudes, observed_data)
+    loss.backward()
+
+Each GPU runs its assigned shot chunks concurrently on its own CUDA stream,
+and ``survey`` reassembles the full :class:`~deepwave.PropagatorOutput`
+(including ``auxiliary_state`` so runs can be chained with
+``initial_state=out``) on the primary device with exact reverse-mode gradient
+parity against a monolithic call (both ``loss.backward()`` and
+``torch.autograd.grad()`` are supported, including with
+``checkpoint_segments=``). All propagator keyword arguments — including
+``checkpoint_segments=`` and ``storage=`` / ``storage_mode=`` — are forwarded
+directly to each micro-batch. ``survey`` does not take ``schedule="revolve"``
+or ``max_checkpoints=`` (those belong to :func:`deepwave.checkpointing.revolve`
+and :func:`deepwave.checkpointing.run_segments`); if you need binomial Revolve
+checkpointing alongside multi-shot batching, loop over shot batches and call
+``revolve`` on each batch, accumulating gradients before ``optimiser.step()``.
+
+Using ``DataParallel``
+----------------------
 
 A direct way to divide shots over multiple GPUs is with `DataParallel <https://pytorch.org/docs/stable/generated/torch.nn.DataParallel.html>`_, which can be applied to the model as follows::
 
@@ -112,6 +146,12 @@ Fuller examples of both of these approaches (with thanks to Vladimir Kazei for t
 
 - `DataParallel example <https://github.com/ar4/deepwave/blob/master/docs/example_distributed_dp.py>`_
 - `DistributedDataParallel example <https://github.com/ar4/deepwave/blob/master/docs/example_distributed_ddp.py>`_
+
+Splitting 16 shots evenly across two GPUs (8 shots per rank) with
+``DistributedDataParallel`` recovers the same model as a single-GPU full-survey
+inversion while halving per-GPU shot memory and wall time:
+
+.. image:: example_distributed.jpg
 
 DDP averages gradients across ranks; it does not combine the loss values
 returned by an optimiser closure. The full DDP example weights each rank's

@@ -1,0 +1,425 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect native & build changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE_SHA"...HEAD -- \
+            src/deepwave/native CMakeLists.txt pyproject.toml .github/workflows \
+            scripts/native_sanitizer_check.py scripts/platform_wheel_smoke.py \
+            scripts/generate_physics.py | grep -q .; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    name: Lint & type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned lint and type-check tools
+        run: |
+          pip install ruff==0.17.8 mypy==2.5.0 codespell==2.4.3 clang-format==22.1.8 sympy
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: ruff format & check
+        run: |
+          ruff format --check src/deepwave/ tests/ docs/ scripts/ benchmarks/
+          ruff check --output-format=github src/deepwave/ tests/ docs/ scripts/ benchmarks/
+
+      - name: mypy
+        run: |
+          echo "::add-matcher::.github/matchers/mypy.json"
+          mypy src/
+
+      - name: codespell, dialect, and SymPy physics header check
+        run: |
+          codespell src/ docs/ tests/ scripts/ benchmarks/ README.md AGENTS.md CONTRIBUTING.md CHANGELOG.md
+          python scripts/check_dialect.py
+          python scripts/generate_physics.py --check
+
+      - name: clang-format (native C/C++/CUDA)
+        run: |
+          find src/deepwave/native \( -name '*.c' -o -name '*.cu' -o -name '*.cpp' -o -name '*.h' \) -print0 \
+            | xargs -0 clang-format --dry-run --Werror
+
+      - name: Check no NVCC fatbin compression flags
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          for path in [Path("CMakeLists.txt"), *Path("src").rglob("*")]:
+              if not path.is_file() or path.suffix in {".so", ".dwfb", ".pyc", ".o"}:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              if path.name == "CMakeLists.txt":
+                  text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+              else:
+                  text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+                  text = re.sub(r"//.*", "", text)
+              if "compress-all" in text or "compress-mode" in text:
+                  raise SystemExit(
+                      f"NVCC fatbin compression flag found in {path} "
+                      "(forbidden: breaks older CUDA drivers)."
+                  )
+          print("Verified: no NVCC fatbin compression flags.")
+          PY
+
+  clang_tidy:
+    name: clang-tidy (native C/C++/CUDA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned clang-tidy and CMake
+        run: |
+          pip install clang-tidy==22.1.8 cmake ninja
+          clang-tidy --version
+
+      - name: Configure compile_commands.json (CPU-only)
+        run: cmake -S . -B build-tidy -G Ninja -DDW_SKIP_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+
+      - name: Run strict clang-tidy on all C, C++, and CUDA TUs
+        run: python scripts/run_clang_tidy.py --build-dir build-tidy -j 4
+
+  workflows:
+    name: actionlint + ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install actionlint and ShellCheck
+        run: |
+          pip install shellcheck-py==0.11.0.1
+          curl --fail --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o actionlint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' \
+            | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+
+      - name: Check workflows and shell scripts
+        run: |
+          shellcheck --version
+          ./actionlint -color
+
+  build_cpu:
+    name: Build CPU wheel
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+        with:
+          key: ci-cpu-wheel
+
+      - name: Build sdist and CPU-only wheel
+        run: |
+          pip install build 'scikit-build-core>=1.2' cmake ninja twine
+          python -m build --sdist --outdir dist/
+          pip wheel dist/*.tar.gz --no-build-isolation --no-deps -w dist/ -Ccmake.define.DW_SKIP_CUDA=ON
+          twine check dist/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: deepwave-cpu-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build_cross_platform:
+    name: Cross-platform wheel smoke (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            extra_cmake: ""
+          - os: macos-15
+            extra_cmake: ""
+          - os: windows-2022
+            extra_cmake: "-Ccmake.define.DW_X86_MULTIVERSION=OFF -Ccmake.define.DW_FIXED_AVX2_OPT_IN=ON"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build CPU wheel
+        shell: bash
+        env:
+          EXTRA_CMAKE: ${{ matrix.extra_cmake }}
+        run: |
+          pip install build 'scikit-build-core>=1.2' cmake ninja twine
+          python -m build --sdist --outdir dist/
+          # shellcheck disable=SC2086
+          pip wheel dist/*.tar.gz --no-build-isolation --no-deps -w dist/ \
+            -Ccmake.define.DW_SKIP_CUDA=ON $EXTRA_CMAKE
+          twine check dist/*
+
+      - name: Install wheel and run cross-platform smoke & parity tests
+        shell: bash
+        env:
+          LC_ALL: C
+          PYTHONUTF8: "0"
+          PYTHONCOERCECLOCALE: "0"
+        run: |
+          if [ "$(uname -s)" = "Linux" ]; then
+            pip install torch --index-url https://download.pytorch.org/whl/cpu
+          else
+            pip install torch
+          fi
+          pip install dist/*.whl
+          pip install pytest pytest-xdist scipy sympy
+          python scripts/platform_wheel_smoke.py
+          python -m pytest \
+            tests/test_native_abi.py \
+            tests/test_combinatorial_oracle.py \
+            tests/test_storage_bf16.py \
+            tests/test_pml_slabs.py \
+            tests/test_boundary_support.py \
+            tests/test_ops.py \
+            tests/test_viscoelastic.py \
+            tests/test_v010_compat.py \
+            tests/test_adjoint_symbolic.py \
+            -m "not slow" -q -n 2 -x
+
+  sanitize_pr:
+    name: ASan+UBSan (GCC, native changes)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+        with:
+          key: sanitize-pr-gcc
+
+      - name: Build with DW_SANITIZE=ON
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install 'scikit-build-core>=1.2' cmake ninja pytest scipy sympy
+          pip install -e . --no-build-isolation -Cbuild-dir=build-asan \
+            -Ccmake.define.DW_SANITIZE=ON \
+            -Cbuild.tool-args=-j2
+
+      - name: Run expanded native sanitizer matrix and ABI checks under ASan+UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_DYNAMIC: "true"
+        run: |
+          asan_lib="$(gcc -print-file-name=libasan.so)"
+          LD_PRELOAD="$asan_lib /lib/x86_64-linux-gnu/libstdc++.so.6" \
+            python scripts/native_sanitizer_check.py --out native-sanitizer.json
+          LD_PRELOAD="$asan_lib /lib/x86_64-linux-gnu/libstdc++.so.6" \
+            python -m pytest tests/test_native_abi.py tests/test_storage_bf16.py tests/test_pml_slabs.py -m "not slow" -q
+
+  test:
+    name: Tests (py${{ matrix.python-version }}, torch ${{ matrix.torch-version }})
+    needs: build_cpu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            torch-version: "2.4.0"
+            torch-spec: "torch==2.4.0"
+          - python-version: "3.13"
+            torch-version: "latest"
+            torch-spec: "torch"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deepwave-cpu-wheel
+          path: dist
+
+      - name: Install wheel and test dependencies
+        run: |
+          pip install "${{ matrix.torch-spec }}" --index-url https://download.pytorch.org/whl/cpu
+          pip install dist/*.whl
+          pip install pytest pytest-xdist pytest-timeout pytest-cov mypy==2.5.0 scipy sympy matplotlib hypothesis
+
+      - name: Wheel smoke check (ASCII locale)
+        env:
+          LC_ALL: C
+          PYTHONUTF8: "0"
+          PYTHONCOERCECLOCALE: "0"
+        run: python scripts/platform_wheel_smoke.py
+
+      - name: Run test suite (ASCII locale, with coverage on py3.13)
+        env:
+          LC_ALL: C
+          PYTHONUTF8: "0"
+          PYTHONCOERCECLOCALE: "0"
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          if [ "$PY_VER" = "3.13" ]; then
+            python -m pytest tests/ -n auto --dist=loadgroup -m "not slow and not gpu" -W error \
+              --timeout=300 --timeout-method=thread \
+              --cov=deepwave --cov-branch --cov-report=json:coverage.json
+            python scripts/check_line_coverage.py coverage.json
+          else
+            python -m pytest tests/ -n auto --dist=loadgroup -m "not slow and not gpu" -W error \
+              --timeout=300 --timeout-method=thread
+          fi
+
+      - name: Upload Python coverage report
+        if: matrix.python-version == '3.13' && always() && hashFiles('coverage.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: python-coverage-3.13
+          path: coverage.json
+          retention-days: 30
+
+      - name: Run slow CPU & physics convergence checks
+        if: matrix.python-version == '3.13'
+        env:
+          LC_ALL: C
+          PYTHONUTF8: "0"
+          PYTHONCOERCECLOCALE: "0"
+        run: |
+          python -m pytest tests/ -n auto --dist=loadgroup -m "slow and not gpu" -W error
+
+  docs:
+    name: Docs & smoke examples
+    needs: build_cpu
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deepwave-cpu-wheel
+          path: dist
+
+      - name: Install wheel, docs, and core example dependencies (without geomloss)
+        run: |
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          for wheel in dist/*.whl; do
+            pip install "${wheel}[docs]"
+          done
+          pip install pytest jupytext matplotlib scipy numpy
+
+      - name: Check documentation setup and HTTPS transport
+        run: python -m pytest tests/test_docs_build_setup.py tests/test_geoazur.py
+
+      - name: Build Sphinx docs (-W)
+        run: python -m sphinx -b html -W --keep-going docs _build/html
+
+      - name: Check paired Colab notebooks are in sync
+        run: |
+          for py in docs/example_generated_model.py docs/example_elastic.py \
+                    docs/example_photoacoustic.py docs/example_fwi_recipes.py; do
+            ipynb="${py%.py}.ipynb"
+            diff_output=$(jupytext --diff "$py" "$ipynb" || true)
+            if [ -n "$diff_output" ]; then
+              echo "::error file=$ipynb::$py and $ipynb have drifted apart; run 'jupytext --sync $py'."
+              echo "$diff_output"
+              exit 1
+            fi
+          done
+
+      - name: Run CPU smoke examples (pure-PyTorch Sinkhorn fallback)
+        env:
+          MPLBACKEND: Agg
+        run: python scripts/run_examples_smoke.py --timeout 600
+
+      - name: Run optional geomloss recipe
+        env:
+          MPLBACKEND: Agg
+        run: |
+          pip install geomloss
+          python -c "from geomloss import SamplesLoss"
+          python scripts/run_examples_smoke.py --only docs/example_fwi_recipes.py --timeout 600
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-html
+          path: _build/html/
+          retention-days: 30
+          if-no-files-found: error

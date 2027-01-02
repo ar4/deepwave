@@ -22,7 +22,8 @@ conventions below apply.
    ``volume_rate``, a
    *volume-injection rate per unit volume* with units of 1/time; in the
    elastic family (:func:`~deepwave.elastic`, :func:`~deepwave.elastic_vti`,
-   :func:`~deepwave.elastic_born`) and in :func:`~deepwave.acoustic_vti` it
+   :func:`~deepwave.elastic_born`, :func:`~deepwave.viscoelastic`) and in
+   :func:`~deepwave.acoustic_vti` it
    is ``pressure_rate``, with units of pressure/time. Viscoacoustic also
    uses ``pressure_rate``, applied directly to its pressure equation. The
    volume-rate and pressure-rate quantities differ by a modulus: see :ref:`converting-between-propagators`. Moving a wavelet from
@@ -34,6 +35,12 @@ conventions below apply.
    ``source_amplitudes_p`` and ``sources={"p": ...}`` still work with a
    :class:`deepwave.DeepwaveFutureWarning` until ``0.4.0``. ``p`` is unchanged
    as a *receiver* channel, where it has always meant a pressure.
+
+For the SI units of every material model parameter (``v``, ``rho``,
+``buoyancy``, ``lamb``, ``mu``, ``c11``–``c66``, ``q``, ``q_k``, ``q_s``) and
+recorded wavefield (``u``, ``p``, particle velocity :math:`\mathbf{v}`, stress
+:math:`\sigma_{ij}`), see :ref:`material-dimensions`. For DAS axial strain-rate
+units (:math:`\mathrm{s}^{-1}`), see :doc:`das`.
 
 .. _calibration-table:
 
@@ -132,7 +139,7 @@ concreteness; Deepwave itself is unit-agnostic (see
      - :math:`\mathrm{N}/\mathrm{m}^3`
      - As for :func:`~deepwave.acoustic`.
    * - :func:`~deepwave.elastic`, :func:`~deepwave.elastic_vti`,
-           :func:`~deepwave.elastic_born`
+           :func:`~deepwave.elastic_born`, :func:`~deepwave.viscoelastic`
      - ``source_amplitudes_pressure_rate``
      - every normal stress, pre-scaled by :math:`-h`
      - pressure rate :math:`\dot p` (positive is compressional), i.e. an
@@ -141,7 +148,7 @@ concreteness; Deepwave itself is unit-agnostic (see
      - Units unchanged. :math:`\dot p\,\Delta V` is the isotropic moment
        rate, :math:`\mathrm{N\,m}/\mathrm{s}` in 3-D and per metre in 2-D.
    * - :func:`~deepwave.elastic`, :func:`~deepwave.elastic_vti`,
-           :func:`~deepwave.elastic_born`
+           :func:`~deepwave.elastic_born`, :func:`~deepwave.viscoelastic`
      - ``source_amplitudes_z``, ``_y``, ``_x``
      - the matching velocity component, pre-scaled by
        :math:`h/\rho`
@@ -364,9 +371,9 @@ with its own ``source_amplitudes_*`` / ``*_locations`` / receiver arguments:
 See :ref:`source-time-indexing` for the user-rate clock when :math:`h<dt`.
 
 Receivers can record the particle-velocity components and/or pressure. The
-returned receiver tensors are ordered pressure-first; see the :doc:`elastic`
-API page for the precise return order, which differs from the acoustic
-propagator.
+returned receiver tensors are ordered pressure-first (matching
+:func:`deepwave.acoustic`); see :doc:`reference_elastic` for the exact output
+names and order.
 
 Viscoacoustic, acoustic VTI and elastic VTI
 -------------------------------------------
@@ -395,17 +402,62 @@ mechanism, whereas multiple mechanisms require ``q_band``. The supplied
 wavespeed determines the relaxed modulus :math:`K=\rho v^2`, not the phase
 speed at the reference frequency; see :doc:`viscoacoustic` and :doc:`materials`.
 
-:mod:`deepwave.acoustic_vti` takes stress-rate sources
-on its two normal stresses rather than a pressure source. Because stress is
-tension-positive, the same wavelet that is compressional as an elastic
-``source_amplitudes_pressure_rate`` is dilatational as an
-``source_amplitudes_sigma_*``.
+:mod:`deepwave.acoustic_vti` accepts both isotropic
+``source_amplitudes_pressure_rate`` (compressional positive, matching
+:mod:`deepwave.elastic`) and per-component normal stress-rate sources
+``source_amplitudes_sigma_v`` / ``source_amplitudes_sigma_h`` (tension
+positive, so a compressional ``pressure_rate`` wavelet has the opposite sign
+to a positive ``sigma_*`` wavelet).
 
 :mod:`deepwave.elastic_vti` follows the same
 source/receiver conventions as the elastic propagator. Its stiffness models
 (``c11``, ``c13``, ``c33``, ``c55``, and ``c66`` in 3-D) have units of
 pressure, e.g. Pa if you are working in SI units, exactly like ``lamb``/``mu``
 in the isotropic elastic propagator.
+
+:mod:`deepwave.viscoelastic` uses the same model, source, and receiver units
+as :mod:`deepwave.elastic` (Pa for ``lamb`` and ``mu``, m\ :sup:`3`/kg for
+``buoyancy``, Pa/s for ``source_amplitudes_pressure_rate``, N/m\ :sup:`3`
+for force-density sources), plus dimensionless bulk and shear quality factors
+``q_k`` and ``q_s`` (with ``+inf`` denoting the lossless limit). As in
+:mod:`deepwave.viscoacoustic`, ``q_freq`` / ``q_band`` are cyclic frequencies
+and ``lamb``/``mu`` specify the relaxed moduli.
+
+Polarity and scaling quick reference
+-------------------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 26 24 28
+
+   * - Propagator family
+     - Primary scalar/pressure source
+     - Sign convention
+     - Typical SI units
+   * - ``scalar``, ``scalar_born``
+     - ``source_amplitudes`` (:math:`f`)
+     - :math:`f > 0 \Rightarrow u < 0` (note minus sign in :math:`u_{tt} - v^2 \nabla^2 u = -v^2 f`)
+     - ``u`` / m\ :sup:`2`
+   * - ``acoustic``, ``acoustic_born``
+     - ``source_amplitudes_volume_rate`` (:math:`s`)
+     - :math:`s > 0 \Rightarrow p > 0` (compressional positive)
+     - 1/s (multiply by :math:`K = \rho v^2` to convert to Pa/s)
+   * - ``viscoacoustic``
+     - ``source_amplitudes_pressure_rate`` (:math:`a`)
+     - :math:`a > 0 \Rightarrow p > 0` (compressional positive)
+     - Pa/s
+   * - ``elastic``, ``elastic_born``, ``elastic_vti``, ``viscoelastic``, ``acoustic_vti``
+     - ``source_amplitudes_pressure_rate`` (:math:`a`)
+     - :math:`a > 0 \Rightarrow p > 0` (compressional positive; normal stress :math:`\sigma` is tension positive)
+     - Pa/s (force-density ``z``/``y``/``x`` sources: N/m\ :sup:`3`)
+
+Converting between ``acoustic`` ``volume_rate`` and ``viscoacoustic`` (or a
+fluid with :math:`\mu = 0`) ``pressure_rate`` is a static factor
+(:math:`a = K s` with :math:`K = \rho v^2`; in an elastic solid with
+:math:`\mu > 0`, :math:`K_n \neq M`, so matching imposed volume rate vs
+off-source pressure differs), whereas matching ``acoustic`` pressure with
+``scalar`` requires a time derivative (:math:`f = -\rho\,\partial_t s`, not
+:math:`K s`; see :ref:`converting-between-propagators`).
 
 .. _choosing-units-for-ultrasound:
 
@@ -446,7 +498,9 @@ The offsets also set the exact form that source--receiver reciprocity takes
 when the two channels differ. Swapping a scalar source with a pressure
 receiver, or one velocity channel with another, reproduces the trace exactly;
 swapping a scalar source with a velocity receiver reverses the sign and
-shifts the internal trace by one internal sample, of duration :math:`h`.
+shifts the internal trace by one internal sample, of duration :math:`h`
+(at ``step_ratio == 1``, ``vy_from_vol[..., 1:] == -p_from_fy[..., :-1]``
+with ``vy_from_vol[..., 0] == 0``).
 After resampling this is a fractional :math:`1/R` of a returned sample when
 :math:`R>1`, not an integer shift of the returned array. The two fields are
 recorded half an internal step apart and the source samples sit half an

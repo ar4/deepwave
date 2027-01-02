@@ -44,11 +44,13 @@ PML_FREQ = 25.0
 # suffixes, as in test_callbacks_chunked_gradient.py.
 CASES = {
     "scalar": ([1500.0], "", ""),
-    "acoustic": ([1500.0, 2200.0], "_p", "_p"),
+    "scalar_born": ([1500.0], "", ""),
+    "acoustic": ([1500.0, 2200.0], "_volume_rate", "_p"),
     "viscoacoustic": ([1500.0, 2200.0, 40.0], "_pressure_rate", "_p"),
-    "elastic": ([1.2e10, 0.8e10, 1 / 2200.0], "_p", "_p"),
+    "elastic": ([1.2e10, 0.8e10, 1 / 2200.0], "_pressure_rate", "_p"),
     "acoustic_vti": ([1.2e10, 0.4e10, 1.0e10, 1 / 2200.0], "_sigma_v", "_y"),
     "elastic_vti": ([1.2e10, 0.4e10, 1.0e10, 0.5e10, 1 / 2200.0], "_y", "_y"),
+    "viscoelastic": ([1.2e10, 0.8e10, 1 / 2200.0, 40.0, 35.0], "_pressure_rate", "_p"),
 }
 
 
@@ -76,9 +78,23 @@ def _call(
     amplitudes.requires_grad_(source_requires_grad)
     # ``q_freq`` is required on the attenuating propagators, and refused on
     # the rest, so it is added only where it belongs.
-    q_kwargs = {"q_freq": PML_FREQ} if name == "viscoacoustic" else {}
+    extra_kwargs: dict[str, object] = (
+        {"q_freq": PML_FREQ} if name in ("viscoacoustic", "viscoelastic") else {}
+    )
+    if name == "scalar_born":
+        # Non-zero interior perturbation (zero on outer 1-cell border so no
+        # MigrationWarning fires) so scattered receivers are non-trivial.
+        dv = torch.zeros((NY, NX), dtype=DTYPE)
+        dv[2:-2, 2:-2] = 50.0
+        dv.requires_grad_(model_requires_grad)
+        extra_kwargs["dv"] = dv
+        rec_kw = f"sc_receiver_locations{receiver_suffix}"
+    else:
+        rec_kw = f"receiver_locations{receiver_suffix}"
     forcing = (
-        amplitudes * (2200.0 * 1500.0**2) if name == "viscoacoustic" else amplitudes
+        amplitudes * (2200.0 * 1500.0**2)
+        if name in ("viscoacoustic", "viscoelastic")
+        else amplitudes
     )
     out = getattr(deepwave, name)(
         *models,
@@ -86,11 +102,11 @@ def _call(
         DT,
         pml_freq=PML_FREQ,
         storage_mode=storage_mode,
-        **q_kwargs,
+        **extra_kwargs,
         **{
             f"source_amplitudes{source_suffix}": forcing,
             f"source_locations{source_suffix}": sources,
-            f"receiver_locations{receiver_suffix}": receivers,
+            rec_kw: receivers,
         },
     )
     return models, amplitudes, tuple(out)
@@ -163,7 +179,9 @@ def test_storage_mode_none_forward_only_still_works(name: str) -> None:
         if reference is None:
             reference = outputs
         else:
-            for index, (actual, expected) in enumerate(zip(outputs, reference)):
+            for index, (actual, expected) in enumerate(
+                zip(outputs, reference, strict=True)
+            ):
                 assert torch.equal(actual, expected), (
                     f"{name}: output {index} differs between "
                     'storage_mode="none" and storage_mode="device"'

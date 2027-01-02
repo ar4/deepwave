@@ -86,6 +86,9 @@ import torch
 import deepwave
 
 DTYPE = torch.float64
+# Do not shrink NX or NT: waves must traverse the heterogeneous model and
+# reach off-grid / PML receivers with non-trivial amplitude over enough
+# samples to distinguish exact integer time shifts from off-by-one shifts.
 NX = (40, 40)
 DX = 5.0
 DT = 4.0e-4
@@ -121,6 +124,7 @@ LIKE_FOR_LIKE = (
     "acoustic_vti",
     "elastic_vti",
     "elastic_born",
+    "viscoelastic",
 )
 
 
@@ -143,6 +147,8 @@ def _models(name: str) -> tuple[torch.Tensor, ...]:
         "elastic_born",
     ):
         return (LAMB * one, MU * one, one / RHO)
+    if name == "viscoelastic":
+        return (LAMB * one, MU * one, one / RHO, 40.0 * one, 35.0 * one)
     if name in ("elastic_vti",):
         c33 = RHO * VP**2
         c55 = RHO * VS**2
@@ -159,7 +165,7 @@ def _models(name: str) -> tuple[torch.Tensor, ...]:
 def _extra(name: str) -> dict[str, object]:
     """The keyword-only model arguments and required options of ``name``."""
     one = _ones()
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         return {"q_freq": FREQ}
     if name == "acoustic_born":
         return {"dv": 30.0 * one, "drho": 5.0 * one}
@@ -387,6 +393,7 @@ def test_mixed_pairings_are_reciprocal_in_the_isotropic_limit(name: str) -> None
     "name",
     [
         "viscoacoustic",
+        "viscoelastic",
     ],
 )
 def test_mixed_pairings_are_reciprocal_in_the_lossless_limit(name: str) -> None:
@@ -395,7 +402,11 @@ def test_mixed_pairings_are_reciprocal_in_the_lossless_limit(name: str) -> None:
     scalar_source = deepwave.spec(name).source_channels(2)[0]
     residuals = []
     for q in (40.0, 400.0):
-        models: tuple[torch.Tensor, ...] = (VP * one, RHO * one, q * one)
+        models: tuple[torch.Tensor, ...] = (
+            (VP * one, RHO * one, q * one)
+            if name == "viscoacoustic"
+            else (LAMB * one, MU * one, one / RHO, q * one, q * one)
+        )
         f = _trace(name, scalar_source, LOC_A, "x", LOC_B, "auto", models=models)
         g = _trace(name, "x", LOC_B, "p", LOC_A, "auto", models=models)
         shift, scale = _expected(name, scalar_source, "x")

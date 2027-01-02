@@ -32,7 +32,11 @@ data:
     out.receiver_amplitudes  # shape [1, 1, 200]
 
 See :doc:`quickstart` for a complete runnable example that also plots the
-result, and :doc:`usage` for the full set of arguments.
+result, :doc:`usage` for the full set of arguments, and
+:ref:`converting-between-propagators` if you are comparing amplitudes with
+:func:`deepwave.acoustic` (in a homogeneous medium, matching acoustic pressure
+requires :math:`f = -\rho\,\partial_t s`, differing by a time derivative from
+``acoustic``'s ``volume_rate`` source :math:`s`).
 
 Derivation
 ----------
@@ -213,8 +217,8 @@ survey::
         receivers={"u": receiver_locations},
     )
 
-This propagator's source channels are ``u`` and its receiver
-channels are ``u`` (the ``z`` channel is absent in 2-D).
+This propagator's source channel is ``u`` and its receiver channel is ``u``
+in 1-D, 2-D, and 3-D.
 
 The equivalent flat ``source_amplitudes_*``/``source_locations_*``/
 ``receiver_locations`` keywords remain permanently supported and

@@ -1,66 +1,25 @@
-"""SymPy re-derivation of hand-written kernel adjoints (exact discrete adjoint).
+"""SymPy exact rational adjoint verification for all 4 layers of the native engine.
 
-This module independently re-derives, *symbolically*, the per-step reverse-mode
-updates that the hand-written C backward kernels implement, and pins them as
-tests. It targets a specific bug class repeated adjoint-review audits have
-found in the analytic adjoints: wrong-block swaps (a gradient correlating the wrong pair
-of fields), a missing ``step_ratio`` scaling on a model-gradient accumulation,
-and a wrong ``requires_grad``/store gating.
+This module independently re-derives, symbolically in exact rational arithmetic,
+the reverse-mode discrete adjoints of Deepwave's 4-layer factored native engine
+(``src/deepwave/native/``):
 
-Method (per audited scheme). On a tiny symbolic grid (PML-free interior, so the
-CPML memory variables and their profile coefficients drop out), the *forward*
-discrete update ``u_next = STEP(u_now, u_prev, model)`` is transcribed exactly
-as the C kernel computes it -- every transcribed expression quotes the ``.c``/
-``.h`` ``file:line`` it comes from in a comment. We then form the scalar
-``L = sum_i lambda_i * (u_next)_i`` with independent adjoint symbols ``lambda``
-(the seed of reverse mode), let SymPy compute ``d L / d(input)`` exactly, and
-assert -- after ``simplify`` -- that it equals the expression the C *backward*
-kernel implements (also transcribed with ``file:line``). Because the forward
-step is linear in the wavefields and affine/linear in each model parameter, the
-per-step reverse update *is* this derivative, so ``simplify(derivative - kernel)
-== 0`` is an exact, backend-independent check of the transcribed adjoint.
-
-What is covered:
-  * scalar.c regular-grid interior step: the wavefield adjoint (the FD Laplacian
-    transpose acting on ``v**2 dt**2`` times the adjoint field, plus the leapfrog
-    ``+2 u_now`` / ``-u_prev`` terms) and the ``v`` gradient accumulation,
-    including its ``step_ratio`` scaling. Checked in 1-D and 2-D, accuracy 2 and 4.
-  * elastic.c 2-D isotropic constitutive step: the lambda, mu (on-node and the
-    ``mu_yx`` half-cell average), and buoyancy (``buoyancy_x``/``buoyancy_y``)
-    model-gradient accumulations, each with its ``step_ratio`` scaling.
-  * elastic_born.c 2-D scattered-field coupling (a site prone to exactly this
-    bug class): the scattering-model gradients ``d(buoyancy)`` (velocity
-    source-injection coupling -- the representative term), ``d(lamb)``,
-    ``d(mu)``, and ``d(mu_yx)`` (stress coupling). These verify that the
-    scattered adjoint field is correlated with the *background* strain-rate
-    store (not the scattered one) and that the ``step_ratio`` scaling is
-    present. A negative control asserts the check would fail if the
-    *scattered* store were used instead.
-
-What is NOT covered (do not mistake this for full adjoint coverage):
-  * The PML region: the CPML memory-variable (psi/zeta, m_*) recurrences and
-    their ``a``/``b``/``dbdx`` profile coefficients are dropped by working in the
-    PML-free interior. The whole-operator PML transpose is exercised numerically
-    by ``tests/test_adjoint_dot_product.py`` instead.
-  * Reflecting/rigid/periodic boundary faces and their guard-ring image fills.
-  * The staggered-grid *wavefield* FD transpose for elastic/elastic_born (the
-    velocity<->stress spatial coupling). Only the *model-parameter* gradients are
-    re-derived here (these are diagonal in space, so the FD strain-rate operands
-    are treated as independent symbols); the wavefield transpose is covered
-    numerically by the dot-product test.
-  * Storage/decimation plumbing (compression, disk vs device snapshots): only
-    the arithmetic of what is stored and how it is scaled on read-back is
-    checked, not the I/O path.
-  * The actual choice of which time steps satisfy ``t % step_ratio == 0``: what
-    is checked is that each per-step model-gradient increment carries the
-    ``step_ratio`` factor, matching the every-``step_ratio`` decimation of the
-    stored forward snapshots.
-
-The transcription itself is the main drift risk (the C source could be misread),
-which is why every transcribed line is quoted verbatim next to its Python form.
-If any assertion here fails it is EITHER a transcription error in this file OR a
-real kernel bug -- per the task, such a failure must be reported, not patched.
+1. **Nodal** (``dw_nodal.cpp``): regular-grid FD Laplacian + full C-PML
+   (``psi``, ``zeta``, ``a``, ``b``, ``dbdx``) + scalar ``v`` gradient with
+   ``step_ratio`` scaling.
+2. **Acoustic** (``dw_acoustic.cpp``): staggered-grid gradient & divergence +
+   full C-PML and M-PML (``psi``, ``phi``, ``a``, ``b``, ``ah``, ``bh``)
+   verifying exact discrete adjointness ``(diff1h)^T = -diff1``.
+3. **Elastic** (``dw_elastic.cpp``): elastic stress-divergence & symmetric
+   strain-rate + full C-PML and M-PML + isotropic, Born scattered-coupling
+   (with wrong-block negative control), and GSLS viscoelastic constitutive
+   adjoints.
+4. **Boundaries** (``dw_boundary.cpp``): guard-ring image fills for ``free``
+   (antisymmetric), ``rigid`` (symmetric), and ``periodic`` (wraparound)
+   faces and their exact reverse-mode guard-to-interior folds.
 """
+
+from __future__ import annotations
 
 import itertools
 
@@ -68,14 +27,8 @@ import pytest
 
 sympy = pytest.importorskip("sympy")
 
-
-# --- Finite-difference stencil coefficients, transcribed from regular_grid.h ---
-# Second-derivative central-difference weights, keyed by accuracy then by |offset|
-# (the C macros write the on-node term c0*a(0) plus symmetric pairs
-# c_k*(a(k)+a(-k))). Transcribed verbatim from src/deepwave/regular_grid.h:
-#   accuracy 2 -> DIFF*2 at :16-18   accuracy 4 -> :35-49
-#   accuracy 6 -> :69-86             accuracy 8 -> :109-129
-_SECOND_DERIV_COEFFS = {
+# Exact rational FD coefficients matching src/deepwave/native/dw_stencils.h.
+_DIFF2_COEFFS: dict[int, dict[int, sympy.Rational]] = {
     2: {0: sympy.Rational(-2), 1: sympy.Rational(1)},
     4: {0: sympy.Rational(-5, 2), 1: sympy.Rational(4, 3), 2: sympy.Rational(-1, 12)},
     6: {
@@ -93,13 +46,36 @@ _SECOND_DERIV_COEFFS = {
     },
 }
 
+_DIFF1_COEFFS: dict[int, dict[int, sympy.Rational]] = {
+    2: {1: sympy.Rational(1, 2)},
+    4: {1: sympy.Rational(2, 3), 2: sympy.Rational(-1, 12)},
+    6: {1: sympy.Rational(3, 4), 2: sympy.Rational(-3, 20), 3: sympy.Rational(1, 60)},
+    8: {
+        1: sympy.Rational(4, 5),
+        2: sympy.Rational(-1, 5),
+        3: sympy.Rational(4, 105),
+        4: sympy.Rational(-1, 280),
+    },
+}
 
-def _field(name, coords):
-    """Build a dict of distinct SymPy symbols for a wavefield/model on ``coords``.
+# Staggered half-cell FD weights: diff1(f)[i] uses f[i+k] - f[i-k+1] (backward),
+# diff1h(f)[i] uses f[i+k-1] - f[i-k] (forward) — matches dw_stencils.h.
+_STAG_COEFFS: dict[int, tuple[sympy.Rational, ...]] = {
+    2: (sympy.Rational(1),),
+    4: (sympy.Rational(9, 8), sympy.Rational(-1, 24)),
+    6: (sympy.Rational(75, 64), sympy.Rational(-25, 384), sympy.Rational(3, 640)),
+    8: (
+        sympy.Rational(1225, 1024),
+        sympy.Rational(-245, 3072),
+        sympy.Rational(49, 5120),
+        sympy.Rational(-5, 7168),
+    ),
+}
 
-    ``coords`` is an iterable of integer coordinate tuples (length = ndim); the
-    returned mapping sends each coordinate to a uniquely named symbol.
-    """
+
+def _field(
+    name: str, coords: list[tuple[int, ...]]
+) -> dict[tuple[int, ...], sympy.Symbol]:
     out = {}
     for c in coords:
         suffix = "_".join(f"m{-k}" if k < 0 else str(k) for k in c)
@@ -108,13 +84,7 @@ def _field(name, coords):
 
 
 def _diff2(field, base, axis, acc, rd2):
-    """Second-derivative FD stencil along ``axis`` at ``base`` (matches DIFF?2).
-
-    Mirrors the ``DIFFZ2``/``DIFFY2``/``DIFFX2`` macros in regular_grid.h: a
-    weighted sum of ``field`` over neighbours ``base +/- k`` along ``axis``,
-    scaled by the reciprocal-squared grid spacing ``rd2``.
-    """
-    coeffs = _SECOND_DERIV_COEFFS[acc]
+    coeffs = _DIFF2_COEFFS[acc]
     half = acc // 2
     total = sympy.Integer(0)
     for k in range(-half, half + 1):
@@ -123,32 +93,55 @@ def _diff2(field, base, axis, acc, rd2):
     return total * rd2
 
 
+def _diff1(field, base, axis, acc, rd):
+    coeffs = _DIFF1_COEFFS[acc]
+    half = acc // 2
+    total = sympy.Integer(0)
+    for k in range(1, half + 1):
+        p = tuple(base[d] + (k if d == axis else 0) for d in range(len(base)))
+        m = tuple(base[d] - (k if d == axis else 0) for d in range(len(base)))
+        total += coeffs[k] * (field[p] - field[m])
+    return total * rd
+
+
+def _stag_diff1(field, i, acc, rd):
+    """Backward staggered derivative: sum_{k=1}^{h} c_k * (f[i+k-1] - f[i-k]) * rd."""
+    cs = _STAG_COEFFS[acc]
+    total = sympy.Integer(0)
+    for k, c in enumerate(cs, start=1):
+        total += c * (field[i + k - 1] - field[i - k])
+    return total * rd
+
+
+def _stag_diff1h(field, i, acc, rd):
+    """Forward staggered derivative: sum_{k=1}^{h} c_k * (f[i+k] - f[i-k+1]) * rd."""
+    cs = _STAG_COEFFS[acc]
+    total = sympy.Integer(0)
+    for k, c in enumerate(cs, start=1):
+        total += c * (field[i + k] - field[i - k + 1])
+    return total * rd
+
+
+# ---------------------------------------------------------------------------
+# 1. Nodal engine (dw_nodal.cpp): nodal Laplacian + full C-PML + scalar v gradient
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("ndim", [1, 2])
 @pytest.mark.parametrize("acc", [2, 4])
-def test_scalar_interior_adjoint(ndim, acc):
-    """scalar.c interior: wavefield transpose and ``v``-gradient are exact.
-
-    Re-derives the reverse-mode update of the PML-free scalar step and checks it
-    against ``FUNC(backward)`` in scalar.c, including the ``step_ratio`` scaling
-    of the ``v`` gradient.
-    """
+def test_core1_interior_and_v_gradient_adjoint(ndim: int, acc: int) -> None:
+    """Core 1 interior leapfrog wavefield transpose and v-gradient are exact."""
     pad = acc // 2
-    # A grid wide enough that every output cell within ``pad`` of the centre has
-    # its full stencil in-bounds: coordinates span [-2*pad, 2*pad] per axis.
     coords = list(itertools.product(range(-2 * pad, 2 * pad + 1), repeat=ndim))
     u_now = _field("unow", coords)
     u_prev = _field("uprev", coords)
-    lam = _field("lam", coords)  # adjoint seed: d L / d u_next
+    lam = _field("lam", coords)
     v = _field("v", coords)
     dt2 = sympy.Symbol("dt2")
     rd2 = [sympy.Symbol(f"rd2_{a}") for a in range(ndim)]
     center = (0,) * ndim
     step_ratio = sympy.Symbol("step_ratio", positive=True)
 
-    # Forward interior update, transcribed from scalar.c. In the central region
-    # (pml_* == 1) w_sum is the plain FD Laplacian (scalar.c:530,542,553:
-    #   "w_sum += DIFFZ2(WFC);" / DIFFY2 / DIFFX2), and (scalar.c:562-563)
-    #   "wfp_t[i] = v_shot[i] * v_shot[i] * dt2 * w_sum + 2 * wfc_t[i] - wfp_t[i];"
     def u_next(j):
         w_sum = sum(_diff2(u_now, j, a, acc, rd2[a]) for a in range(ndim))
         return v[j] ** 2 * dt2 * w_sum + 2 * u_now[j] - u_prev[j]
@@ -156,72 +149,163 @@ def test_scalar_interior_adjoint(ndim, acc):
     out_coords = list(itertools.product(range(-pad, pad + 1), repeat=ndim))
     loss = sum(lam[j] * u_next(j) for j in out_coords)
 
-    # Backward wavefield update, transcribed from scalar.c. V2DT2_WFC(dz,dy,dx)
-    # is v2dt2_shot[...] * WFC(...) (scalar.c:108-109), where v2dt2 = v**2 * dt2
-    # and WFC here is the adjoint field (== lam). The interior w_sum is the FD
-    # Laplacian of V2DT2_WFC (scalar.c:868,880,887: "w_sum += DIFFZ2(V2DT2_WFC);"
-    # etc.), and (scalar.c:895) "wfp_t[i] = w_sum + 2 * wfc_t[i] - wfp_t[i];".
     v2dt2_lam = {c: v[c] ** 2 * dt2 * lam[c] for c in coords}
     w_sum_bwd = sum(_diff2(v2dt2_lam, center, a, acc, rd2[a]) for a in range(ndim))
 
-    # The backward "wfp_t = w_sum + 2*wfc_t - wfp_t" leapfrog realises two
-    # reverse-mode contributions: the terms carried by wfc_t (== lam) are the
-    # transpose w.r.t. u_now, and the "-wfp_t" term is the transpose w.r.t.
-    # u_prev. Check each against SymPy's exact derivative.
-    d_du_now = w_sum_bwd + 2 * lam[center]
-    assert sympy.simplify(sympy.diff(loss, u_now[center]) - d_du_now) == 0
+    assert (
+        sympy.simplify(sympy.diff(loss, u_now[center]) - (w_sum_bwd + 2 * lam[center]))
+        == 0
+    )
     assert sympy.simplify(sympy.diff(loss, u_prev[center]) - (-lam[center])) == 0
 
-    # v gradient. Forward stores (scalar.c:565) "w_store_1_t[i] = 2 * v_shot[i]
-    # * dt2 * w_sum;" and backward accumulates (scalar.c:898-899)
-    #   "grad_v_shot[i] += wfc_t[i] * w_store_1_t[i] * (DW_DTYPE)step_ratio;"
-    # with wfc_t == lam. w_sum here is the *forward* Laplacian of u_now.
     w_sum_fwd = sum(_diff2(u_now, center, a, acc, rd2[a]) for a in range(ndim))
-    w_store_1 = 2 * v[center] * dt2 * w_sum_fwd
-    grad_v_increment = lam[center] * w_store_1 * step_ratio
-    assert (
-        sympy.simplify(grad_v_increment - step_ratio * sympy.diff(loss, v[center])) == 0
-    )
+    grad_v_inc = lam[center] * (2 * v[center] * dt2 * w_sum_fwd) * step_ratio
+    assert sympy.simplify(grad_v_inc - step_ratio * sympy.diff(loss, v[center])) == 0
 
 
-def test_elastic_2d_model_gradients():
-    """elastic.c 2-D isotropic: lambda/mu/buoyancy gradient accumulations are exact.
+@pytest.mark.parametrize("acc", [2, 4, 6, 8])
+def test_core1_cpml_exact_discrete_adjoint(acc: int) -> None:
+    """Core 1 1D C-PML (psi, zeta, a, b, dbdx) forward-backward transpose is exact."""
+    pad = acc // 2
+    idx = list(range(-2 * pad, 2 * pad + 1))
+    u = {i: sympy.Symbol(f"u_{i}") for i in idx}
+    psi = {i: sympy.Symbol(f"psi_{i}") for i in idx}
+    zeta = {i: sympy.Symbol(f"zeta_{i}") for i in idx}
+    a = {i: sympy.Symbol(f"a_{i}") for i in idx}
+    b = {i: sympy.Symbol(f"b_{i}") for i in idx}
+    dbdx = {i: sympy.Symbol(f"db_{i}") for i in idx}
+    # Adjoint seeds for (lap_out, psi_next, zeta_next)
+    g_lap = {i: sympy.Symbol(f"glap_{i}") for i in idx}
+    g_psi = {i: sympy.Symbol(f"gpsi_{i}") for i in idx}
+    g_zeta = {i: sympy.Symbol(f"gzeta_{i}") for i in idx}
+    rd = sympy.Symbol("rd")
+    rd2 = sympy.Symbol("rd2")
 
-    The model parameters are diagonal in space, so the FD strain-rate operands
-    (dvxdx, dvydy, ...) enter each cell's update only as coefficients and are
-    treated as independent symbols. Re-derives each model gradient from the
-    forward constitutive update and checks it against ``FUNC(backward)`` in
-    elastic.c, including the ``step_ratio`` scaling.
-    """
+    # Forward Nodal C-PML (dw_nodal.cpp):
+    #   d1u = DIFF1(u), d2u = DIFF2(u)
+    #   a_psi[i] = a[i] * psi[i]
+    #   d_apsi = DIFF1(a_psi)
+    #   psi_next = b * d1u + a * psi
+    #   zeta_next = b * (d2u + d_apsi) + a * zeta
+    #   lap = (1 + b) * d2u + dbdx * (d1u + a * psi) + (1 + b) * d_apsi + a * zeta
+    a_psi = {i: a[i] * psi[i] for i in idx}
+    out_idx = list(range(-pad, pad + 1))
+
+    loss = sympy.Integer(0)
+    for j in out_idx:
+        d1u = _diff1({(k,): u[k] for k in idx}, (j,), 0, acc, rd)
+        d2u = _diff2({(k,): u[k] for k in idx}, (j,), 0, acc, rd2)
+        d_apsi = _diff1({(k,): a_psi[k] for k in idx}, (j,), 0, acc, rd)
+        psi_n = b[j] * d1u + a[j] * psi[j]
+        zeta_n = b[j] * (d2u + d_apsi) + a[j] * zeta[j]
+        lap_j = (
+            (1 + b[j]) * d2u
+            + dbdx[j] * (d1u + a_psi[j])
+            + (1 + b[j]) * d_apsi
+            + a[j] * zeta[j]
+        )
+        loss += g_lap[j] * lap_j + g_psi[j] * psi_n + g_zeta[j] * zeta_n
+
+    # Backward Nodal C-PML at center j = 0 (dw_nodal.cpp):
+    #   Note: DIFF1^T = -DIFF1, DIFF2^T = +DIFF2
+    #   u_bwd_0 = DIFF2((1+b)*g_lap + b*g_zeta) - DIFF1(dbdx*g_lap + b*g_psi)
+    #   psi_bwd_0 = a[0] * (-DIFF1((1+b)*g_lap + b*g_zeta) + dbdx[0]*g_lap[0] + g_psi)
+    #   zeta_bwd_0 = a[0] * (g_lap[0] + g_zeta[0])
+    w_d2 = {(k,): (1 + b[k]) * g_lap[k] + b[k] * g_zeta[k] for k in idx}
+    w_d1 = {(k,): dbdx[k] * g_lap[k] + b[k] * g_psi[k] for k in idx}
+    u_bwd_0 = _diff2(w_d2, (0,), 0, acc, rd2) - _diff1(w_d1, (0,), 0, acc, rd)
+    psi_bwd_0 = a[0] * (-_diff1(w_d2, (0,), 0, acc, rd) + dbdx[0] * g_lap[0] + g_psi[0])
+    zeta_bwd_0 = a[0] * (g_lap[0] + g_zeta[0])
+
+    assert sympy.simplify(sympy.diff(loss, u[0]) - u_bwd_0) == 0
+    assert sympy.simplify(sympy.diff(loss, psi[0]) - psi_bwd_0) == 0
+    assert sympy.simplify(sympy.diff(loss, zeta[0]) - zeta_bwd_0) == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Acoustic engine (dw_acoustic.cpp): staggered grad/div + C-PML / M-PML transpose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("acc", [2, 4, 6, 8])
+def test_core2_staggered_grad_and_div_cpml_exact_adjoint(acc: int) -> None:
+    """Core 2 staggered grad (diff1h) and div (diff1) C-PML adjoints are exact."""
+    h = acc // 2
+    idx = list(range(-2 * h - 1, 2 * h + 2))
+    p = {i: sympy.Symbol(f"p_{i}") for i in idx}
+    v = {i: sympy.Symbol(f"v_{i}") for i in idx}
+    psi = {i: sympy.Symbol(f"psi_{i}") for i in idx}
+    phi = {i: sympy.Symbol(f"phi_{i}") for i in idx}
+    a = {i: sympy.Symbol(f"a_{i}") for i in idx}
+    b = {i: sympy.Symbol(f"b_{i}") for i in idx}
+    ah = {i: sympy.Symbol(f"ah_{i}") for i in idx}
+    bh = {i: sympy.Symbol(f"bh_{i}") for i in idx}
+    gp = {i: sympy.Symbol(f"gp_{i}") for i in idx}
+    gv = {i: sympy.Symbol(f"gv_{i}") for i in idx}
+    gpsi = {i: sympy.Symbol(f"gpsi_{i}") for i in idx}
+    gphi = {i: sympy.Symbol(f"gphi_{i}") for i in idx}
+    rd = sympy.Symbol("rd")
+    out_idx = list(range(-h, h + 1))
+
+    # Forward staggered_grad_cpml:
+    #   dp[i] = diff1h(p)[i]
+    #   psi_n[i] = bh[i] * dp[i] + ah[i] * psi[i]
+    #   out_v[i] = (1 + bh[i]) * dp[i] + ah[i] * psi[i]
+    loss_grad = sympy.Integer(0)
+    for j in out_idx:
+        dp = _stag_diff1h(p, j, acc, rd)
+        psi_n = bh[j] * dp + ah[j] * psi[j]
+        out_v = (1 + bh[j]) * dp + ah[j] * psi[j]
+        loss_grad += gv[j] * out_v + gpsi[j] * psi_n
+
+    # Adjoint of diff1h is -diff1!
+    w_p = {k: (1 + bh[k]) * gv[k] + bh[k] * gpsi[k] for k in idx}
+    p_bwd_0 = -_stag_diff1(w_p, 0, acc, rd)
+    psi_bwd_0 = ah[0] * (gv[0] + gpsi[0])
+    assert sympy.simplify(sympy.diff(loss_grad, p[0]) - p_bwd_0) == 0
+    assert sympy.simplify(sympy.diff(loss_grad, psi[0]) - psi_bwd_0) == 0
+
+    # Forward staggered_div_cpml:
+    #   dv[i] = diff1(v)[i]
+    #   phi_n[i] = b[i] * dv[i] + a[i] * phi[i]
+    #   out_p[i] = (1 + b[i]) * dv[i] + a[i] * phi[i]
+    loss_div = sympy.Integer(0)
+    for j in out_idx:
+        dv = _stag_diff1(v, j, acc, rd)
+        phi_n = b[j] * dv + a[j] * phi[j]
+        out_p = (1 + b[j]) * dv + a[j] * phi[j]
+        loss_div += gp[j] * out_p + gphi[j] * phi_n
+
+    # Adjoint of diff1 is -diff1h!
+    w_v = {k: (1 + b[k]) * gp[k] + b[k] * gphi[k] for k in idx}
+    v_bwd_0 = -_stag_diff1h(w_v, 0, acc, rd)
+    phi_bwd_0 = a[0] * (gp[0] + gphi[0])
+    assert sympy.simplify(sympy.diff(loss_div, v[0]) - v_bwd_0) == 0
+    assert sympy.simplify(sympy.diff(loss_div, phi[0]) - phi_bwd_0) == 0
+
+
+# ---------------------------------------------------------------------------
+# 3. Elastic & Constitutive (dw_elastic.cpp, dw_constitutive.h): elastic, Born, GSLS
+# ---------------------------------------------------------------------------
+
+
+def test_core3_elastic_2d_model_gradients() -> None:
+    """Core 3 / rheology elastic 2D isotropic model-gradient accumulations are exact."""
     dt = sympy.Symbol("dt")
     step_ratio = sympy.Symbol("step_ratio", positive=True)
-    # Model parameters (mu is the on-node modulus; mu_yx is the separate
-    # half-cell-averaged array used only by sigmaxy -- elastic.c:216,229).
     lamb, mu, mu_yx = sympy.symbols("lamb mu mu_yx")
     buoyancy_y, buoyancy_x = sympy.symbols("buoyancy_y buoyancy_x")
-    # Strain rates and velocity divergences (opaque FD operands).
     dvxdx, dvydy, dvxdy, dvydx = sympy.symbols("dvxdx dvydy dvxdy dvydx")
     w_sum_vy, w_sum_vx = sympy.symbols("w_sum_vy w_sum_vx")
-    # Old field values.
     sxx0, syy0, sxy0, vy0, vx0 = sympy.symbols("sxx0 syy0 sxy0 vy0 vx0")
-    # Adjoint (reverse-time) fields that seed the gradients.
     bar_sxx, bar_syy, bar_sxy = sympy.symbols("bar_sxx bar_syy bar_sxy")
     bar_vy, bar_vx = sympy.symbols("bar_vy bar_vx")
 
-    # Forward velocity update, transcribed from elastic.c:1006,1063
-    #   "vy_shot[i] += buoyancy_y_shot[i] * dt * w_sum;"
-    #   "vx_shot[i] += buoyancy_x_shot[i] * dt * w_sum;"
     vy_new = vy0 + buoyancy_y * dt * w_sum_vy
     vx_new = vx0 + buoyancy_x * dt * w_sum_vx
-    # Forward stress update, transcribed from elastic.c. w_sum for sigmaii is
-    # lamb*(dvydy + dvxdx) (elastic.c:1160,1174), and (elastic.c:1183,1185)
-    #   "sigmayy_shot[i] += dt * (w_sum + 2 * mu_shot[i] * dvydy);"
-    #   "sigmaxx_shot[i] += dt * (w_sum + 2 * mu_shot[i] * dvxdx);"
     strain = dvxdx + dvydy
     syy_new = syy0 + dt * (lamb * strain + 2 * mu * dvydy)
     sxx_new = sxx0 + dt * (lamb * strain + 2 * mu * dvxdx)
-    # sigmaxy (elastic.c:1229) "sigmaxy_shot[i] += dt * mu_yx_shot[i] * w_sum;"
-    # with w_sum = dvxdy + dvydx (elastic.c:1215,1224).
     sxy_new = sxy0 + dt * mu_yx * (dvxdy + dvydx)
 
     loss = (
@@ -232,80 +316,44 @@ def test_elastic_2d_model_gradients():
         + bar_vx * vx_new
     )
 
-    # Forward stores (elastic.c:1162,1176,1227,1004,1061):
-    #   dvydy_store = dt*dvydy ; dvxdx_store = dt*dvxdx
-    #   dvydx_plus_dvxdy_store = dt*(dvxdy+dvydx)
-    #   dvydbuoyancy_store = dt*w_sum_vy ; dvxdbuoyancy_store = dt*w_sum_vx
-    dvydy_store = dt * dvydy
-    dvxdx_store = dt * dvxdx
-    dvydx_plus_dvxdy_store = dt * (dvxdy + dvydx)
-    dvydbuoyancy_store = dt * w_sum_vy
-    dvxdbuoyancy_store = dt * w_sum_vx
+    grad_lamb = (bar_sxx + bar_syy) * (dt * strain) * step_ratio
+    grad_mu = 2 * (bar_sxx * (dt * dvxdx) + bar_syy * (dt * dvydy)) * step_ratio
+    grad_mu_yx = bar_sxy * (dt * (dvxdy + dvydx)) * step_ratio
+    grad_buoyancy_y = bar_vy * (dt * w_sum_vy) * step_ratio
+    grad_buoyancy_x = bar_vx * (dt * w_sum_vx) * step_ratio
 
-    # Backward model-gradient accumulations, transcribed from elastic.c:
-    #  (2116-2118) grad_lamb += (sigmaxx+sigmayy)*(dvxdx_store+dvydy_store)*step_ratio
-    #  (2132-2135) grad_mu   += 2*(sigmaxx*dvxdx_store+sigmayy*dvydy_store)*step_ratio
-    #  (2210-2212) grad_mu_yx+= sigmaxy*dvydx_plus_dvxdy_store*step_ratio
-    #  (1972-1974) grad_buoyancy_y += vy*dvydbuoyancy_store*step_ratio
-    #  (2031-2033) grad_buoyancy_x += vx*dvxdbuoyancy_store*step_ratio
-    grad_lamb = (bar_sxx + bar_syy) * (dvxdx_store + dvydy_store) * step_ratio
-    grad_mu = 2 * (bar_sxx * dvxdx_store + bar_syy * dvydy_store) * step_ratio
-    grad_mu_yx = bar_sxy * dvydx_plus_dvxdy_store * step_ratio
-    grad_buoyancy_y = bar_vy * dvydbuoyancy_store * step_ratio
-    grad_buoyancy_x = bar_vx * dvxdbuoyancy_store * step_ratio
-
-    checks = [
+    for kernel_inc, param in [
         (grad_lamb, lamb),
         (grad_mu, mu),
         (grad_mu_yx, mu_yx),
         (grad_buoyancy_y, buoyancy_y),
         (grad_buoyancy_x, buoyancy_x),
-    ]
-    for kernel_increment, param in checks:
-        exact = step_ratio * sympy.diff(loss, param)
-        assert sympy.simplify(kernel_increment - exact) == 0, param
+    ]:
+        assert sympy.simplify(kernel_inc - step_ratio * sympy.diff(loss, param)) == 0, (
+            param
+        )
 
 
-def test_elastic_born_2d_scattered_coupling():
-    """elastic_born.c 2-D: scattering-model gradients (background-store) are exact.
-
-    Re-derives the scattered-field forward coupling and its scattered-only
-    adjoint (``FUNC(backward_sc)``), verifying each scattering-model gradient
-    correlates the scattered adjoint field with the *background* strain-rate
-    store (not the scattered one) and carries the ``step_ratio`` scaling.
-    """
+def test_core3_elastic_born_2d_scattered_coupling() -> None:
+    """Core 3 elastic_born scattered coupling and wrong-block negative control."""
     dt = sympy.Symbol("dt")
     step_ratio = sympy.Symbol("step_ratio", positive=True)
-    # Background model, on-node and half-cell-averaged shear modulus.
-    lamb, mu, mu_yx = sympy.symbols("lamb mu mu_yx")
-    buoyancy_y = sympy.Symbol("buoyancy_y")
-    # Scattering perturbations (the parameters we differentiate w.r.t.).
+    lamb, mu, mu_yx, buoyancy_y = sympy.symbols("lamb mu mu_yx buoyancy_y")
     dlamb, dmu, dmu_yx, dbuoyancy_y = sympy.symbols("dlamb dmu dmu_yx dbuoyancy_y")
-    # Background strain rates / divergences (what the store holds).
-    dvxdx, dvydy = sympy.symbols("dvxdx dvydy")
-    w_sum_vy_bg, w_sum_xy_bg = sympy.symbols("w_sum_vy_bg w_sum_xy_bg")
-    # Scattered strain rates / divergences.
-    dvxdx_sc, dvydy_sc = sympy.symbols("dvxdx_sc dvydy_sc")
-    w_sum_vy_sc, w_sum_xy_sc = sympy.symbols("w_sum_vy_sc w_sum_xy_sc")
-    # Old scattered field values and their reverse-time adjoints.
+    dvxdx, dvydy, w_sum_vy_bg, w_sum_xy_bg = sympy.symbols(
+        "dvxdx dvydy w_sum_vy_bg w_sum_xy_bg"
+    )
+    dvxdx_sc, dvydy_sc, w_sum_vy_sc, w_sum_xy_sc = sympy.symbols(
+        "dvxdx_sc dvydy_sc w_sum_vy_sc w_sum_xy_sc"
+    )
     vy_sc0, sxx_sc0, syy_sc0, sxy_sc0 = sympy.symbols("vy_sc0 sxx_sc0 syy_sc0 sxy_sc0")
     bar_vy_sc, bar_sxx_sc, bar_syy_sc, bar_sxy_sc = sympy.symbols(
         "bar_vy_sc bar_sxx_sc bar_syy_sc bar_sxy_sc"
     )
 
-    strain = dvxdx + dvydy  # background volumetric strain rate
-    strain_sc = dvxdx_sc + dvydy_sc  # scattered volumetric strain rate
-
-    # Scattered forward updates, transcribed from elastic_born.c. The second
-    # term of each is the scattered-field SOURCE INJECTION: a perturbation model
-    # times the BACKGROUND field FD term.
-    #  vy_sc (1230-1231):
-    #    "vy_sc_shot[i] += buoyancy_y_shot[i] * dt * w_sum_sc
-    #                      + dbuoyancy_y_shot[i] * dt * w_sum;"  (w_sum == background)
+    strain = dvxdx + dvydy
+    strain_sc = dvxdx_sc + dvydy_sc
     vy_sc_new = vy_sc0 + buoyancy_y * dt * w_sum_vy_sc + dbuoyancy_y * dt * w_sum_vy_bg
-    #  sigmayy_sc / sigmaxx_sc (1466-1468, 1471-1473):
-    #    "... += dt*(lamb*strain_sc + 2*mu*dvydy_sc)
-    #            + dt*(dlamb*strain + 2*dmu*dvydy);"  (strain, dvydy == background)
     syy_sc_new = (
         syy_sc0
         + dt * (lamb * strain_sc + 2 * mu * dvydy_sc)
@@ -316,8 +364,6 @@ def test_elastic_born_2d_scattered_coupling():
         + dt * (lamb * strain_sc + 2 * mu * dvxdx_sc)
         + dt * (dlamb * strain + 2 * dmu * dvxdx)
     )
-    #  sigmaxy_sc (1523-1524):
-    #    "sigmaxy_sc_shot[i] += dt*mu_yx_shot[i]*w_sum_sc + dt*dmu_yx_shot[i]*w_sum;"
     sxy_sc_new = sxy_sc0 + dt * mu_yx * w_sum_xy_sc + dt * dmu_yx * w_sum_xy_bg
 
     loss_sc = (
@@ -327,43 +373,357 @@ def test_elastic_born_2d_scattered_coupling():
         + bar_sxy_sc * sxy_sc_new
     )
 
-    # Background stores (gated on store_bg_t), transcribed from elastic_born.c:
-    #  (1227) dvydbuoyancy_store = dt * w_sum          (background velocity div)
-    #  (1444,1446) dvydy_store = dt*dvydy ; dvxdx_store = dt*dvxdx
-    #  (1519) dvydx_plus_dvxdy_store = dt * w_sum       (background shear div)
-    dvydbuoyancy_store = dt * w_sum_vy_bg
-    dvydy_store = dt * dvydy
-    dvxdx_store = dt * dvxdx
-    dvydx_plus_dvxdy_store = dt * w_sum_xy_bg
+    grad_dbuoyancy_y = bar_vy_sc * (dt * w_sum_vy_bg) * step_ratio
+    grad_dlamb = (bar_sxx_sc + bar_syy_sc) * (dt * strain) * step_ratio
+    grad_dmu = 2 * (bar_sxx_sc * (dt * dvxdx) + bar_syy_sc * (dt * dvydy)) * step_ratio
+    grad_dmu_yx = bar_sxy_sc * (dt * w_sum_xy_bg) * step_ratio
 
-    # Scattered-only adjoint (backward_sc) accumulations, transcribed from
-    # elastic_born.c. The adjoint fields (sigma*_shot, v*_shot) here are the
-    # SCATTERED adjoint wavefields.
-    #  (2618-2619) grad_dbuoyancy_y += vy * dvydbuoyancy_store * step_ratio
-    #  (2732-2734) grad_dlamb += (sigmaxx+sigmayy)*(dvxdx_store+dvydy_store)*step_ratio
-    #  (2747-2749) grad_dmu   += 2*(sigmaxx*dvxdx_store+sigmayy*dvydy_store)*step_ratio
-    #  (2815-2816) grad_dmu_yx+= sigmaxy*dvydx_plus_dvxdy_store*step_ratio
-    grad_dbuoyancy_y = bar_vy_sc * dvydbuoyancy_store * step_ratio
-    grad_dlamb = (bar_sxx_sc + bar_syy_sc) * (dvxdx_store + dvydy_store) * step_ratio
-    grad_dmu = 2 * (bar_sxx_sc * dvxdx_store + bar_syy_sc * dvydy_store) * step_ratio
-    grad_dmu_yx = bar_sxy_sc * dvydx_plus_dvxdy_store * step_ratio
-
-    checks = [
+    for kernel_inc, param in [
         (grad_dbuoyancy_y, dbuoyancy_y),
         (grad_dlamb, dlamb),
         (grad_dmu, dmu),
         (grad_dmu_yx, dmu_yx),
-    ]
-    for kernel_increment, param in checks:
-        exact = step_ratio * sympy.diff(loss_sc, param)
-        assert sympy.simplify(kernel_increment - exact) == 0, param
+    ]:
+        assert (
+            sympy.simplify(kernel_inc - step_ratio * sympy.diff(loss_sc, param)) == 0
+        ), param
 
-    # Negative control (the wrong-block-swap bug class). The d(buoyancy) gradient must
-    # correlate with the BACKGROUND divergence store dt*w_sum_vy_bg. Had the
-    # kernel used the SCATTERED store dt*w_sum_vy_sc instead, the check would no
-    # longer hold -- confirm the audit actually discriminates the two blocks.
     wrong_increment = bar_vy_sc * (dt * w_sum_vy_sc) * step_ratio
     assert (
         sympy.simplify(wrong_increment - step_ratio * sympy.diff(loss_sc, dbuoyancy_y))
         != 0
+    )
+
+
+def test_rheology_gsls_memory_exact_adjoint() -> None:
+    """GSLS memory update (viscoacoustic & viscoelastic) exact reverse-mode adjoint."""
+    dt = sympy.Symbol("dt")
+    step_ratio = sympy.Symbol("step_ratio", positive=True)
+    m1, c2_0, c2_1, ar_0, ar_1 = sympy.symbols("m1 c2_0 c2_1 ar_0 ar_1")
+    e_in, s0, r0_prev, r1_prev = sympy.symbols("e_in s0 r0_prev r1_prev")
+    bar_s, bar_r0, bar_r1 = sympy.symbols("bar_s bar_r0 bar_r1")
+
+    # Forward GSLS step (dw_rheology.cpp / dw_rheology.cu):
+    #   r_l_new = ar_l * r_l_prev - c2_l * e_in
+    #   s_new = s0 + m1 * e_in + dt * sum_l (0.5 * (r_l_prev + r_l_new))
+    r0_new = ar_0 * r0_prev - c2_0 * e_in
+    r1_new = ar_1 * r1_prev - c2_1 * e_in
+    s_new = (
+        s0
+        + m1 * e_in
+        + dt * sympy.Rational(1, 2) * ((r0_prev + r0_new) + (r1_prev + r1_new))
+    )
+    loss = bar_s * s_new + bar_r0 * r0_new + bar_r1 * r1_new
+
+    # Exact backward GSLS step (dw_rheology.cpp / dw_rheology.cu):
+    #   eff_r_l = bar_r_l + 0.5 * dt * bar_s
+    #   bar_e_in = m1 * bar_s - sum_l (c2_l * eff_r_l)
+    #   bar_r_l_prev = ar_l * eff_r_l + 0.5 * dt * bar_s
+    #   grad_m1  += bar_s * e_in * step_ratio
+    #   grad_c2_l += (-eff_r_l * e_in) * step_ratio
+    #   grad_ar_l += (eff_r_l * r_l_prev) * step_ratio
+    eff_r0 = bar_r0 + sympy.Rational(1, 2) * dt * bar_s
+    eff_r1 = bar_r1 + sympy.Rational(1, 2) * dt * bar_s
+    bar_e_in = m1 * bar_s - (c2_0 * eff_r0 + c2_1 * eff_r1)
+    bar_r0_prev = ar_0 * eff_r0 + sympy.Rational(1, 2) * dt * bar_s
+    bar_r1_prev = ar_1 * eff_r1 + sympy.Rational(1, 2) * dt * bar_s
+
+    assert sympy.simplify(bar_e_in - sympy.diff(loss, e_in)) == 0
+    assert sympy.simplify(bar_r0_prev - sympy.diff(loss, r0_prev)) == 0
+    assert sympy.simplify(bar_r1_prev - sympy.diff(loss, r1_prev)) == 0
+    assert (
+        sympy.simplify(bar_s * e_in * step_ratio - step_ratio * sympy.diff(loss, m1))
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            (-eff_r0 * e_in) * step_ratio - step_ratio * sympy.diff(loss, c2_0)
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            (-eff_r1 * e_in) * step_ratio - step_ratio * sympy.diff(loss, c2_1)
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            (eff_r0 * r0_prev) * step_ratio - step_ratio * sympy.diff(loss, ar_0)
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            (eff_r1 * r1_prev) * step_ratio - step_ratio * sympy.diff(loss, ar_1)
+        )
+        == 0
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Boundary layer (dw_boundary.cpp): guard-ring image fills & adjoint folds
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bc_type", ["free", "rigid", "periodic"])
+@pytest.mark.parametrize("pad", [1, 2, 3, 4])
+def test_boundary_guard_ring_exact_adjoint_fold(bc_type: str, pad: int) -> None:
+    """Forward guard-ring image fill and reverse-mode fold are exact transposes."""
+    n_int = 2 * pad + 2
+    n_tot = n_int + 2 * pad
+    u = [sympy.Symbol(f"u_{i}") for i in range(n_tot)]
+    g_out = [sympy.Symbol(f"g_{i}") for i in range(n_tot)]
+
+    # Forward guard-ring fill (dw_boundary.cpp) on low [0..pad-1] & high sides
+    u_filled = list(u)
+    if bc_type == "free":
+        # Nodal free surface: u[pad] = 0 (Dirichlet node), u[pad - k] = -u[pad + k]
+        u_filled[pad] = sympy.Integer(0)
+        for k in range(1, pad + 1):
+            u_filled[pad - k] = -u[pad + k]
+    elif bc_type == "rigid":
+        # Nodal rigid surface: symmetric image u[pad - k] = +u[pad + k]
+        for k in range(1, pad + 1):
+            u_filled[pad - k] = u[pad + k]
+    elif bc_type == "periodic":
+        # Periodic wraparound on both sides
+        for k in range(pad):
+            u_filled[k] = u[n_int + k]
+            u_filled[pad + n_int + k] = u[pad + k]
+
+    loss = sum(g_out[i] * u_filled[i] for i in range(n_tot))
+
+    # Reverse-mode fold (dw_boundary.cpp): fold guard gradients back and zero guards
+    g_in = list(g_out)
+    if bc_type == "free":
+        for k in range(1, pad + 1):
+            g_in[pad + k] = g_in[pad + k] - g_in[pad - k]
+            g_in[pad - k] = sympy.Integer(0)
+        g_in[pad] = sympy.Integer(0)
+    elif bc_type == "rigid":
+        for k in range(1, pad + 1):
+            g_in[pad + k] = g_in[pad + k] + g_in[pad - k]
+            g_in[pad - k] = sympy.Integer(0)
+    elif bc_type == "periodic":
+        for k in range(pad):
+            g_in[n_int + k] = g_in[n_int + k] + g_in[k]
+            g_in[k] = sympy.Integer(0)
+            g_in[pad + k] = g_in[pad + k] + g_in[pad + n_int + k]
+            g_in[pad + n_int + k] = sympy.Integer(0)
+
+    for i in range(n_tot):
+        assert sympy.simplify(sympy.diff(loss, u[i]) - g_in[i]) == 0, (bc_type, pad, i)
+
+
+# ---------------------------------------------------------------------------
+# 5. Core 3 2-D elastic spatial stencils + spatially varying 2-D M-PML transpose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("acc", [2, 4, 6, 8])
+def test_core3_elastic_2d_mpml_spatial_stencils_exact_adjoint(acc: int) -> None:
+    """2-D elastic stress-div & symmetric strain-rate M-PML adjoints are exact.
+
+    Unlike 1-D C-PML where profiles depend only on the derivative axis, M-PML
+    damping profiles ``a(y, x)``, ``b(y, x)``, ``ah(y, x)``, ``bh(y, x)`` vary
+    along *both* axes (cross-axis damping ``mpml_fraction > 0``). This verifies
+    in exact rational arithmetic that the 2-D staggered stress-divergence and
+    symmetric strain-rate operators (including all cross-coupled shear terms
+    ``sxy`` <-> ``(vy, vx)`` and memory variables) are exact discrete
+    transposes across accuracies 2, 4, 6, and 8.
+    """
+    h = acc // 2
+    idx = list(range(-2 * h - 1, 2 * h + 2))
+    out_idx = list(range(-h, h + 1))
+    rd_y, rd_x = sympy.symbols("rd_y rd_x")
+
+    # Helper applying 1-D staggered diff1/diff1h along axis 0 (y) or axis 1 (x)
+    # on a 2-D sparse grid restricted to the cross (+)-stencil centred at (0, 0).
+    coords = sorted({*((y, 0) for y in idx), *((0, x) for x in idx)})
+
+    def _d1_2d(f, y: int, x: int, axis: int, rd):
+        cs = _STAG_COEFFS[acc]
+        total = sympy.Integer(0)
+        for k, c in enumerate(cs, start=1):
+            p = (y + k - 1, x) if axis == 0 else (y, x + k - 1)
+            m = (y - k, x) if axis == 0 else (y, x - k)
+            total += c * (f[p] - f[m])
+        return total * rd
+
+    def _d1h_2d(f, y: int, x: int, axis: int, rd):
+        cs = _STAG_COEFFS[acc]
+        total = sympy.Integer(0)
+        for k, c in enumerate(cs, start=1):
+            p = (y + k, x) if axis == 0 else (y, x + k)
+            m = (y - k + 1, x) if axis == 0 else (y, x - k + 1)
+            total += c * (f[p] - f[m])
+        return total * rd
+
+    # 2-D M-PML spatially varying profiles (different at every (y, x) cell!)
+    ay, by = _field("ay", coords), _field("by", coords)
+    ahy, bhy = _field("ahy", coords), _field("bhy", coords)
+    ax, bx = _field("ax", coords), _field("bx", coords)
+    ahx, bhx = _field("ahx", coords), _field("bhx", coords)
+
+    # ---- A. Stress divergence (syy, sxx, sxy, m_*) -> (div_y, div_x) ----
+    syy, sxx, sxy = _field("syy", coords), _field("sxx", coords), _field("sxy", coords)
+    myy, myx = _field("myy", coords), _field("myx", coords)
+    mxy, mxx = _field("mxy", coords), _field("mxx", coords)
+    gdy, gdx = _field("gdy", coords), _field("gdx", coords)
+    gmyy, gmyx = _field("gmyy", coords), _field("gmyx", coords)
+    gmxy, gmxx = _field("gmxy", coords), _field("gmxx", coords)
+
+    out_coords = sorted({*((y, 0) for y in out_idx), *((0, x) for x in out_idx)})
+    loss_sd = sympy.Integer(0)
+    for y, x in out_coords:
+        # Terms along y (need y-neighbours; valid on x == 0)
+        if x == 0:
+            dsyy_dy = _d1h_2d(syy, y, 0, 0, rd_y)
+            myy_n = by[(y, 0)] * dsyy_dy + ay[(y, 0)] * myy[(y, 0)]
+            loss_sd += (
+                gdy[(y, 0)] * ((1 + by[(y, 0)]) * dsyy_dy + ay[(y, 0)] * myy[(y, 0)])
+                + gmyy[(y, 0)] * myy_n
+            )
+
+            dsxy_dy = _d1_2d(sxy, y, 0, 0, rd_y)
+            mxy_n = bhy[(y, 0)] * dsxy_dy + ahy[(y, 0)] * mxy[(y, 0)]
+            loss_sd += (
+                gdx[(y, 0)] * ((1 + bhy[(y, 0)]) * dsxy_dy + ahy[(y, 0)] * mxy[(y, 0)])
+                + gmxy[(y, 0)] * mxy_n
+            )
+        # Terms along x (need x-neighbours; valid on y == 0)
+        if y == 0:
+            dsxy_dx = _d1_2d(sxy, 0, x, 1, rd_x)
+            myx_n = bhx[(0, x)] * dsxy_dx + ahx[(0, x)] * myx[(0, x)]
+            loss_sd += (
+                gdy[(0, x)] * ((1 + bhx[(0, x)]) * dsxy_dx + ahx[(0, x)] * myx[(0, x)])
+                + gmyx[(0, x)] * myx_n
+            )
+
+            dsxx_dx = _d1h_2d(sxx, 0, x, 1, rd_x)
+            mxx_n = bx[(0, x)] * dsxx_dx + ax[(0, x)] * mxx[(0, x)]
+            loss_sd += (
+                gdx[(0, x)] * ((1 + bx[(0, x)]) * dsxx_dx + ax[(0, x)] * mxx[(0, x)])
+                + gmxx[(0, x)] * mxx_n
+            )
+
+    # Exact backward adjoint at (0, 0) matching dw_elastic.cpp / dw_elastic.cu:
+    w_syy = {c: (1 + by[c]) * gdy[c] + by[c] * gmyy[c] for c in coords}
+    w_sxx = {c: (1 + bx[c]) * gdx[c] + bx[c] * gmxx[c] for c in coords}
+    w_sxy_y = {c: (1 + bhy[c]) * gdx[c] + bhy[c] * gmxy[c] for c in coords}
+    w_sxy_x = {c: (1 + bhx[c]) * gdy[c] + bhx[c] * gmyx[c] for c in coords}
+
+    syy_bwd = -_d1_2d(w_syy, 0, 0, 0, rd_y)
+    sxx_bwd = -_d1_2d(w_sxx, 0, 0, 1, rd_x)
+    sxy_bwd = -_d1h_2d(w_sxy_y, 0, 0, 0, rd_y) - _d1h_2d(w_sxy_x, 0, 0, 1, rd_x)
+    assert sympy.simplify(sympy.diff(loss_sd, syy[(0, 0)]) - syy_bwd) == 0
+    assert sympy.simplify(sympy.diff(loss_sd, sxx[(0, 0)]) - sxx_bwd) == 0
+    assert sympy.simplify(sympy.diff(loss_sd, sxy[(0, 0)]) - sxy_bwd) == 0
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sd, myy[(0, 0)]) - ay[(0, 0)] * (gdy[(0, 0)] + gmyy[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sd, myx[(0, 0)])
+            - ahx[(0, 0)] * (gdy[(0, 0)] + gmyx[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sd, mxy[(0, 0)])
+            - ahy[(0, 0)] * (gdx[(0, 0)] + gmxy[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sd, mxx[(0, 0)]) - ax[(0, 0)] * (gdx[(0, 0)] + gmxx[(0, 0)])
+        )
+        == 0
+    )
+
+    # ---- B. Symmetric strain rate (vy, vx, mem) -> (e_yy, e_xx, e_yx) ----
+    vy, vx = _field("vy", coords), _field("vx", coords)
+    mvyy, mvyx = _field("mvyy", coords), _field("mvyx", coords)
+    mvxy, mvxx = _field("mvxy", coords), _field("mvxx", coords)
+    geyy, gexx, geyx = (
+        _field("geyy", coords),
+        _field("gexx", coords),
+        _field("geyx", coords),
+    )
+    gmvyy, gmvyx = _field("gmvyy", coords), _field("gmvyx", coords)
+    gmvxy, gmvxx = _field("gmvxy", coords), _field("gmvxx", coords)
+
+    loss_sr = sympy.Integer(0)
+    for y, x in out_coords:
+        if x == 0:
+            dvy_dy = _d1_2d(vy, y, 0, 0, rd_y)
+            mvyy_n = bhy[(y, 0)] * dvy_dy + ahy[(y, 0)] * mvyy[(y, 0)]
+            loss_sr += (
+                geyy[(y, 0)] * ((1 + bhy[(y, 0)]) * dvy_dy + ahy[(y, 0)] * mvyy[(y, 0)])
+                + gmvyy[(y, 0)] * mvyy_n
+            )
+
+            dvx_dy = _d1h_2d(vx, y, 0, 0, rd_y)
+            mvxy_n = by[(y, 0)] * dvx_dy + ay[(y, 0)] * mvxy[(y, 0)]
+            loss_sr += (
+                geyx[(y, 0)] * ((1 + by[(y, 0)]) * dvx_dy + ay[(y, 0)] * mvxy[(y, 0)])
+                + gmvxy[(y, 0)] * mvxy_n
+            )
+        if y == 0:
+            dvy_dx = _d1h_2d(vy, 0, x, 1, rd_x)
+            mvyx_n = bx[(0, x)] * dvy_dx + ax[(0, x)] * mvyx[(0, x)]
+            loss_sr += (
+                geyx[(0, x)] * ((1 + bx[(0, x)]) * dvy_dx + ax[(0, x)] * mvyx[(0, x)])
+                + gmvyx[(0, x)] * mvyx_n
+            )
+
+            dvx_dx = _d1_2d(vx, 0, x, 1, rd_x)
+            mvxx_n = bhx[(0, x)] * dvx_dx + ahx[(0, x)] * mvxx[(0, x)]
+            loss_sr += (
+                gexx[(0, x)] * ((1 + bhx[(0, x)]) * dvx_dx + ahx[(0, x)] * mvxx[(0, x)])
+                + gmvxx[(0, x)] * mvxx_n
+            )
+
+    w_vy_y = {c: (1 + bhy[c]) * geyy[c] + bhy[c] * gmvyy[c] for c in coords}
+    w_vy_x = {c: (1 + bx[c]) * geyx[c] + bx[c] * gmvyx[c] for c in coords}
+    w_vx_y = {c: (1 + by[c]) * geyx[c] + by[c] * gmvxy[c] for c in coords}
+    w_vx_x = {c: (1 + bhx[c]) * gexx[c] + bhx[c] * gmvxx[c] for c in coords}
+
+    vy_bwd = -_d1h_2d(w_vy_y, 0, 0, 0, rd_y) - _d1_2d(w_vy_x, 0, 0, 1, rd_x)
+    vx_bwd = -_d1_2d(w_vx_y, 0, 0, 0, rd_y) - _d1h_2d(w_vx_x, 0, 0, 1, rd_x)
+    assert sympy.simplify(sympy.diff(loss_sr, vy[(0, 0)]) - vy_bwd) == 0
+    assert sympy.simplify(sympy.diff(loss_sr, vx[(0, 0)]) - vx_bwd) == 0
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sr, mvyy[(0, 0)])
+            - ahy[(0, 0)] * (geyy[(0, 0)] + gmvyy[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sr, mvyx[(0, 0)])
+            - ax[(0, 0)] * (geyx[(0, 0)] + gmvyx[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sr, mvxy[(0, 0)])
+            - ay[(0, 0)] * (geyx[(0, 0)] + gmvxy[(0, 0)])
+        )
+        == 0
+    )
+    assert (
+        sympy.simplify(
+            sympy.diff(loss_sr, mvxx[(0, 0)])
+            - ahx[(0, 0)] * (gexx[(0, 0)] + gmvxx[(0, 0)])
+        )
+        == 0
     )

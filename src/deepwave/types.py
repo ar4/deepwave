@@ -26,20 +26,14 @@ annotated ``Optional[torch.Tensor]``.
 """
 
 import contextlib
-
-# ``types`` and ``typing`` here are the standard library's, not this module:
-# Python 3's absolute imports mean a bare ``types`` never resolves to
-# ``deepwave.types``.
 import os
 from collections import abc
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
     ForwardRef,
     Literal,
-    Optional,
     Protocol,
     TypedDict,
     Union,
@@ -47,6 +41,8 @@ from typing import (
     get_args,
     runtime_checkable,
 )
+from typing import TypeAlias as _TypeAlias
+from typing import TypeVar as _TypeVar
 
 import torch
 
@@ -54,25 +50,69 @@ from deepwave import _pytree
 from deepwave._exceptions import (
     DeepwaveNotImplementedError as _DeepwaveNotImplementedError,
 )
-from deepwave._exceptions import (
-    DeepwaveRuntimeError as _DeepwaveRuntimeError,
-)
-from deepwave._exceptions import (
-    DeepwaveTypeError as _DeepwaveTypeError,
-)
-from deepwave._exceptions import (
-    DeepwaveValueError as _DeepwaveValueError,
-)
-from deepwave._exceptions import (
-    warn_deprecated_name as _warn_deprecated_name,
-)
+from deepwave._exceptions import DeepwaveRuntimeError as _DeepwaveRuntimeError
+from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
+from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
+from deepwave._exceptions import warn_deprecated_name as _warn_deprecated_name
 
 if TYPE_CHECKING:  # pragma: no cover -- import-cycle-free typing only
-    from types import EllipsisType
+    from types import EllipsisType as _EllipsisType
 
     from deepwave._engine import AuxiliaryState
     from deepwave._location_interpolation import Hicks
     from deepwave._storage import Storage
+
+_KT = _TypeVar("_KT")
+_VT = _TypeVar("_VT")
+
+
+class _ReadOnlyMapping(abc.Mapping[_KT, _VT]):
+    """Picklable read-only mapping view (replaces unpicklable MappingProxyType)."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: dict[_KT, _VT]) -> None:
+        self._data: dict[_KT, _VT] = data
+
+    def __getitem__(self, key: _KT) -> _VT:
+        return self._data[key]
+
+    def __iter__(self) -> abc.Iterator[_KT]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def copy(self) -> dict[_KT, _VT]:
+        return self._data.copy()
+
+    def __or__(self, other: Any) -> Any:
+        if isinstance(other, _ReadOnlyMapping):
+            return self._data | other._data
+        if isinstance(other, dict):
+            return self._data | other
+        return NotImplemented
+
+    def __ror__(self, other: Any) -> Any:
+        if isinstance(other, dict):
+            return other | self._data
+        return NotImplemented
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _ReadOnlyMapping):
+            return self._data == other._data
+        if isinstance(other, abc.Mapping):
+            return self._data == dict(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"mappingproxy({self._data!r})"
+
+    def __reduce__(
+        self,
+    ) -> tuple[type["_ReadOnlyMapping[_KT, _VT]"], tuple[dict[_KT, _VT]]]:
+        return (_ReadOnlyMapping, (self._data,))
+
 
 __all__ = [
     "ON_NODE_TOLERANCE",
@@ -100,166 +140,91 @@ __all__ = [
 
 
 def _resolve_forward_refs_in(alias: Any, module: str) -> None:
-    """Names the module each of ``alias``'s forward references belongs to.
-
-    The names in a string annotation are looked up, by default, in the
-    globals of the module whose signature is being inspected -- not in the
-    module where the alias was written. An alias defined here in terms of a
-    name this module only imports under ``TYPE_CHECKING`` therefore has
-    nothing to resolve against at run time, and
-    :func:`typing.get_type_hints` on any function annotated with it raises
-    ``NameError``. Recording the defining module on the reference itself
-    makes it resolve there instead, which needs no import and so keeps this
-    module a leaf.
-
-    ``__forward_module__`` is a typing implementation detail, so this is
-    written to be inert rather than fatal on an interpreter that does not
-    have it: the annotations then behave exactly as they did before, which
-    is a missing convenience and not a new failure.
-    """
     for arg in get_args(alias):
         if (
             isinstance(arg, ForwardRef)
             and getattr(arg, "__forward_module__", 1) is None
         ):
-            with contextlib.suppress(AttributeError):  # older typing
+            with contextlib.suppress(AttributeError):
                 arg.__forward_module__ = module
 
 
-#: Anything that can be given as a source or receiver location argument: a
-#: ``torch.Tensor`` of cell indices with shape ``[shot, point, ndim]``, or a
-#: :class:`deepwave.Hicks` object wrapping off-grid coordinates.
+#: Source/receiver locations (``[shot, point, ndim]`` Tensor or :class:`Hicks`).
 #:
 #: Stability: stable (see :doc:`/stability`).
 LocationsLike = Union[torch.Tensor, "Hicks"]
 _resolve_forward_refs_in(LocationsLike, "deepwave._location_interpolation")
 
-#: One entry of a ``sources=`` mapping: the amplitudes and locations of that
-#: channel's sources, optionally followed by a boolean ``[shot, point]``
-#: activity mask (``True`` = active).
+#: Entry of a ``sources=`` mapping: ``(amplitudes, locations[, mask])``.
 #:
 #: Stability: stable (see :doc:`/stability`).
-SourceSpec = Union[
-    "tuple[torch.Tensor, LocationsLike]",
-    "tuple[torch.Tensor, LocationsLike, Optional[torch.Tensor]]",
-]
+SourceSpec: _TypeAlias = (
+    tuple[torch.Tensor, LocationsLike]
+    | tuple[torch.Tensor, LocationsLike, torch.Tensor | None]
+)
 
-#: One entry of a ``receivers=`` or ``bg_receivers=`` mapping: that channel's
-#: receiver locations, either bare or paired with a boolean ``[shot, point]``
-#: activity mask (``True`` = active).
+#: ``receivers=`` / ``bg_receivers=`` entry: ``locations`` or ``(locations, mask)``.
 #:
 #: Stability: stable (see :doc:`/stability`).
-ReceiverSpec = Union[
-    "LocationsLike",
-    "tuple[LocationsLike, Optional[torch.Tensor]]",
-]
+ReceiverSpec: _TypeAlias = LocationsLike | tuple[LocationsLike, torch.Tensor | None]
 
-# The aliases below name closed sets of values that a runtime check already
-# enforces. Each one records, in a comment, the check it mirrors, and
-# ``tests/test_types.py::test_literal_aliases_match_their_runtime_validators``
-# asserts the two agree -- so widening a validator without widening the alias
-# (or the reverse) fails a test rather than silently mis-typing the API.
-#
-# ``boundary`` entries are deliberately **not** in this list: they stay
-# ``str`` with runtime validation, because a ``Literal`` there would make
-# adding a boundary condition a typing break for every user who annotated a
-# variable. See :doc:`/stability`.
-
-#: The values ``storage_mode`` accepts. Mirrors
-#: ``deepwave._engine._ALL_STORAGE_MODES``.
-#:
-#: Not to be confused with the private ``deepwave._storage.StorageMode``, an
-#: ``IntEnum`` of the backend's internal storage codes. This alias is the
-#: public *string* spelling; the enum is never re-exported.
+#: Allowed ``storage_mode`` string values.
 #:
 #: Stability: stable (see :doc:`/stability`).
-StorageMode = Literal["device", "cpu", "disk", "none"]
+StorageMode: _TypeAlias = Literal["device", "cpu", "disk", "none"]
 
-#: What ``storage_path`` accepts: a string, or any ``os.PathLike`` such as a
-#: :class:`pathlib.Path`. ``None`` (the default everywhere) means the system
-#: temporary directory, resolved when the call is made.
+#: Allowed ``storage_path`` types (``str`` or ``os.PathLike[str]``).
 #:
 #: Stability: stable (see :doc:`/stability`).
-StoragePath = Union[str, os.PathLike[str]]
+StoragePath: _TypeAlias = str | os.PathLike[str]
 
-#: What ``storage`` accepts: a :data:`StorageMode` string, or a
-#: :class:`deepwave.Storage` carrying the whole policy at once.
+#: Combined ``storage`` policy (mode string or :class:`deepwave.Storage`).
 #:
-#: Stability: provisional (see :doc:`/stability`), because
-#: :class:`deepwave.Storage` is.
-StorageLike = Optional[Union[str, "Storage"]]
+#: Stability: stable (see :doc:`/stability`).
+StorageLike: _TypeAlias = Union[str, "Storage", None]
 _resolve_forward_refs_in(StorageLike, "deepwave._storage")
 
-#: Which part of a wavefield, model or gradient a :class:`CallbackState`
-#: accessor returns. A propagator works on a domain that is the region of the
-#: model the run uses, surrounded by the absorbing layer (``pml_width`` cells
-#: per face), surrounded in turn by the finite-difference halo the stencil
-#: needs. The three values name the three nestings of that domain:
-#:
-#: - ``"full"``: everything, halo and absorbing layer included. Indices are
-#:   the propagator's own, so cell ``(0, 0)`` is the outermost halo cell.
-#: - ``"pml"``: the halo removed, the absorbing layer kept. Cell ``(0, 0)``
-#:   is the outermost cell of the absorbing layer.
-#: - ``"inner"`` (the default): the halo and the absorbing layer both
-#:   removed, leaving exactly the region of the model the run used. Cell
-#:   ``(0, 0)`` is the model cell at :attr:`RunInfo.origin`, so these indices
-#:   are the ones a caller's own model arrays use.
+#: Spatial view for :class:`CallbackState` (``"full"``, ``"pml"``, ``"inner"``).
 #:
 #: Stability: stable (see :doc:`/stability`).
 WavefieldView = Literal["full", "pml", "inner"]
 
-#: Which wavefield a ``backward_callback`` is asking for. Mirrors the
-#: ``role`` check in :meth:`CallbackState.get_wavefield`.
+#: Wavefield role requested from :meth:`CallbackState.get_wavefield`.
 #:
 #: Stability: stable (see :doc:`/stability`).
 CallbackRole = Literal["adjoint", "forward"]
 
-#: Whether a :class:`CallbackState` accessor returns a tensor you intend to
-#: write through (``"write"``) or only to read (``"read"``, a detached view).
+#: Access mode for :class:`CallbackState` accessors (``"read"`` or ``"write"``).
 #:
 #: Stability: stable (see :doc:`/stability`).
 CallbackMode = Literal["read", "write"]
 
-#: Which of :class:`CallbackState`'s three name spaces
-#: :meth:`CallbackState.writable` is being asked about. The same string can
-#: name both a model and its gradient (``"v"`` is both), so the question is
-#: only well posed once the space is named.
+#: Namespace queried by :meth:`CallbackState.writable`.
 #:
 #: Stability: stable (see :doc:`/stability`).
 CallbackKind = Literal["wavefield", "model", "gradient"]
 
-#: Which pass a callback is being called from. The value of
-#: :attr:`CallbackState.direction`.
+#: Pass direction reported on :attr:`CallbackState.direction`.
 #:
 #: Stability: stable (see :doc:`/stability`).
 CallbackDirection = Literal["forward", "backward"]
 
-#: The values ``location_interpolation`` accepts. Mirrors
-#: ``deepwave._location_interpolation._LOCATION_INTERPOLATION_MODES``.
+#: Allowed ``location_interpolation`` modes.
 #:
 #: Stability: stable (see :doc:`/stability`).
 LocationInterp = Literal["auto", "hicks", "none"]
 
-#: The values a misfit function's ``reduction`` accepts. The runtime tuple
-#: ``deepwave.misfits._REDUCTIONS`` is derived from this alias.
+#: Allowed misfit ``reduction`` values.
 #:
 #: Stability: stable (see :doc:`/stability`).
 Reduction = Literal["mean", "sum", "none"]
 
-#: The spatial finite-difference orders the propagators implement. Mirrors
-#: the ``accuracy`` validation in ``deepwave._common.check_inputs`` and the
-#: critical-Courant-number tables.
-#:
-#: Annotation-only: passing a computed ``int`` still works at run time, but
-#: ``mypy`` will reject it. Silence that with ``typing.cast``, e.g.
-#: ``accuracy=cast(deepwave.Accuracy, order)``.
+#: Spatial finite-difference accuracy orders.
 #:
 #: Stability: stable (see :doc:`/stability`).
 Accuracy = Literal[2, 4, 6, 8]
 
-#: What ``initial_state`` accepts: a previous call's
-#: :class:`PropagatorOutput`, or a mapping of physical field names to tensors
-#: and ``"auxiliary_state"`` to an :class:`AuxiliaryState` bundle.
+#: Allowed ``initial_state`` values (:class:`PropagatorOutput` or state mapping).
 #:
 #: Stability: stable (see :doc:`/stability`).
 _StateValue = Union[torch.Tensor, "AuxiliaryState"]
@@ -267,36 +232,11 @@ _resolve_forward_refs_in(_StateValue, "deepwave._engine")
 InitialState = Union["PropagatorOutput", abc.Mapping[str, _StateValue]]
 _resolve_forward_refs_in(InitialState, "deepwave.types")
 
-#: How close to a grid node a coordinate must be, **in cells**, for Deepwave
-#: to treat it as being *on* that node.
-#:
-#: This one number decides three things:
-#:
-#: * ``location_interpolation="auto"`` builds a :class:`deepwave.Hicks`
-#:   interpolator only if some coordinate is further than this from its
-#:   component's node (but see that argument's documentation for the
-#:   ``requires_grad`` exception, which always interpolates);
-#: * ``location_interpolation="none"`` rejects a locations Tensor that has
-#:   any coordinate further than this off-node;
-#: * :func:`deepwave.to_cells` with ``snap=True`` cleans up floating-point
-#:   error out to this distance.
-#:
-#: It is the single source for all three: ``Hicks``' default ``eps`` is this
-#: value, and so is the propagators' internal node test. Changing it changes
-#: which calls are interpolated, and therefore changes numbers.
+#: Cell-distance threshold for treating floating-point coordinates as on-node.
 #:
 #: Stability: stable (see :doc:`/stability`).
 ON_NODE_TOLERANCE = 1e-5
 
-
-#: Callback wavefield/model/gradient names that shipped in ``v0.0.27`` and
-#: have since been renamed, mapped to their current names. Looking one up
-#: through :class:`CallbackState` still works, with a
-#: :class:`deepwave.DeepwaveFutureWarning`;
-#: these aliases are removed in 0.4.0.
-#: ``scalar_born``'s scattering potential was ``scatter``; it is now ``dv``,
-#: matching the propagator's own parameter and every other Born propagator's
-#: perturbation naming.
 _DEPRECATED_CALLBACK_NAMES = {"scatter": "dv"}
 
 
@@ -378,11 +318,11 @@ class CallbackState:
         gradients: dict[str, torch.Tensor],
         fd_pad: list[int],
         pml_width: list[int],
-        forward_wavefields: Optional[dict[str, torch.Tensor]] = None,
+        forward_wavefields: dict[str, torch.Tensor] | None = None,
         *,
         direction: CallbackDirection,
         n_steps: int,
-        internal_dt: Optional[float] = None,
+        internal_dt: float | None = None,
     ) -> None:
         """Initialise the state.
 
@@ -417,40 +357,56 @@ class CallbackState:
         self._pml_width = pml_width
         self._forward_wavefields = forward_wavefields
         self._forward_mutation_allowed = True
-        self._ndim = next(iter(models.values())).ndim - 1
+        if fd_pad:
+            self._ndim = len(fd_pad) // 2
+        elif models:
+            self._ndim = next(iter(models.values())).ndim - 1
+        elif wavefields:
+            self._ndim = next(iter(wavefields.values())).ndim - 1
+        else:
+            raise _DeepwaveValueError(
+                "CallbackState requires non-empty fd_pad, models, or wavefields "
+                "to determine spatial dimensionality."
+            )
 
     @property
     def has_forward_wavefield(self) -> bool:
         """Whether ``get_wavefield(..., role="forward")`` will work here.
 
         The branch-on-able form of the :exc:`NotImplementedError`
-        :meth:`get_wavefield` raises for ``role="forward"``: ``True`` exactly
-        when the backend supplied the reconstructed forward wavefield for
-        this callback. Lets one callback be written that computes an imaging
-        condition where the forward field is available and falls back to
-        inspecting the adjoint field where it is not, without a
-        ``try``/``except``.
+        :meth:`get_wavefield` raises for ``role="forward"``: ``True`` inside a
+        ``forward_callback`` (where the primary wavefield *is* the forward
+        wavefield) and inside a ``backward_callback`` whenever the backend
+        supplied the reconstructed forward wavefield. Lets one callback be
+        written that computes an imaging condition where the forward field is
+        available and falls back to inspecting the adjoint field where it is
+        not, without a ``try``/``except``.
         """
-        return self._forward_wavefields is not None
+        return self.direction == "forward" or self._forward_wavefields is not None
 
     @property
     def available_roles(self) -> tuple[str, ...]:
         """The ``role`` values :meth:`get_wavefield` will accept here.
 
-        ``("adjoint",)``, or ``("adjoint", "forward")`` when the backend
-        supplied the forward wavefield. ``None``, which means the same as
-        ``"adjoint"``, is not listed: it is not a distinct capability to
-        branch on.
+        ``("forward",)`` inside a ``forward_callback``; ``("adjoint",)`` or
+        ``("adjoint", "forward")`` inside a ``backward_callback`` depending on
+        whether the backend supplied the reconstructed forward wavefield.
+        ``None``, which selects the callback's primary wavefield, is not listed:
+        it is not a distinct capability to branch on.
         """
-        if self._forward_wavefields is not None:
-            return ("adjoint", "forward")
-        return ("adjoint",)
+        if self.direction == "forward":
+            return ("forward",)
+        return (
+            ("adjoint", "forward")
+            if self._forward_wavefields is not None
+            else ("adjoint",)
+        )
 
     def get_wavefield(
         self,
         name: str,
         view: WavefieldView = "inner",
-        role: Optional[CallbackRole] = None,
+        role: CallbackRole | None = None,
         mode: CallbackMode = "write",
     ) -> torch.Tensor:
         """Get a wavefield.
@@ -462,11 +418,14 @@ class CallbackState:
                 'pml' (the model region plus the PML), or
                 'full' (the entire wavefield, including finite
                 difference padding).
-            role: Which wavefield to return, when both are available inside a
-                ``backward_callback``. ``None`` (default) or ``"adjoint"``
-                returns the primary wavefield of the callback (the forward
-                field in a forward callback, the adjoint field in a backward
-                callback). ``"forward"`` returns the reconstructed
+            role: Which wavefield to return. ``None`` (default) returns the
+                primary wavefield of the callback (the forward field in a
+                ``forward_callback``, the adjoint field in a
+                ``backward_callback``). In a ``forward_callback``,
+                ``role="forward"`` returns that forward wavefield and
+                ``role="adjoint"`` raises :exc:`deepwave.DeepwaveValueError`.
+                In a ``backward_callback``, ``role="adjoint"`` returns the
+                adjoint field and ``role="forward"`` returns the reconstructed
                 *forward* wavefield time-coincident with the adjoint field,
                 for building custom imaging conditions; it is available only
                 when the backend supplied forward wavefields, which
@@ -498,39 +457,11 @@ class CallbackState:
             The specified part of the wavefield.
 
         Raises:
-            NotImplementedError: If ``role="forward"`` is asked for where the
-                backend did not supply the forward wavefield.
+            NotImplementedError: If ``role="forward"`` is asked for in a
+                ``backward_callback`` where the backend did not supply the
+                forward wavefield.
         """
-        if role == "forward":
-            if self._forward_wavefields is None:
-                raise _DeepwaveNotImplementedError(
-                    'get_wavefield(role="forward") requires the forward '
-                    "wavefield to be retained. Pass "
-                    "backward_callback_needs_forward_wavefield=True to the "
-                    "propagator (deepwave.scalar(...), say) to retain it. "
-                    "All nine accept that argument, but only a propagator "
-                    "whose spec reports has_forward_wavefield implements "
-                    'it: deepwave.spec("<propagator>").has_forward_wavefield '
-                    "says which, and passing True to one of the others "
-                    "raises there rather than here. It is provided by "
-                    "scalar's backend=\"eager\" backend and by scalar's "
-                    "default compiled C/CUDA backend, in both cases only "
-                    "with that argument. Record the forward field with a "
-                    "forward_callback instead."
-                )
-            return self._mode(
-                self._get_view(
-                    self._lookup(self._forward_wavefields, name, "forward wavefield"),
-                    view,
-                ),
-                mode,
-            )
-        if role not in (None, "adjoint"):
-            # ``role="backward"`` existed only on the development branch, as a
-            # synonym for ``"adjoint"``; no release ever accepted it, so it is
-            # named here as the wrong spelling rather than deprecated. Compared
-            # through an ``object`` binding because the annotation no longer
-            # admits it, while a run-time caller can still pass it.
+        if role not in (None, "adjoint", "forward"):
             given: object = role
             extra = (
                 ' Use role="adjoint", which is what "backward" meant.'
@@ -540,16 +471,42 @@ class CallbackState:
             raise _DeepwaveValueError(
                 f'role must be None, "adjoint", or "forward", got {role!r}.{extra}'
             )
+        if self.direction == "forward":
+            if role == "adjoint":
+                raise _DeepwaveValueError(
+                    'role="adjoint" is not available inside a forward_callback; '
+                    'use role="forward" or role=None.'
+                )
+            return self._mode(
+                self._get_view(self._lookup(self._wavefields, name, "wavefield"), view),
+                mode,
+            )
+        if role == "forward":
+            if self._forward_wavefields is None:
+                raise _DeepwaveNotImplementedError(
+                    'get_wavefield(role="forward") requires the forward '
+                    "wavefield to be retained. Pass "
+                    "backward_callback_needs_forward_wavefield=True to "
+                    "deepwave.scalar(...) to retain it; check "
+                    'deepwave.spec("<propagator>").has_forward_wavefield to '
+                    "query support. On other propagators, use "
+                    'backend="eager" or record the forward field with a '
+                    "forward_callback instead."
+                )
+            return self._mode(
+                self._get_view(
+                    self._lookup(self._forward_wavefields, name, "forward wavefield"),
+                    view,
+                ),
+                mode,
+            )
         return self._mode(
             self._get_view(self._lookup(self._wavefields, name, "wavefield"), view),
             mode,
         )
 
     def get_model(
-        self,
-        name: str,
-        view: WavefieldView = "inner",
-        mode: CallbackMode = "write",
+        self, name: str, view: WavefieldView = "inner", mode: CallbackMode = "write"
     ) -> torch.Tensor:
         """Get a model.
 
@@ -580,10 +537,7 @@ class CallbackState:
         )
 
     def get_gradient(
-        self,
-        name: str,
-        view: WavefieldView = "inner",
-        mode: CallbackMode = "write",
+        self, name: str, view: WavefieldView = "inner", mode: CallbackMode = "write"
     ) -> torch.Tensor:
         """Get a gradient.
 
@@ -616,10 +570,7 @@ class CallbackState:
         )
 
     def set_wavefield(
-        self,
-        name: str,
-        tensor: torch.Tensor,
-        view: WavefieldView = "inner",
+        self, name: str, tensor: torch.Tensor, view: WavefieldView = "inner"
     ) -> None:
         """Write into a wavefield of the running simulation.
 
@@ -649,6 +600,11 @@ class CallbackState:
             KeyError: If ``name`` is not a wavefield of this callback, listing
                 the names that are.
         """
+        if not isinstance(tensor, torch.Tensor):
+            raise _DeepwaveTypeError(
+                f"set_wavefield({name!r}, ...) expects a torch.Tensor, got "
+                f"{type(tensor).__name__}."
+            )
         target = self._get_view(self._lookup(self._wavefields, name, "wavefield"), view)
         if not self._forward_mutation_allowed:
             raise _DeepwaveRuntimeError(
@@ -683,7 +639,7 @@ class CallbackState:
         """Whether writing to ``name`` is supported in this callback.
 
         The branch-on-able form of the class docstring's three promises, so
-        one callback can be written against all nine propagators and both
+        one callback can be written against all ten propagators and both
         passes without a ``try``/``except`` around every write. It reports
         whether a write is *supported*, not merely whether one would happen
         to land somewhere today.
@@ -706,8 +662,8 @@ class CallbackState:
             (there is nothing behind such a name to write into). An unknown
             name returns ``False`` rather than raising -- this is a query.
 
-            A deprecated name that the accessors still resolve (the
-            ``DEPRECATED_CALLBACK_NAMES`` aliases) answers for the name it
+            A deprecated alias that the accessors still resolve (such as
+            ``"scatter"`` for ``"dv"``) answers for the name it
             resolves to, so this agrees with the accessor it predicts. Being
             a query, it does not warn about the alias; the accessor does.
 
@@ -728,21 +684,15 @@ class CallbackState:
 
     @staticmethod
     def _present(mapping: dict[str, torch.Tensor], name: str) -> bool:
-        """Whether :meth:`_lookup` would find ``name``, without warning.
-
-        The silent half of :meth:`_lookup`'s name resolution, for
-        :meth:`writable`: a query must answer for the same name set the
-        accessor accepts, deprecated aliases included, but must not emit the
-        deprecation warning for merely being asked.
-        """
         if name in mapping:
-            return True
+            return mapping[name].numel() > 0
         current = _DEPRECATED_CALLBACK_NAMES.get(name)
-        return current is not None and current in mapping
+        return (
+            current is not None and current in mapping and mapping[current].numel() > 0
+        )
 
     @staticmethod
     def _mode(x: torch.Tensor, mode: CallbackMode) -> torch.Tensor:
-        """Applies ``mode`` to an already-sliced accessor result."""
         if mode == "write":
             return x
         if mode == "read":
@@ -751,20 +701,6 @@ class CallbackState:
 
     @staticmethod
     def _lookup(mapping: dict[str, torch.Tensor], name: str, kind: str) -> torch.Tensor:
-        """Looks ``name`` up in ``mapping``, raising a KeyError listing what exists.
-
-        Shared by :meth:`get_wavefield` (both its ``role="forward"`` and
-        primary-wavefield lookups), :meth:`get_model`, and :meth:`get_gradient`:
-        callback names (``K``, ``Bz``, ``m1``, ``mu_zy``, ...) are internal and
-        unguessable, so a bare ``KeyError`` on a typo leaves a user with no way
-        to find the right name; listing what is actually present does.
-
-        A name in ``DEPRECATED_CALLBACK_NAMES`` resolves to its current
-        name (with a :class:`deepwave.DeepwaveFutureWarning`) when that
-        current name is present, so callbacks written against a released name
-        keep working. Those aliases are deprecated as of 0.1.0 and are
-        removed in 0.4.0 (see the stability policy documentation page).
-        """
         if name not in mapping:
             current = _DEPRECATED_CALLBACK_NAMES.get(name)
             if current is not None and current in mapping:
@@ -778,34 +714,48 @@ class CallbackState:
         return mapping[name]
 
     def _get_view(self, x: torch.Tensor, view: WavefieldView) -> torch.Tensor:
-        if view == "full":
+        if view == "full" or x.ndim < self._ndim:
             return x
         if view == "pml":
-            idx: tuple[Union[EllipsisType, slice], ...] = (
+            if len(self._fd_pad) != 2 * self._ndim:
+                raise _DeepwaveValueError(
+                    f"CallbackState fd_pad length ({len(self._fd_pad)}) must be "
+                    f"2 * ndim ({2 * self._ndim}) for view='pml'."
+                )
+            idx: tuple[_EllipsisType | slice, ...] = (
                 ...,
                 *(
                     slice(
-                        self._fd_pad[dim * 2],
-                        x.shape[-self._ndim + dim] - self._fd_pad[dim * 2 + 1],
+                        self._fd_pad[d * 2],
+                        x.shape[-self._ndim + d] - self._fd_pad[d * 2 + 1],
                     )
-                    for dim in range(self._ndim)
+                    for d in range(self._ndim)
                 ),
             )
             return x[idx]
         if view == "inner":
-            idx_inner: tuple[Union[EllipsisType, slice], ...] = (
+            if (
+                len(self._fd_pad) != 2 * self._ndim
+                or len(self._pml_width) != 2 * self._ndim
+            ):
+                raise _DeepwaveValueError(
+                    f"CallbackState fd_pad ({len(self._fd_pad)}) and pml_width "
+                    f"({len(self._pml_width)}) must each have length "
+                    f"2 * ndim ({2 * self._ndim}) for view='inner'."
+                )
+            idx_in: tuple[_EllipsisType | slice, ...] = (
                 ...,
                 *(
                     slice(
-                        self._fd_pad[dim * 2] + self._pml_width[dim * 2],
-                        x.shape[-self._ndim + dim]
-                        - self._fd_pad[dim * 2 + 1]
-                        - self._pml_width[dim * 2 + 1],
+                        self._fd_pad[d * 2] + self._pml_width[d * 2],
+                        x.shape[-self._ndim + d]
+                        - self._fd_pad[d * 2 + 1]
+                        - self._pml_width[d * 2 + 1],
                     )
-                    for dim in range(self._ndim)
+                    for d in range(self._ndim)
                 ),
             )
-            return x[idx_inner]
+            return x[idx_in]
         raise _DeepwaveValueError(
             f"view must be 'full', 'pml', or 'inner', but got {view}"
         )
@@ -842,7 +792,7 @@ class Callback(Protocol):
     """
 
     def __call__(self, state: CallbackState, /) -> None:
-        """Receives the live state for one time step."""
+        """Receive the live state for one time step."""
         ...
 
 
@@ -850,7 +800,28 @@ Callback.__module__ = "deepwave"
 
 
 class MemoryEstimate(TypedDict):
-    """The dict returned by :func:`estimate_memory`."""
+    """Lower-bound memory footprint returned by :func:`deepwave.estimate_memory`.
+
+    This is a :class:`~typing.TypedDict` (plain ``dict`` at runtime), so
+    entries are accessed by string key (for example
+    ``est["total_bytes_lower_bound"]``), not as attributes.
+
+    Attributes:
+        padded_model_shape: Spatial shape of the padded simulation domain
+            (survey region plus PML and finite-difference halo).
+        padded_model_elements: Product of ``padded_model_shape``.
+        n_threads: Number of OpenMP threads accounted for on CPU (``1`` on
+            CUDA).
+        forward_wavefields_bytes: Live forward wavefield state (including
+            compact per-axis C-PML slabs where applicable).
+        backward_storage_bytes: Wavefield history retained for model-gradient
+            backpropagation plus per-step staging buffers.
+        gradient_scratch_bytes: Per-thread/device scratch buffers used during
+            model-gradient accumulation.
+        auxiliary_state_bytes: Boundary states held alive between checkpoint
+            segments when ``n_segments`` is given (``0`` otherwise).
+        total_bytes_lower_bound: Sum of the byte components above.
+    """
 
     padded_model_shape: tuple[int, ...]
     padded_model_elements: int
@@ -890,8 +861,10 @@ class RunInfo:
         boundary: The per-face boundary condition, length ``2 * ndim``, in
             the face order ``(begin dim 0, end dim 0, begin dim 1, ...)``,
             spelled as the ``boundary=`` argument spells them (``"pml"``,
-            ``"free"``, ``"rigid"``, ``"periodic"``). Resolved, including the
-            faces a zero ``pml_width`` turned into something else.
+            ``"free"``, ``"rigid"``, ``"periodic"``). Resolved (``None`` or a
+            single string is expanded to length ``2 * ndim``); a face whose
+            ``pml_width`` is zero without an explicit ``boundary=`` stays
+            ``"pml"`` here (it reflects implicitly rather than absorbing).
         mpml_fraction: The multiaxial-PML cross-damping fraction used (see
             :func:`deepwave.elastic`). 0.0 on a standard C-PML run.
         surface_method: How the free surface implied by elastic vacuum cells
@@ -991,15 +964,10 @@ class RunInfo:
         backward_backend: The backend that would run the backward pass, in
             the same vocabulary. It is reported separately because a
             propagator is permitted to pair a compiled forward with an
-            adjoint that runs on a different backend, but **no configuration
-            reachable today does**: on every propagator and every backend it
-            is currently equal to :attr:`backend`. (The one near-miss is
-            :func:`deepwave.elastic_born` under M-PML, whose adjoint would
-            use an eager-recompute bridge -- but its compiled forward raises
-            for ``mpml_fraction > 0`` before any :class:`RunInfo` is built.) Compare
-            the two rather than assuming they agree; do not rely on their
-            being equal. The empty string if the propagator did not record
-            it.
+            adjoint that runs on a different backend, though currently it
+            matches :attr:`backend` on every propagator and configuration.
+            Compare the two rather than assuming they agree. The empty
+            string if the propagator did not record it.
         storage: The fully resolved storage policy, as a
             :class:`deepwave.Storage`. ``path`` is the directory that was
             actually chosen (``mode="disk"`` only), so a run that fell back to
@@ -1009,10 +977,11 @@ class RunInfo:
             compute device is already the CPU -- otherwise invisible. ``None``
             if the propagator did not record it.
         lossy_compression_used: Whether the wavefield history was actually
-            stored with lossy compression. Resolved, not requested: it is
-            ``False`` whenever no history was kept at all (``mode="none"``),
-            even if compression was asked for, matching what the storage layer
-            does.
+            stored with 8-bit lossy block compression. Resolved, not
+            requested: it is ``False`` whenever no history was kept at all
+            (``mode="none"``), even if compression was asked for, matching
+            what the storage layer does. Half-precision ``bfloat16`` storage
+            is reported separately on ``storage.dtype``.
 
     """
 
@@ -1030,23 +999,23 @@ class RunInfo:
     boundary: tuple[str, ...] = ()
     mpml_fraction: float = 0.0
     surface_method: str = ""
-    q_freq: Optional[float] = None
+    q_freq: float | None = None
     q_n_mechanisms: int = 1
-    q_band: Optional[tuple[float, float]] = None
-    max_vel: Optional[float] = None
+    q_band: tuple[float, float] | None = None
+    max_vel: float | None = None
     ndim: int = 0
-    dtype: Optional[torch.dtype] = None
-    device: Optional[torch.device] = None
+    dtype: torch.dtype | None = None
+    device: torch.device | None = None
     model_batched: tuple[bool, ...] = ()
     wavefield_names: tuple[str, ...] = ()
     receiver_names: tuple[str, ...] = ()
     location_interpolation_used: str = ""
     backend: str = ""
     backward_backend: str = ""
-    storage: Optional["Storage"] = None
+    storage: Union["Storage", None] = None
     lossy_compression_used: bool = False
     model_gradient_sampling_interval: int = 1
-    model_gradient_stride: Optional[int] = None
+    model_gradient_stride: int | None = None
 
     def __getattr__(self, name: str) -> Any:
         """Raises ``AttributeError``, naming ``internal_dt`` for ``dt_internal``.
@@ -1068,11 +1037,6 @@ class RunInfo:
 
 RunInfo.__module__ = "deepwave"
 
-
-#: The three receiver-output field prefixes, longest first. Used to split a
-#: propagator's output names into the channel-keyed views
-#: :attr:`PropagatorOutput.receivers` and
-#: :attr:`PropagatorOutput.bg_receivers`.
 _RECEIVER_PREFIXES: tuple[str, ...] = (
     "bg_receiver_amplitudes",
     "sc_receiver_amplitudes",
@@ -1080,7 +1044,171 @@ _RECEIVER_PREFIXES: tuple[str, ...] = (
 )
 
 
-class PropagatorOutput(tuple[Any, ...]):
+class _PropagatorOutputMixin:
+    """Shared mapping/view methods for ``PropagatorOutput`` and its compiled twin."""
+
+    __slots__ = ()
+    _names: tuple[str, ...]
+    _values: tuple[Any, ...]
+    info: RunInfo
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Field names in return order."""
+        return self._names
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._values[index]
+
+    def __iter__(self) -> abc.Iterator[Any]:
+        return iter(self._values)
+
+    @property
+    def auxiliary_state(self) -> "AuxiliaryState":
+        """Opaque absorbing-boundary and attenuation state of this run."""
+        try:
+            index = self._names.index("auxiliary_state")
+        except ValueError:
+            raise AttributeError(
+                f"{type(self).__name__!r} has no field 'auxiliary_state'; "
+                f"available fields: {', '.join(self._names)}"
+            ) from None
+        return cast("AuxiliaryState", self._values[index])
+
+    def _receiver_view(self, prefix: str) -> dict[str, torch.Tensor]:
+        view: dict[str, torch.Tensor] = {}
+        for name, value in zip(self._names, self._values, strict=True):
+            if name.startswith(prefix):
+                view[name[len(prefix) :].lstrip("_") or "u"] = cast(
+                    "torch.Tensor", value
+                )
+        return view
+
+    def _receiver_prefix(self) -> str:
+        return (
+            "sc_receiver_amplitudes"
+            if any(n.startswith("sc_receiver_amplitudes") for n in self._names)
+            else "receiver_amplitudes"
+        )
+
+    def _build_final_state(self) -> dict[str, _StateValue]:
+        state_names = self.info.wavefield_names
+        if not state_names:
+            raise _DeepwaveRuntimeError(
+                "final_state is unavailable on this output: the propagator did "
+                "not record its public state field names in RunInfo.wavefield_names."
+            )
+        vals = self.as_dict()
+        return {n: vals[n] for n in state_names}
+
+    def _build_bg_receivers(self) -> dict[str, torch.Tensor]:
+        view = self._receiver_view("bg_receiver_amplitudes")
+        if not view:
+            raise AttributeError(
+                "'PropagatorOutput' has no field 'bg_receivers'; available "
+                f"fields: {', '.join(self._names)}"
+            )
+        return view
+
+    def _detached_values(self) -> list[Any]:
+        return [v.detach() if hasattr(v, "detach") else v for v in self._values]
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return an ordered dict of field name to value."""
+        return dict(zip(self._names, self._values, strict=True))
+
+    def _asdict(self) -> dict[str, Any]:
+        """Namedtuple-shaped alias of :meth:`as_dict`."""
+        return self.as_dict()
+
+    def __repr__(self) -> str:
+        items = ", ".join(
+            f"{n}={tuple(v.shape)}" if isinstance(v, torch.Tensor) else f"{n}={v!r}"
+            for n, v in zip(self._names, self._values, strict=True)
+        )
+        cls_name = (
+            "PropagatorOutput"
+            if isinstance(self, _CompiledPropagatorOutput)
+            else type(self).__name__
+        )
+        return f"{cls_name}({items})"
+
+
+class _CompiledPropagatorOutput(_PropagatorOutputMixin):
+    """Dynamo-traceable twin of :class:`PropagatorOutput` under ``torch.compile``.
+
+    ``PropagatorOutput`` subclasses ``tuple`` with a custom ``__new__``, which
+    TorchDynamo cannot construct directly inside a compiled graph. This plain
+    object exposes the identical positional, attribute, view, and pytree API
+    and satisfies ``isinstance(out, PropagatorOutput)``.
+    """
+
+    def __init__(
+        self,
+        names: abc.Sequence[str],
+        values: abc.Sequence[Any],
+        *,
+        info: RunInfo | None = None,
+    ) -> None:
+        if info is None:
+            raise _DeepwaveTypeError(
+                "PropagatorOutput requires info=<RunInfo>: every output "
+                "carries the metadata of the run that produced it."
+            )
+        self._names = tuple(names)
+        self._values = tuple(values)
+        self.info = info
+
+    @property
+    def final_state(self) -> abc.Mapping[str, _StateValue]:
+        res = self._build_final_state()
+        return res if torch.compiler.is_compiling() else _ReadOnlyMapping(res)
+
+    @property
+    def receivers(self) -> abc.Mapping[str, torch.Tensor]:
+        view = self._receiver_view(self._receiver_prefix())
+        return view if torch.compiler.is_compiling() else _ReadOnlyMapping(view)
+
+    @property
+    def bg_receivers(self) -> abc.Mapping[str, torch.Tensor]:
+        view = self._build_bg_receivers()
+        return view if torch.compiler.is_compiling() else _ReadOnlyMapping(view)
+
+    def detach(self) -> "PropagatorOutput":
+        values = self._detached_values()
+        if torch.compiler.is_compiling():
+            return cast(
+                "PropagatorOutput",
+                _CompiledPropagatorOutput(self._names, values, info=self.info),
+            )
+        return PropagatorOutput(self._names, values, info=self.info)
+
+    def __getattr__(self, name: str) -> torch.Tensor:
+        """Look up a named output tensor or raise an informative ``AttributeError``."""
+        if name in PropagatorOutput._RESERVED or name == "_values":  # noqa: SLF001
+            raise AttributeError(name)
+        try:
+            return cast("torch.Tensor", self._values[self._names.index(name)])
+        except ValueError:
+            raise AttributeError(
+                f"'PropagatorOutput' has no field {name!r}; available "
+                f"fields: {', '.join(self._names)}"
+            ) from None
+
+
+class _PropagatorOutputMeta(type):
+    def __instancecheck__(cls, instance: Any) -> bool:
+        return super().__instancecheck__(instance) or isinstance(
+            instance, _CompiledPropagatorOutput
+        )
+
+
+class PropagatorOutput(
+    _PropagatorOutputMixin, tuple[Any, ...], metaclass=_PropagatorOutputMeta
+):
     """Named, attribute-accessible view of a propagator's outputs.
 
     Returned by every propagator. Each final wavefield and receiver-amplitude
@@ -1186,30 +1314,19 @@ class PropagatorOutput(tuple[Any, ...]):
     :doc:`/design/propagator_output` for why this is unsupported by design.
     """
 
-    _names: tuple[str, ...]
-    info: "RunInfo"
-
-    #: Field names that are allowed to shadow a class attribute, because that
-    #: attribute exists precisely to expose the field with a useful static
-    #: type. Every other collision is rejected (see ``__new__``).
     _SHADOWABLE: frozenset[str] = frozenset({"auxiliary_state"})
-
-    #: Reserved instance attributes. They live in the instance ``__dict__``
-    #: rather than on the class, so ``hasattr(cls, name)`` does not see them,
-    #: but a field of the same name would still shadow the instance attribute.
-    #: ``_final_state`` is the cache :attr:`final_state` writes.
     _RESERVED: frozenset[str] = frozenset(
-        {"_names", "info", "_final_state", "_receivers", "_bg_receivers"}
+        {"_names", "_values", "info", "_final_state", "_receivers", "_bg_receivers"}
     )
 
     def __new__(
         cls,
         names: abc.Sequence[str],
-        values: Optional[abc.Sequence[Any]] = None,
+        values: abc.Sequence[Any] | None = None,
         *,
-        info: Optional["RunInfo"] = None,
+        info: RunInfo | None = None,
     ) -> "PropagatorOutput":
-        """Builds the tuple of ``values`` and records the field ``names``."""
+        """Construct a named tuple output with attached ``RunInfo`` metadata."""
         if values is None:
             raise _DeepwaveTypeError(
                 "PropagatorOutput cannot be reconstructed from a single "
@@ -1227,31 +1344,22 @@ class PropagatorOutput(tuple[Any, ...]):
                 "PropagatorOutput requires info=<RunInfo>: every output "
                 "carries the metadata of the run that produced it."
             )
-        names = tuple(names)
-        values = tuple(values)
-        if len(names) != len(values):
+        names_t, values_t = tuple(names), tuple(values)
+        if len(names_t) != len(values_t):
             raise AssertionError(
-                f"PropagatorOutput got {len(names)} names but {len(values)} values."
+                f"PropagatorOutput got {len(names_t)} names but {len(values_t)} values."
             )
-        # A field whose name collides with an existing attribute or method
-        # (e.g. ``index``/``count`` from ``tuple``, or ``_asdict``) would be
-        # shadowed: ``out.<name>`` would silently return the method instead of
-        # the tensor, because __getattr__ only runs on a failed lookup. Reject
-        # such names loudly rather than hand back the wrong object. This fires
-        # deterministically (output names are static per propagator), so any
-        # future colliding field is caught in tests, not in user code. A name
-        # in ``_SHADOWABLE`` is exempt, because the class attribute it shadows
-        # is a property written to return that very field.
-        for name in names:
+        for name in names_t:
             if name not in cls._SHADOWABLE and (
                 hasattr(cls, name) or name in cls._RESERVED
             ):
                 raise AssertionError(
                     f"PropagatorOutput field name {name!r} collides with an "
-                    f"existing attribute and would be inaccessible by name."
+                    "existing attribute and would be inaccessible by name."
                 )
-        obj = super().__new__(cls, values)
-        obj._names = names
+        obj = super().__new__(cls, values_t)
+        obj._names = names_t
+        obj._values = values_t
         obj.info = info
         return obj
 
@@ -1259,35 +1367,7 @@ class PropagatorOutput(tuple[Any, ...]):
         self,
     ) -> tuple[tuple[tuple[str, ...], tuple[Any, ...]], dict[str, Any]]:
         """Returns the ``__new__`` args/kwargs so pickling/copying round-trips."""
-        # ``tuple`` subclasses are reconstructed via ``__new__``; supply both
-        # positional constructor arguments (so pickling/copying round-trips the
-        # field names) plus ``info`` as a keyword argument, since ``info`` is
-        # keyword-only on ``__new__`` and so cannot be carried by the
-        # positional-only ``__getnewargs__``.
         return (self._names, tuple(self)), {"info": self.info}
-
-    @property
-    def names(self) -> tuple[str, ...]:
-        """The field names, in return order."""
-        return self._names
-
-    @property
-    def auxiliary_state(self) -> "AuxiliaryState":
-        """The opaque absorbing-boundary and auxiliary state of this run.
-
-        Raises ``AttributeError`` on a propagator that has no auxiliary-state
-        field. Declared as a property, rather than left to ``__getattr__``,
-        because it is the one element of the tuple that is not a
-        :class:`torch.Tensor` and so needs a static type of its own.
-        """
-        try:
-            index = self._names.index("auxiliary_state")
-        except ValueError:
-            raise AttributeError(
-                f"{type(self).__name__!r} has no field 'auxiliary_state'; "
-                f"available fields: {', '.join(self._names)}"
-            ) from None
-        return cast("AuxiliaryState", self[index])
 
     @property
     def final_state(self) -> abc.Mapping[str, _StateValue]:
@@ -1301,57 +1381,23 @@ class PropagatorOutput(tuple[Any, ...]):
         """
         cached = self.__dict__.get("_final_state")
         if cached is None:
-            state_names = self.info.wavefield_names
-            if not state_names:
-                raise _DeepwaveRuntimeError(
-                    "final_state is unavailable on this output: the "
-                    "propagator did not record its public state field names "
-                    "in RunInfo.wavefield_names."
-                )
-            values = self.as_dict()
-            cached = {n: values[n] for n in state_names}
-            # A plain dict, not the proxy: the cache lives in ``__dict__`` and
-            # is therefore part of what pickle and copy carry, and a
-            # ``mappingproxy`` cannot be pickled.
-            self.__dict__["_final_state"] = cached
-        return MappingProxyType(cached)
-
-    def _receiver_view(self, prefix: str) -> dict[str, torch.Tensor]:
-        """The channel-keyed receiver fields carrying ``prefix``.
-
-        Built by stripping the prefix off :attr:`names`, so the views follow
-        the field names automatically and hold no state of their own. The
-        longer prefixes are tested first, since ``receiver_amplitudes`` is a
-        suffix of both ``bg_receiver_amplitudes`` and
-        ``sc_receiver_amplitudes``.
-        """
-        longer = [p for p in _RECEIVER_PREFIXES if p != prefix and prefix in p]
-        view: dict[str, torch.Tensor] = {}
-        for index, name in enumerate(self._names):
-            if not name.startswith(prefix) or any(name.startswith(p) for p in longer):
-                continue
-            channel = name[len(prefix) :].lstrip("_")
-            view[channel or "u"] = cast("torch.Tensor", self[index])
-        return view
+            cached = self._build_final_state()
+            object.__setattr__(self, "_final_state", cached)
+        return _ReadOnlyMapping(cached)
 
     def _cached_receiver_view(
         self, cache_key: str, prefix: str
     ) -> abc.Mapping[str, torch.Tensor]:
-        """A cached, read-only :meth:`_receiver_view`, or ``AttributeError``."""
         cached = self.__dict__.get(cache_key)
         if cached is None:
             cached = self._receiver_view(prefix)
             if not cached:
                 raise AttributeError(
-                    f"{type(self).__name__!r} has no field "
-                    f"{cache_key.lstrip('_')!r}; available fields: "
-                    f"{', '.join(self._names)}"
+                    f"{type(self).__name__!r} has no field {cache_key.lstrip('_')!r}; "
+                    f"available fields: {', '.join(self._names)}"
                 )
-            # A plain dict, not the proxy: the cache lives in ``__dict__``,
-            # which pickle and copy carry, and a ``mappingproxy`` cannot be
-            # pickled.
-            self.__dict__[cache_key] = cached
-        return MappingProxyType(cached)
+            object.__setattr__(self, cache_key, cached)
+        return _ReadOnlyMapping(cached)
 
     @property
     def receivers(self) -> abc.Mapping[str, torch.Tensor]:
@@ -1381,25 +1427,16 @@ class PropagatorOutput(tuple[Any, ...]):
 
         Mutating the mapping raises.
         """
-        # A Born propagator spells its scattered receiver fields ``sc_``;
-        # every other propagator has only the bare spelling. ``out.receivers``
-        # is the scattered data in both cases, which is the whole point of
-        # the ``sc_`` spelling: the name now matches the tuple order.
-        prefix = (
-            "sc_receiver_amplitudes"
-            if any(n.startswith("sc_receiver_amplitudes") for n in self._names)
-            else "receiver_amplitudes"
-        )
-        return self._cached_receiver_view("_receivers", prefix)
+        return self._cached_receiver_view("_receivers", self._receiver_prefix())
 
     @property
     def bg_receivers(self) -> abc.Mapping[str, torch.Tensor]:
         """The recorded background data of a Born propagator, keyed by channel.
 
         As :attr:`receivers`, for the background (unperturbed) wavefield's
-        receivers. Raises ``AttributeError`` on the eight propagators that
-        have no background receivers, rather than returning an empty mapping:
-        an empty mapping would read as "the background data was not
+        receivers. Raises ``AttributeError`` on the seven non-Born propagators
+        that have no background receivers, rather than returning an empty
+        mapping: an empty mapping would read as "the background data was not
         requested", which is a different thing from "this propagator has
         none".
         """
@@ -1427,49 +1464,25 @@ class PropagatorOutput(tuple[Any, ...]):
         deliberate and the next call does not warn about a lost gradient.
         ``info`` and the field names are carried over unchanged.
         """
-        values = [
-            value.detach() if hasattr(value, "detach") else value for value in self
-        ]
-        return PropagatorOutput(self._names, values, info=self.info)
+        return PropagatorOutput(self._names, self._detached_values(), info=self.info)
 
     def __getattr__(self, name: str) -> torch.Tensor:
-        """Returns the tensor field ``name``, or raises ``AttributeError``."""
-        # Only invoked when normal attribute lookup fails. Guard the internal
-        # attributes, which are not set yet during unpickling / copy, and
-        # anything the class itself defines: a property that raises
-        # ``AttributeError`` (``auxiliary_state`` on a propagator that has
-        # none) counts as a failed lookup, so without this it would land back
-        # here and recurse.
+        """Look up a named output tensor or raise an informative ``AttributeError``."""
         if name in self._RESERVED:
             raise AttributeError(name)
         if hasattr(type(self), name):
-            # A property that raised ``AttributeError`` (``auxiliary_state`` on
-            # a propagator that has none) lands here; re-raise rather than
-            # looking the name up again, which would call the property again.
             raise AttributeError(
                 f"{type(self).__name__!r} has no field {name!r}; available "
                 f"fields: {', '.join(self._names)}"
             )
         try:
-            index = self._names.index(name)
+            return cast("torch.Tensor", self[self._names.index(name)])
         except ValueError:
             return self._no_such_field(name)
-        return cast("torch.Tensor", self[index])
 
     def _no_such_field(self, name: str) -> torch.Tensor:
-        """Raises ``AttributeError`` for ``name``, listing the fields there are.
-
-        An absorbing-boundary or attenuation-memory auxiliary field lands here
-        too. ``v0.0.27`` returned a plain tuple, so no release ever answered to
-        one of those names as an *attribute*; they are carried opaquely in
-        :attr:`auxiliary_state`, and the way to continue a simulation is
-        ``initial_state=out``. The message says so, because the positional
-        return of the four propagators ``v0.0.27`` released does still hold
-        them, so code being migrated by name arrives here.
-        """
-        state: Optional[AuxiliaryState]
         try:
-            state = self.auxiliary_state
+            state: AuxiliaryState | None = self.auxiliary_state
         except AttributeError:
             state = None
         available = ", ".join(self._names)
@@ -1488,89 +1501,48 @@ class PropagatorOutput(tuple[Any, ...]):
             else f" (out.auxiliary_state additionally holds {', '.join(state.names)})"
         )
         raise AttributeError(
-            f"{type(self).__name__!r} has no field {name!r}; available "
-            f"fields: {available}{extra}"
+            f"{type(self).__name__!r} has no field {name!r}; available fields: "
+            f"{available}{extra}"
         )
-
-    def as_dict(self) -> dict[str, Any]:
-        """Returns an ordered mapping of field name to value."""
-        return dict(zip(self._names, self))
-
-    def _asdict(self) -> dict[str, Any]:
-        """Namedtuple-shaped alias of :meth:`as_dict`."""
-        return self.as_dict()
-
-    def __repr__(self) -> str:
-        """Returns ``ClassName(field=shape, ...)`` for readable printing."""
-        fields = ", ".join(
-            f"{name}={tuple(value.shape)}"
-            if isinstance(value, torch.Tensor)
-            else f"{name}={value!r}"
-            for name, value in zip(self._names, self)
-        )
-        return f"{type(self).__name__}({fields})"
 
 
 PropagatorOutput.__module__ = "deepwave"
 
-
-#: The pytree context of a :class:`PropagatorOutput`: its field names and the
-#: :class:`RunInfo` of the run that produced it.
 _PropagatorOutputContext = tuple[tuple[str, ...], RunInfo]
 
 
 def _flatten_propagator_output(
     output: PropagatorOutput,
 ) -> tuple[list[Any], _PropagatorOutputContext]:
-    """The pytree children of an output: its tuple elements, in return order."""
     return list(output), (output.names, output.info)
 
 
 def _unflatten_propagator_output(
     children: abc.Iterable[Any], context: _PropagatorOutputContext
 ) -> PropagatorOutput:
-    """Rebuilds an output from its tuple elements and its names/``info``."""
     names, info = context
+    if torch.compiler.is_compiling():
+        return cast(
+            "PropagatorOutput",
+            _CompiledPropagatorOutput(names, tuple(children), info=info),
+        )
     return PropagatorOutput(names, tuple(children), info=info)
 
 
 def _flatten_propagator_output_with_keys(
     output: PropagatorOutput,
 ) -> tuple[list[tuple[Any, Any]], _PropagatorOutputContext]:
-    """:func:`_flatten_propagator_output`, keying each child by its field name."""
     children, context = _flatten_propagator_output(output)
-    keys = [_pytree.attribute_key(name) for name in output.names]
-    return list(zip(keys, children)), context
+    return [
+        (_pytree.attribute_key(n), c)
+        for n, c in zip(output.names, children, strict=True)
+    ], context
 
 
-# Registering the class as a pytree node is what lets ``torch.func`` and
-# ``torch.compile`` see *through* a returned ``PropagatorOutput`` to the
-# tensors inside it. Without it the object is a leaf, so ``vmap`` cannot add
-# its batch dimension to the fields, ``jacrev(has_aux=True)`` cannot carry it
-# as the auxiliary output, and ``torch.utils._pytree.tree_map`` cannot walk it.
-#
-# The children are the tuple elements in return order, so the flattened order
-# is the documented positional return order. The context is the pair
-# (field names, ``info``): the names vary per instance (they depend on ndim
-# and, for the viscous propagators, on the number of relaxation mechanisms),
-# so unlike a ``namedtuple`` they cannot be recovered from the class, and the
-# object cannot be rebuilt without them. ``info`` travels with them because it
-# is attribute metadata rather than a tuple element, and a transform that
-# rebuilds the output must give it back the ``info`` of the run that produced
-# it -- a transform does not change how the run was discretised. The two
-# per-instance caches (``final_state`` and the receiver views) are not carried:
-# they are derived from the children and the names, so the rebuilt object
-# regenerates them on demand.
-#
-# One of the children -- ``auxiliary_state`` -- is not a tensor, so it is
-# registered as a pytree node too (in ``deepwave._engine``) and flattens to the
-# tensors it holds. The leaves of an output are therefore exactly its tensors.
-#
-# The registration goes through ``deepwave._pytree`` and uses the keyed
-# registration API supported by the declared PyTorch 2.4 minimum.
-_pytree.register(
-    PropagatorOutput,
-    _flatten_propagator_output,
-    _unflatten_propagator_output,
-    _flatten_propagator_output_with_keys,
-)
+for _out_cls in (PropagatorOutput, _CompiledPropagatorOutput):
+    _pytree.register(
+        _out_cls,
+        _flatten_propagator_output,
+        _unflatten_propagator_output,
+        _flatten_propagator_output_with_keys,
+    )

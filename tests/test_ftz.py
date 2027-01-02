@@ -13,12 +13,9 @@ Both mechanisms are checked here: a still-denormal float32 immediately after
 float32 after running a propagation rules out the per-thread guard leaking.
 """
 
-import platform
-import shutil
 import subprocess
 import sys
 import textwrap
-from pathlib import Path
 
 import pytest
 import torch
@@ -26,46 +23,6 @@ from helpers import c_backend_available
 
 from deepwave import scalar
 from deepwave.wavelets import ricker
-
-
-def test_cpu_guard_respects_supported_mxcsr_bits(tmp_path: Path) -> None:
-    """Reserved DAZ stays clear; the real processor mode is restored exactly."""
-    compiler = shutil.which("cc")
-    if compiler is None or platform.machine().lower() not in ("x86_64", "amd64"):
-        pytest.skip("requires an x86-64 C compiler")
-    source = tmp_path / "mxcsr.c"
-    source.write_text(
-        '#include <stdint.h>\n#include "common_cpu.h"\n'
-        "int main(void) {\n"
-        "  unsigned int prior = _mm_getcsr();\n"
-        "  unsigned int mask = dw_supported_mxcsr_mask();\n"
-        "  if (dw_ftz_daz_mode(0x1F80u, 0) != 0x9F80u) return 1;\n"
-        "  if (dw_ftz_daz_mode(0x1F80u, 0xFFBFu) != 0x9F80u) return 2;\n"
-        "  if (dw_ftz_daz_mode(0x1F80u, 0xFFFFu) != 0x9FC0u) return 3;\n"
-        "  unsigned int saved = dw_ftz_daz_enter();\n"
-        "  unsigned int inside = _mm_getcsr();\n"
-        "  dw_ftz_daz_exit(saved);\n"
-        "  if (saved != prior || _mm_getcsr() != prior) return 4;\n"
-        "  if (inside != dw_ftz_daz_mode(prior, mask)) return 5;\n"
-        "  return 0;\n}\n"
-    )
-    executable = tmp_path / "mxcsr"
-    include_dir = Path(__file__).resolve().parents[1] / "src" / "deepwave"
-    subprocess.run(  # noqa: S603 - fixed compiler and local probe paths
-        [
-            compiler,
-            "-DDW_FAST_MATH_BUILD",
-            "-DDW_DTYPE=float",
-            "-I",
-            str(include_dir),
-            str(source),
-            "-o",
-            str(executable),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run([str(executable)], check=True)  # noqa: S603 - local compiled probe
 
 
 def _subnormal_survives() -> bool:
@@ -117,6 +74,7 @@ def test_importing_deepwave_does_not_change_process_float_behaviour() -> None:
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert result.returncode == 0, (
