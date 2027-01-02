@@ -25,9 +25,9 @@ import pytest
 import torch
 
 import deepwave
-import deepwave._common
 import deepwave._engine
 import deepwave._exceptions
+from deepwave._engine import validation as _dw_val
 
 #: A 20 Hz Ricker: long enough for the ``pml_freq`` inference to resolve its
 #: centre frequency, short enough to run in a moment on a 30-cell grid.
@@ -61,12 +61,11 @@ def _survey() -> dict[str, Any]:
 #: ``_exceptions.warn_deprecated_name``).
 _CATEGORIES = {
     "points_per_wavelength": ({"pml_freq": 20.0}, _COARSE_SPACING, "grid cells per"),
-    "pml_freq_inference": ({}, _FINE_SPACING, "pml_freq was not specified"),
     "nyquist": ({"pml_freq": 1000.0}, _FINE_SPACING, "greater than the Nyquist"),
-    "deprecated_name": (
-        {"pml_freq": 20.0, "python_backend": False},
+    "zero_width_face": (
+        {"pml_freq": 20.0, "pml_width": [0, 5, 5, 5]},
         _FINE_SPACING,
-        "python_backend is deprecated",
+        "ZeroWidthFaceWarning",
     ),
 }
 
@@ -80,10 +79,10 @@ def _forget_once_per_process_causes() -> None:
     wholesale clear would also re-arm warnings another test in this process
     has already spent, which is a different test's business.
     """
-    causes = deepwave._common._warned_once_causes
+    causes = _dw_val._warned_once_causes
     causes.discard("points_per_wavelength")
     for cause in list(causes):
-        if cause.startswith("pml_freq_migration:"):
+        if cause.startswith(("pml_freq_migration:", "bare-zero-width-face:")):
             causes.discard(cause)
 
 
@@ -141,7 +140,67 @@ def test_attribution_is_not_free(
     monkeypatch.setattr(
         deepwave._exceptions, "stacklevel_outside_deepwave", lambda fallback: fallback
     )
-    form = "module" if category != "deprecated_name" else "segments"
+    form = "module"
     warned = _emit(form, category)
     assert warned, f"{category} was not emitted in the {form} form"
     assert all(w.filename != __file__ for w in warned), [w.filename for w in warned]
+
+
+def test_v020_deprecations_attribute_to_caller_and_emit_once() -> None:
+    """New 0.2.0 deprecations attribute to this file and emit one warning."""
+    v = torch.full((14, 14), 1500.0)
+    src = torch.zeros(1, 1, 8)
+    sl = torch.tensor([[[7, 7]]])
+    rl = torch.tensor([[[7, 8]]])
+
+    # backend="torch_compile" on direct call & multi-segment run_segments
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        deepwave.scalar(
+            v,
+            5.0,
+            0.001,
+            source_amplitudes=src,
+            source_locations=sl,
+            receiver_locations=rl,
+            pml_width=2,
+            pml_freq=25.0,
+            max_vel=1500.0,
+            backend="torch_compile",
+        )
+    dep = [w for w in rec if issubclass(w.category, deepwave.DeepwaveFutureWarning)]
+    assert len(dep) == 1
+    assert dep[0].filename == __file__
+
+    with warnings.catch_warnings(record=True) as rec_seg:
+        warnings.simplefilter("always")
+        deepwave.checkpointing.run_segments(
+            deepwave.scalar,
+            [v],
+            5.0,
+            0.001,
+            {"source_amplitudes": src},
+            n_segments=2,
+            source_locations=sl,
+            receiver_locations=rl,
+            pml_width=2,
+            pml_freq=25.0,
+            max_vel=1500.0,
+            backend="torch_compile",
+        )
+    dep_seg = [
+        w for w in rec_seg if issubclass(w.category, deepwave.DeepwaveFutureWarning)
+    ]
+    assert len(dep_seg) == 1
+    assert dep_seg[0].filename == __file__
+
+    # anisotropy.source_taper
+    c = torch.full((8, 8), 4.0e9)
+    with warnings.catch_warnings(record=True) as rec_tap:
+        warnings.simplefilter("always")
+        deepwave.anisotropy.source_taper(c, c * 0.5, c, torch.tensor([[[4, 4]]]), 2.0)
+    dep_tap = [
+        w for w in rec_tap if issubclass(w.category, deepwave.DeepwaveFutureWarning)
+    ]
+    assert len(dep_tap) == 1
+    assert dep_tap[0].filename == __file__

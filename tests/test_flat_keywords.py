@@ -47,6 +47,7 @@ _MODULES: dict[str, Any] = {
     "elastic": deepwave.Elastic,
     "elastic_born": deepwave.ElasticBorn,
     "elastic_vti": deepwave.ElasticVti,
+    "viscoelastic": deepwave.Viscoelastic,
 }
 
 #: The stems of every flat channel keyword, longest first so that a
@@ -63,14 +64,9 @@ _CHANNEL_STEMS = (
     "receiver_mask",
 )
 
-#: The closed table of flat keywords the rule does not derive. Both entries
-#: are deprecated spellings that keep working until they are removed; nothing
-#: here is an exemption a future propagator may copy.
-_EXCEPTIONS: dict[str, frozenset[str]] = {
-    "acoustic": frozenset({"source_amplitudes_p", "source_locations_p"}),
-    "elastic": frozenset({"source_amplitudes_p", "source_locations_p"}),
-    "scalar_born": frozenset({"receiver_locations"}),
-}
+#: The closed table of flat keywords the rule does not derive (empty: every
+#: flat keyword across all 10 propagators is strictly rule-derived).
+_EXCEPTIONS: dict[str, frozenset[str]] = {}
 
 
 def _ndims(name: str) -> list[int]:
@@ -164,32 +160,34 @@ def test_the_module_takes_the_same_flat_keywords(name: str) -> None:
     )
 
 
-@pytest.mark.parametrize("name", sorted(_EXCEPTIONS))
-def test_every_tabled_exception_is_really_accepted(name: str) -> None:
+def test_every_tabled_exception_is_really_accepted() -> None:
     """The table lists nothing that has already been removed.
 
     A stale entry would quietly widen the table: it would excuse a name that
     no longer exists, and would go on excusing a name reintroduced later.
     """
-    accepted = _flat_keywords(getattr(deepwave, name))
-    assert _EXCEPTIONS[name] <= accepted
+    for name, expected_exceptions in sorted(_EXCEPTIONS.items()):
+        accepted = _flat_keywords(getattr(deepwave, name))
+        assert expected_exceptions <= accepted
 
 
 @pytest.mark.parametrize("name", PROPAGATORS)
 def test_the_table_agrees_with_the_spec(name: str) -> None:
-    """The table's source-side entries are exactly the spec's deprecations."""
-    deprecated = deepwave.spec(name).deprecated_source_channels()
-    expected = {
-        f"{stem}_{old}"
-        for old in deprecated
-        for stem in ("source_amplitudes", "source_locations")
-    }
+    """Deprecated source channels are quarantined in ``_compat`` and agree with spec."""
+    from deepwave._compat import _P_SOURCE_REPLACEMENT
+
+    deprecated = dict(deepwave.spec(name).deprecated_source_channels())
+    expected = (
+        {"p": _P_SOURCE_REPLACEMENT[name]} if name in _P_SOURCE_REPLACEMENT else {}
+    )
+    assert deprecated == expected
+    # Clean public signatures carry zero non-rule-derived source exceptions.
     tabled = {
         entry
         for entry in _EXCEPTIONS.get(name, frozenset())
         if entry.startswith("source_")
     }
-    assert tabled == expected
+    assert tabled == set()
 
 
 def test_the_scalar_channel_carries_no_suffix() -> None:

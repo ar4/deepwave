@@ -174,11 +174,17 @@ Limitations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import Union
 
 import torch
 
-from deepwave import _common
+from deepwave import _engine
+from deepwave._engine.validation import (
+    check_strict_float as _check_strict_float,
+)
+from deepwave._engine.validation import (
+    check_strict_int as _check_strict_int,
+)
+from deepwave._exceptions import DeepwaveRuntimeError as _DeepwaveRuntimeError
 from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
 from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
 
@@ -193,7 +199,7 @@ __all__ = [
 def fiber_gauge_locations(
     fiber_points: torch.Tensor,
     gauge_length: float,
-    grid_spacing: Union[float, Sequence[float]],
+    grid_spacing: float | Sequence[float],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute per-channel DAS gauge endpoints and tangents from fibre points.
 
@@ -236,10 +242,12 @@ def fiber_gauge_locations(
               ``grid_spacing``).
 
     """
+    if not isinstance(fiber_points, torch.Tensor):
+        raise _DeepwaveTypeError("fiber_points must be a torch.Tensor.")
     if fiber_points.dim() != 2:
         raise _DeepwaveValueError(
             f"fiber_points must be 2-D with shape [n, ndim], got shape "
-            f"{list(fiber_points.shape)}.",
+            f"{list(fiber_points.shape)}."
         )
     n, ndim = fiber_points.shape
     if n < 2:
@@ -249,35 +257,48 @@ def fiber_gauge_locations(
     if ndim < 2:
         raise _DeepwaveValueError(
             f"fiber_points must have at least 2 spatial dimensions (a fibre "
-            f"needs a tangent), got ndim={ndim}.",
+            f"needs a tangent), got ndim={ndim}."
+        )
+    if ndim > 3:
+        raise _DeepwaveValueError(
+            f"fiber_points must have at most 3 spatial dimensions, got ndim={ndim}."
         )
     if not fiber_points.is_floating_point():
         raise _DeepwaveTypeError("fiber_points must be a floating-point tensor.")
     if not bool(torch.isfinite(fiber_points).all()):
         raise _DeepwaveValueError("fiber_points must be finite.")
-    if not (math.isfinite(gauge_length) and gauge_length > 0):
+    if isinstance(gauge_length, bool):
         raise _DeepwaveValueError(f"gauge_length must be positive, got {gauge_length}.")
+    gauge_length = _check_strict_float(gauge_length, "gauge_length", positive=True)
 
-    spacing_list: list[float] = _common.set_grid_spacing(grid_spacing, ndim)
+    spacing_list = _engine.set_grid_spacing(grid_spacing, ndim)
     spacing = torch.tensor(
         spacing_list,
         dtype=fiber_points.dtype,
         device=fiber_points.device,
     )
-
-    # Centred difference in grid-cell space (one-sided at the two ends).
+    if not bool(torch.isfinite(spacing).all()) or bool((spacing <= 0).any()):
+        raise _DeepwaveValueError(
+            f"grid_spacing is not representable as positive finite values in "
+            f"{fiber_points.dtype}."
+        )
     diffs_cells = torch.empty_like(fiber_points)
     diffs_cells[0] = fiber_points[1] - fiber_points[0]
     diffs_cells[-1] = fiber_points[-1] - fiber_points[-2]
     if n > 2:
         diffs_cells[1:-1] = (fiber_points[2:] - fiber_points[:-2]) / 2
 
-    # Physical-direction vector (not yet unit length): scale each cell-space
-    # component by the physical size of a cell in that dimension so that
-    # anisotropic grid_spacing does not distort the tangent's direction.
     diffs_phys = diffs_cells * spacing
-    norms = torch.linalg.vector_norm(diffs_phys, dim=-1, keepdim=True)
-    if bool((norms == 0).any()):
+    if not bool(torch.isfinite(diffs_phys).all()):
+        raise _DeepwaveValueError(
+            "fiber_points * grid_spacing overflowed to a non-finite value in "
+            f"{fiber_points.dtype}."
+        )
+    # Rescale each row by its infinity norm before taking the L2 norm so tiny
+    # (~1e-25) or huge (~1e25) float32 coordinates do not underflow/overflow
+    # when squared inside vector_norm.
+    row_scale = diffs_phys.abs().amax(dim=-1, keepdim=True)
+    if bool((row_scale == 0).any()):
         raise _DeepwaveValueError(
             "a channel has a zero-length tangent, so its fibre direction is "
             "undefined. This happens when consecutive fiber_points are "
@@ -285,31 +306,39 @@ def fiber_gauge_locations(
             "that a channel's two neighbours coincide and their centred "
             "difference cancels (a hairpin at gauge scale). Ensure consecutive "
             "points are distinct and the fibre does not reverse within a single "
-            "channel spacing.",
+            "channel spacing."
         )
-    tangents = diffs_phys / norms
-
-    half_offset_phys = tangents * (gauge_length / 2)
-    half_offset_cells = half_offset_phys / spacing
-
-    plus_locations = fiber_points + half_offset_cells
-    minus_locations = fiber_points - half_offset_cells
-    return plus_locations, minus_locations, tangents
+    diffs_scaled = diffs_phys / row_scale
+    tangents = diffs_scaled / torch.linalg.vector_norm(
+        diffs_scaled, dim=-1, keepdim=True
+    )
+    half_gauge_cells = torch.tensor(
+        [0.5 * (gauge_length / g) for g in spacing_list],
+        dtype=fiber_points.dtype,
+        device=fiber_points.device,
+    )
+    if not bool(torch.isfinite(half_gauge_cells).all()):
+        raise _DeepwaveValueError(
+            "gauge_length / grid_spacing overflowed to a non-finite cell offset "
+            f"in {fiber_points.dtype}."
+        )
+    half_offset_cells = tangents * half_gauge_cells
+    plus = fiber_points + half_offset_cells
+    minus = fiber_points - half_offset_cells
+    if not bool(torch.isfinite(plus).all()) or not bool(torch.isfinite(minus).all()):
+        raise _DeepwaveValueError(
+            "gauge endpoint locations overflowed to non-finite values in "
+            f"{fiber_points.dtype}."
+        )
+    return plus, minus, tangents
 
 
 def _velocity_channel_names(ndim: int) -> tuple[str, ...]:
-    """Returns the velocity channel names of an ``ndim``-dimensional run.
-
-    These are the channel names the propagators themselves use -- the key
-    ``"y"`` of a ``receivers=`` mapping, equivalently the suffix of the
-    ``receiver_amplitudes_y`` output -- in the library's slowest-to-fastest
-    axis order, which is also the column order of a fibre's ``tangents``.
-    """
     if ndim not in (2, 3):
         raise _DeepwaveValueError(
             f"tangents must have 2 or 3 columns: a fibre needs a tangent, so "
             f"at least 2 spatial dimensions, and Deepwave models at most 3. "
-            f"Got tangents.shape[-1]={ndim}.",
+            f"Got tangents.shape[-1]={ndim}."
         )
     return ("z", "y", "x")[-ndim:]
 
@@ -319,28 +348,25 @@ def _ordered_velocity_receivers(
     v_receivers: Mapping[str, torch.Tensor],
     channels: tuple[str, ...],
 ) -> tuple[torch.Tensor, ...]:
-    """Returns one mapping's tensors in ``channels`` (tangent-column) order."""
     if not isinstance(v_receivers, Mapping):
-        example = ", ".join(
-            f"{channel!r}: receiver_amplitudes_{channel}" for channel in channels
-        )
+        example = ", ".join(f"{c!r}: receiver_amplitudes_{c}" for c in channels)
         raise _DeepwaveTypeError(
             f"{parameter} must be a mapping from velocity channel name to "
             f"receiver amplitudes, like {{{example}}}, but got "
             f"{type(v_receivers).__name__}. A sequence is no longer accepted, "
             f"because its order had to match the columns of tangents with "
-            f"nothing to check it.",
+            f"nothing to check it."
         )
     given = set(v_receivers)
     if given != set(channels):
-        expected_text = ", ".join(repr(channel) for channel in channels)
-        given_text = ", ".join(repr(key) for key in sorted(given, key=str)) or "no keys"
+        expected_text = ", ".join(repr(c) for c in channels)
+        given_text = ", ".join(repr(k) for k in sorted(given, key=str)) or "no keys"
         raise _DeepwaveValueError(
             f"{parameter} must contain exactly one entry per velocity "
             f"channel. For tangents with {len(channels)} columns the expected "
-            f"keys are {expected_text}, but got {given_text}.",
+            f"keys are {expected_text}, but got {given_text}."
         )
-    return tuple(v_receivers[channel] for channel in channels)
+    return tuple(v_receivers[c] for c in channels)
 
 
 def strain_rate_from_velocities(
@@ -397,47 +423,73 @@ def strain_rate_from_velocities(
             ``channel`` matching ``tangents.shape[0]``.
 
     """
+    if not isinstance(tangents, torch.Tensor):
+        raise _DeepwaveTypeError("tangents must be a torch.Tensor.")
+    if tangents.dim() != 2:
+        raise _DeepwaveValueError(
+            f"tangents must have shape [n_channels, ndim], got {list(tangents.shape)}."
+        )
+    if not tangents.is_floating_point():
+        raise _DeepwaveValueError(
+            f"tangents must be a floating-point tensor, got {tangents.dtype}."
+        )
+    if not bool(torch.isfinite(tangents).all()):
+        raise _DeepwaveValueError("tangents must be finite.")
     ndim = int(tangents.shape[-1])
     channels = _velocity_channel_names(ndim)
     ordered_plus = _ordered_velocity_receivers(
-        "v_receivers_plus",
-        v_receivers_plus,
-        channels,
+        "v_receivers_plus", v_receivers_plus, channels
     )
     ordered_minus = _ordered_velocity_receivers(
-        "v_receivers_minus",
-        v_receivers_minus,
-        channels,
+        "v_receivers_minus", v_receivers_minus, channels
     )
-    if not (math.isfinite(gauge_length) and gauge_length > 0):
-        raise _DeepwaveValueError(
-            f"gauge_length must be positive, got {gauge_length}.",
-        )
+    if isinstance(gauge_length, bool):
+        raise _DeepwaveValueError(f"gauge_length must be positive, got {gauge_length}.")
+    gauge_length = _check_strict_float(gauge_length, "gauge_length", positive=True)
     n_channels = tangents.shape[0]
     ref_shape = None
+    ref_dtype: torch.dtype | None = None
+    ref_device: torch.device | None = None
     for v in (*ordered_plus, *ordered_minus):
+        if not isinstance(v, torch.Tensor) or not v.is_floating_point():
+            got = type(v).__name__ if not isinstance(v, torch.Tensor) else v.dtype
+            raise _DeepwaveTypeError(
+                f"Each velocity receiver tensor must be a floating-point "
+                f"torch.Tensor, got {got}."
+            )
         if v.dim() != 3 or v.shape[1] != n_channels:
             raise _DeepwaveValueError(
                 f"Each velocity receiver tensor must have shape "
                 f"[shot, {n_channels}, time] (channel count matching "
-                f"tangents.shape[0]), got {list(v.shape)}.",
+                f"tangents.shape[0]), got {list(v.shape)}."
             )
         if ref_shape is None:
-            ref_shape = v.shape
-        elif v.shape != ref_shape:
-            raise _DeepwaveValueError(
-                "All v_receivers_plus/v_receivers_minus tensors must share "
-                f"the same [shot, channel, time] shape, got {list(ref_shape)} "
-                f"and {list(v.shape)}.",
-            )
+            ref_shape, ref_dtype, ref_device = v.shape, v.dtype, v.device
+        else:
+            if v.shape != ref_shape:
+                raise _DeepwaveValueError(
+                    "All v_receivers_plus/v_receivers_minus tensors must share "
+                    f"the same [shot, channel, time] shape, got {list(ref_shape)} "
+                    f"and {list(v.shape)}."
+                )
+            if v.dtype != ref_dtype:
+                raise _DeepwaveTypeError(
+                    "All v_receivers_plus/v_receivers_minus tensors must share "
+                    f"the same dtype, got {ref_dtype} and {v.dtype}."
+                )
+            if v.device != ref_device:
+                raise _DeepwaveRuntimeError(
+                    "All v_receivers_plus/v_receivers_minus tensors must be on "
+                    f"the same device, got {ref_device} and {v.device}."
+                )
 
+    tangents_t = tangents.to(device=ordered_plus[0].device, dtype=ordered_plus[0].dtype)
     v_t_plus = torch.zeros_like(ordered_plus[0])
     v_t_minus = torch.zeros_like(ordered_minus[0])
     for i in range(ndim):
-        t_i = tangents[:, i].reshape(1, -1, 1)
+        t_i = tangents_t[:, i].reshape(1, -1, 1)
         v_t_plus = v_t_plus + t_i * ordered_plus[i]
         v_t_minus = v_t_minus + t_i * ordered_minus[i]
-
     strain_rate: torch.Tensor = (v_t_plus - v_t_minus) / gauge_length
     return strain_rate
 
@@ -504,42 +556,38 @@ def gauge_average(
         ``data``.
 
     """
-    if not (math.isfinite(gauge_length) and gauge_length > 0):
+    if not isinstance(data, torch.Tensor) or not data.is_floating_point():
+        got = type(data).__name__ if not isinstance(data, torch.Tensor) else data.dtype
+        raise _DeepwaveTypeError(
+            f"gauge_average requires a floating-point torch.Tensor, got {got}."
+        )
+    if isinstance(gauge_length, bool):
         raise _DeepwaveValueError(f"gauge_length must be positive, got {gauge_length}.")
-    if not math.isfinite(channel_spacing) or channel_spacing <= 0:
-        raise _DeepwaveValueError(
-            f"channel_spacing must be positive, got {channel_spacing}."
-        )
+    gauge_length = _check_strict_float(gauge_length, "gauge_length", positive=True)
+    channel_spacing = _check_strict_float(
+        channel_spacing, "channel_spacing", positive=True
+    )
+    dim = _check_strict_int(dim, "dim")
     ndim = data.dim()
-    if not -ndim <= dim < ndim:
+    if ndim == 0 or not -ndim <= dim < ndim:
         raise _DeepwaveValueError(
-            f"dim={dim} is out of range for a tensor with {ndim} dimension(s).",
+            f"dim={dim} is out of range for a tensor with {ndim} dimension(s)."
         )
-    dim = dim % ndim
-
-    window = max(1, round(gauge_length / channel_spacing))
-    if window == 1:
+    dim %= ndim
+    ratio = gauge_length / channel_spacing
+    if not math.isfinite(ratio) or ratio > 10_000_000:
+        raise _DeepwaveValueError(
+            "gauge_length / channel_spacing overflowed or exceeded the maximum "
+            "supported window size."
+        )
+    window = max(1, round(ratio))
+    if window == 1 or data.shape[dim] == 0:
         return data
     left = window // 2
     right = window - 1 - left
-
-    # Window-split convention (replicate padding at the ends;
-    # left = window // 2, right = window - 1 - left) cross-referenced from
-    # SWEEP's `gauge_average` (github.com/DeepWave-KAUST/sweep, MIT licence,
-    # src/sweep/equations/das.py, commit
-    # 9eff76deadabcc7c84de761f35ad42637e5a959e), per the Kuvshinov/Zhao
-    # simulation-paper moving-average model it cites. Reimplemented
-    # independently here (torch avg_pool1d rather than their manual
-    # unfold/F.pad combination); not a verbatim copy.
     moved = data.movedim(dim, -1)
     shape = moved.shape
-    flat = moved.reshape(-1, 1, shape[-1])
-    # `_common.replicate_pad` rather than `F.pad(mode="replicate")`: the two
-    # agree bitwise going forward, but the latter's CUDA backward scatters
-    # the padded elements' gradients onto the edge channels with an
-    # `atomicAdd`, which makes this function's gradient depend on execution
-    # order. See its docstring.
-    padded = _common.replicate_pad(flat, (left, right))
+    padded = _engine.replicate_pad(moved.reshape(-1, 1, shape[-1]), (left, right))
     averaged = torch.nn.functional.avg_pool1d(padded, kernel_size=window, stride=1)
     return averaged.reshape(shape).movedim(-1, dim)
 
@@ -669,27 +717,58 @@ def helical_fiber_response(
             ``axial_strain_rate``.
 
     """
+    if (
+        not isinstance(axial_strain_rate, torch.Tensor)
+        or not axial_strain_rate.is_floating_point()
+    ):
+        got = (
+            type(axial_strain_rate).__name__
+            if not isinstance(axial_strain_rate, torch.Tensor)
+            else axial_strain_rate.dtype
+        )
+        raise _DeepwaveTypeError(
+            f"axial_strain_rate must be a floating-point torch.Tensor, got {got}."
+        )
+    wrap_angle = _check_strict_float(wrap_angle, "wrap_angle")
+    if isinstance(transverse_strain_rates, torch.Tensor) or not isinstance(
+        transverse_strain_rates, Sequence
+    ):
+        raise _DeepwaveTypeError(
+            "transverse_strain_rates must be a sequence of 1 or 2 tensors."
+        )
     if len(transverse_strain_rates) not in (1, 2):
         raise _DeepwaveValueError(
             "transverse_strain_rates must contain 1 (2-D, plane-strain) or "
-            f"2 (3-D) tensors, got {len(transverse_strain_rates)}.",
+            f"2 (3-D) tensors, got {len(transverse_strain_rates)}."
         )
     for t in transverse_strain_rates:
+        if not isinstance(t, torch.Tensor) or not t.is_floating_point():
+            got = type(t).__name__ if not isinstance(t, torch.Tensor) else t.dtype
+            raise _DeepwaveTypeError(
+                "Each transverse_strain_rates entry must be a floating-point "
+                f"torch.Tensor, got {got}."
+            )
         if t.shape != axial_strain_rate.shape:
             raise _DeepwaveValueError(
                 "Each transverse_strain_rates entry must have the same "
                 f"shape as axial_strain_rate ({list(axial_strain_rate.shape)}), "
-                f"got {list(t.shape)}.",
+                f"got {list(t.shape)}."
             )
-
-    weight_axial = math.cos(wrap_angle) ** 2
-    weight_transverse = math.sin(wrap_angle) ** 2 / 2
-
+        if t.dtype != axial_strain_rate.dtype:
+            raise _DeepwaveTypeError(
+                "Each transverse_strain_rates entry must have the same dtype as "
+                f"axial_strain_rate ({axial_strain_rate.dtype}), got {t.dtype}."
+            )
+        if t.device != axial_strain_rate.device:
+            raise _DeepwaveRuntimeError(
+                "Each transverse_strain_rates entry must be on the same device "
+                f"as axial_strain_rate ({axial_strain_rate.device}), got {t.device}."
+            )
     transverse_sum = transverse_strain_rates[0]
     for t in transverse_strain_rates[1:]:
         transverse_sum = transverse_sum + t
-
     result: torch.Tensor = (
-        weight_axial * axial_strain_rate + weight_transverse * transverse_sum
+        math.cos(wrap_angle) ** 2 * axial_strain_rate
+        + (math.sin(wrap_angle) ** 2 / 2) * transverse_sum
     )
     return result

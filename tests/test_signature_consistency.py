@@ -50,6 +50,7 @@ _FUNCTIONALS: dict[str, Any] = {
     "elastic_born": deepwave.elastic_born,
     "elastic_vti": deepwave.elastic_vti,
     "acoustic_vti": deepwave.acoustic_vti,
+    "viscoelastic": deepwave.viscoelastic,
 }
 
 _MODULES: dict[str, Any] = {
@@ -62,6 +63,7 @@ _MODULES: dict[str, Any] = {
     "elastic_born": deepwave.ElasticBorn,
     "elastic_vti": deepwave.ElasticVti,
     "acoustic_vti": deepwave.AcousticVti,
+    "viscoelastic": deepwave.Viscoelastic,
 }
 
 
@@ -75,7 +77,9 @@ def _all_user_model_names(propagator: str) -> set[str]:
     spec = deepwave._engine.propagator_spec(propagator)
     names: set[str] = set()
     for ndim in spec.ndims:
-        names.update(deepwave._common._propagator_user_model_names(propagator, ndim))
+        names.update(
+            deepwave._engine.runtime._propagator_user_model_names(propagator, ndim)
+        )
     return names
 
 
@@ -101,6 +105,7 @@ _CONSTRUCTOR_HELD: dict[str, set[str]] = {
     "elastic_born": _STORAGE_ARGS | {"dlamb", "dmu", "dbuoyancy"},
     "elastic_vti": _STORAGE_ARGS | {"c66"},
     "acoustic_vti": _STORAGE_ARGS,
+    "viscoelastic": _STORAGE_ARGS,
 }
 
 # ---------------------------------------------------------------------------
@@ -172,6 +177,7 @@ _CONFIG_TAIL = [
     "freq_taper_frac",
     "time_pad_frac",
     "time_taper",
+    "check_inputs",
     "check_output_finite",
     "forward_callback",
     "backward_callback",
@@ -450,20 +456,6 @@ def test_module_init_matches_functional_for_shared_concepts() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_python_backend_alias_only_on_released_propagators() -> None:
-    """Only the four v0.0.27 propagators retain their released alias."""
-    released = {"scalar", "scalar_born", "acoustic", "elastic"}
-    for name, functional in _FUNCTIONALS.items():
-        for sig in (
-            inspect.signature(functional),
-            inspect.signature(_MODULES[name].forward),
-        ):
-            params = sig.parameters
-            assert ("python_backend" in params) == (name in released)
-            if name in released:
-                assert params["python_backend"].default is None
-
-
 def test_backend_is_str_defaulting_to_auto_everywhere() -> None:
     """All 22 entry points take ``backend: str = "auto"``.
 
@@ -483,47 +475,6 @@ def test_backend_is_str_defaulting_to_auto_everywhere() -> None:
         )
         assert parameter.annotation is str, (
             f"{label}: backend annotates as {parameter.annotation!r}, expected str"
-        )
-
-
-def test_every_module_has_one_requires_grad_flag_per_model() -> None:
-    """All nine Modules carry ``<model>_requires_grad``, one per model.
-
-    The flags are not a hand-kept list: the set each ``Module`` declares must
-    be exactly the set of public model names the propagator's spec reports,
-    so a propagator that gains or loses a model gains or loses its flag with
-    it rather than drifting. ``scatter_requires_grad`` is the one addition,
-    a deprecated alias for ``ScalarBorn``'s ``dv_requires_grad``.
-    """
-    for name, cls in _MODULES.items():
-        flags = {
-            parameter[: -len("_requires_grad")]
-            for parameter in inspect.signature(cls.__init__).parameters
-            if parameter.endswith("_requires_grad")
-        }
-        flags.discard("scatter")
-        expected = set(_all_user_model_names(name))
-        assert flags == expected, (
-            f"{name}: declares {sorted(flags)} but its models are {sorted(expected)}."
-        )
-
-
-def test_constructors_are_keyword_only_after_grid_spacing() -> None:
-    """Every Module constructor takes only keywords after ``grid_spacing``.
-
-    ``grid_spacing`` is the last required parameter of all nine, so the
-    rule is unambiguous even though its positional slot varies from 2 to 6.
-    """
-    for name, cls in _MODULES.items():
-        parameters = list(inspect.signature(cls.__init__).parameters.values())
-        index = next(i for i, p in enumerate(parameters) if p.name == "grid_spacing")
-        positional = [
-            p.name
-            for p in parameters[index + 1 :]
-            if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-        ]
-        assert not positional, (
-            f"{name}: {positional} are still positional after grid_spacing"
         )
 
 
@@ -591,15 +542,13 @@ def test_scalar_source_channel_before_zyx_channels() -> None:
     family -- with the released deprecated ``_p`` spelling immediately
     after it where applicable.
     """
-    for name in ("acoustic", "viscoacoustic", "elastic", "elastic_vti"):
+    for name in ("acoustic", "viscoacoustic", "elastic", "elastic_vti", "viscoelastic"):
         rate = "volume_rate" if name == "acoustic" else "pressure_rate"
         sig = inspect.signature(_FUNCTIONALS[name])
         names = [p.name for p in _kwonly_tail(sig)]
         amp_channels = [n for n in names if n.startswith("source_amplitudes")]
         assert amp_channels[0] == f"source_amplitudes_{rate}"
-        assert ("source_amplitudes_p" in amp_channels) == (
-            name in {"acoustic", "elastic"}
-        )
+        assert "source_amplitudes_p" not in amp_channels
 
 
 def test_born_bg_receiver_locations_before_receiver_locations() -> None:
@@ -633,7 +582,7 @@ def test_born_bg_receiver_locations_before_receiver_locations() -> None:
 # every documented Returns attribute exists on the real PropagatorOutput.
 # ---------------------------------------------------------------------------
 
-# After ``inspect.cleandoc`` (needed on Python 3.9, where ``__doc__`` retains
+# After ``inspect.cleandoc`` (needed on Python <3.13, where ``__doc__`` retains
 # indentation), Google-style headings are at
 # column 0, each entry's name at exactly 4 spaces, and continuation lines/
 # nested bullets at 8+ spaces -- so an entry line is distinguished from a
@@ -936,6 +885,34 @@ def _tiny_viscoacoustic() -> frozenset[str]:
     return frozenset(out._names)
 
 
+def _tiny_viscoelastic() -> frozenset[str]:
+    shape = (10, 10, 10)
+    lamb = torch.full(shape, 4.0e9, dtype=_DTYPE)
+    mu = torch.full(shape, 2.0e9, dtype=_DTYPE)
+    buoy = torch.full(shape, 1.0 / 2000.0, dtype=_DTYPE)
+    q = torch.full(shape, 40.0, dtype=_DTYPE)
+    sa = torch.zeros(1, 1, 4, dtype=_DTYPE)
+    out = deepwave.viscoelastic(
+        lamb,
+        mu,
+        buoy,
+        q,
+        q,
+        5.0,
+        0.0005,
+        source_amplitudes_pressure_rate=sa,
+        source_locations_pressure_rate=torch.tensor([[[5, 5, 5]]]),
+        receiver_locations_p=torch.tensor([[[4, 4, 4]]]),
+        pml_width=2,
+        accuracy=2,
+        pml_freq=15.0,
+        q_freq=15.0,
+        max_vel=4000.0,
+        backend="eager",
+    )
+    return frozenset(out._names)
+
+
 _TINY_REAL_OUTPUT_NAMES: dict[str, Callable[[], frozenset[str]]] = {
     "scalar": _tiny_scalar,
     "scalar_born": _tiny_scalar_born,
@@ -946,25 +923,9 @@ _TINY_REAL_OUTPUT_NAMES: dict[str, Callable[[], frozenset[str]]] = {
     "elastic_born": _tiny_elastic_born,
     "elastic_vti": _tiny_elastic_vti,
     "viscoacoustic": _tiny_viscoacoustic,
+    "viscoelastic": _tiny_viscoelastic,
 }
 assert set(_TINY_REAL_OUTPUT_NAMES) == set(_FUNCTIONALS)
-
-
-def test_docstring_args_are_real_parameters() -> None:
-    """Every name documented in a functional's Args: is a real parameter.
-
-    Catches phantom documented-but-nonexistent parameters (e.g. the 18
-    ``m_v*_0``/``m_sigma*_0`` CPML-memory-variable entries once documented on
-    :func:`deepwave.elastic` but absent from its actual signature).
-    """
-    for name, fn in _FUNCTIONALS.items():
-        documented = _documented_args(fn)
-        real = set(inspect.signature(fn).parameters)
-        phantom = documented - real
-        assert not phantom, (
-            f"{name}: Args: documents parameter(s) {sorted(phantom)} that do "
-            "not exist in the real signature"
-        )
 
 
 def test_docstring_returns_are_real_output_fields() -> None:

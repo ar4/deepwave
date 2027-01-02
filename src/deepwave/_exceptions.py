@@ -51,7 +51,7 @@ import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -73,33 +73,14 @@ __all__ = [
     "ZeroWidthFaceWarning",
 ]
 
-#: The planned earliest removal release for names deprecated in 0.1.0. They
-#: remain available through both subsequent minor releases, 0.2 and 0.3.
-#: Single-sourced here, the one module every other module can import without a
-#: cycle, so that no deprecation message can quietly name a different version
-#: from the rest.
 DEPRECATION_REMOVAL_VERSION = "0.4.0"
 
-
-# The directories whose frames are Deepwave's own plumbing rather than a
-# caller: this package, and PyTorch (whose ``nn.Module.__call__`` machinery
-# sits between a user's ``Module(...)`` call and the ``forward`` body that
-# runs the propagator). A warning attributed to either of them tells the user
-# nothing about which of their own lines caused it.
 _PLUMBING_DIRECTORIES = (
     pathlib.Path(__file__).resolve().parent,
     pathlib.Path(torch.__file__).resolve().parent,
 )
-
-#: Memoises :func:`_is_plumbing` by ``co_filename``. A frame walk asks the
-#: same handful of filenames every time, and resolving a path is a syscall,
-#: so caching keeps the walk's cost below that of formatting the message it
-#: is attributing.
 _plumbing_by_filename: dict[str, bool] = {}
-
-# A plan collects only warnings emitted by Deepwave on its own execution
-# context. Python's warning filters and showwarning hook stay untouched.
-_warning_sink: ContextVar[Optional[list[str]]] = ContextVar(
+_warning_sink: ContextVar[list[str] | None] = ContextVar(
     "deepwave_warning_sink", default=None
 )
 
@@ -116,17 +97,12 @@ def capture_deepwave_warnings() -> Iterator[list[str]]:
 
 
 def _is_plumbing(filename: str) -> bool:
-    """Whether a frame's source file belongs to Deepwave or PyTorch."""
     cached = _plumbing_by_filename.get(filename)
     if cached is None:
         try:
             path = pathlib.Path(filename).resolve()
-            cached = any(
-                path.is_relative_to(directory) for directory in _PLUMBING_DIRECTORIES
-            )
+            cached = any(path.is_relative_to(d) for d in _PLUMBING_DIRECTORIES)
         except OSError:
-            # A frame with no real file behind it (``<stdin>``, ``exec``) is
-            # not plumbing: it is where the user typed the call.
             cached = False
         _plumbing_by_filename[filename] = cached
     return cached
@@ -145,7 +121,7 @@ def stacklevel_outside_deepwave(fallback: int) -> int:
     reaches the segment driver through the engine's delegation. Counting the
     frames instead attributes the warning to the user's own line in every one
     of them. ``skip_file_prefixes`` (Python 3.12) would do this inside
-    ``warnings.warn``; Deepwave supports Python 3.9, so the walk is here.
+    ``warnings.warn``; Deepwave supports Python 3.10+, so the walk is here.
 
     Args:
         fallback: The ``stacklevel`` to use when every frame is Deepwave's or
@@ -157,7 +133,7 @@ def stacklevel_outside_deepwave(fallback: int) -> int:
         ``fallback`` if there is none.
 
     """
-    frame: Optional[types.FrameType] = sys._getframe(1)  # noqa: SLF001 - documented
+    frame: types.FrameType | None = sys._getframe(1)  # noqa: SLF001
     level = 1
     while frame is not None:
         if not _is_plumbing(frame.f_code.co_filename):
@@ -187,6 +163,8 @@ def warn_at_user_call(
             function (``1`` is the caller's own frame).
 
     """
+    if torch.compiler.is_compiling():
+        return
     sink = _warning_sink.get()
     if sink is not None:
         sink.append(message)
@@ -321,15 +299,16 @@ def warn_deprecated_name(
     *,
     stacklevel: int,
     detail: str = "",
+    removal_version: str = DEPRECATION_REMOVAL_VERSION,
 ) -> None:
-    """Announces one deprecated spelling, naming its replacement and 0.4.0.
+    """Announces one deprecated spelling, naming its replacement and removal release.
 
     The single emitter of :class:`DeepwaveFutureWarning` in Deepwave, so that
     every deprecated name says the same three things in the same words: what
     is going away, what to write instead, and the release that removes it
-    (``DEPRECATION_REMOVAL_VERSION``). A deprecation cannot be added that
-    forgets one of them, and the one-line recipe for silencing every
-    deprecation at once is in the text the user is reading.
+    (defaulting to ``DEPRECATION_REMOVAL_VERSION``). A deprecation cannot be
+    added that forgets one of them, and the one-line recipe for silencing
+    every deprecation at once is in the text the user is reading.
 
     Args:
         subject: The deprecated spelling, as the user wrote it. A propagator
@@ -345,11 +324,13 @@ def warn_deprecated_name(
         detail: An optional sentence inserted before the filtering recipe,
             for a deprecation whose replacement needs more than its name (for
             example that a key was remapped rather than rejected).
+        removal_version: Earliest Deepwave release in which ``subject`` may be
+            removed. Defaults to ``DEPRECATION_REMOVAL_VERSION`` (``"0.4.0"``).
 
     """
     message = (
         f"{subject} is deprecated and will be removed in Deepwave "
-        f"{DEPRECATION_REMOVAL_VERSION}; use {replacement}."
+        f"{removal_version}; use {replacement}."
     )
     if detail:
         message = f"{message} {detail}"
@@ -357,8 +338,6 @@ def warn_deprecated_name(
         f"{message} Silence this with warnings.filterwarnings('ignore', "
         "category=deepwave.DeepwaveFutureWarning).",
         DeepwaveFutureWarning,
-        # ``stacklevel`` is counted from this function's caller and
-        # ``warn_at_user_call``'s fallback from its own, one frame lower.
         stacklevel + 1,
     )
 

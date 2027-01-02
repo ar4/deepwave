@@ -5,7 +5,8 @@ and auxiliary state. A tree specification containing these types has no JSON
 serialisation contract: its context includes run metadata.
 """
 
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 import torch.utils._pytree as _torch_pytree
 
@@ -24,7 +25,7 @@ def register(
     cls: type[Any],
     flatten_fn: Callable[[Any], tuple[list[Any], Any]],
     unflatten_fn: Callable[[Any, Any], Any],
-    flatten_with_keys_fn: Optional[Callable[[Any], tuple[list[Any], Any]]] = None,
+    flatten_with_keys_fn: Callable[[Any], tuple[list[Any], Any]] | None = None,
 ) -> bool:
     """Register a container, preserving an existing registration on reload."""
     if cls not in _torch_pytree.SUPPORTED_NODES:

@@ -18,7 +18,7 @@ workflow (``docs/example_custom_imaging_condition.rst``). The CPU backends were
 unaffected: the ones that use intra-shot spatial parallelism allocate no
 scratch at all.
 
-**All nine compiled propagators were affected**, not only the six with a
+**All ten compiled propagators were affected**, not only the six with a
 plain positional-model signature. The Born family (``scalar_born``,
 ``acoustic_born``, ``elastic_born``) and ``elastic(surface_method="pm")`` are
 covered by the second group of tests below; the PM case is the only coverage
@@ -34,8 +34,9 @@ engine, on both devices, so neither the scratch-zeroing nor a future change to
 the chunking can regress it unnoticed.
 """
 
+import warnings
 from collections.abc import Callable, Sequence
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import torch
@@ -45,7 +46,10 @@ import deepwave
 from deepwave import vpvsrho_to_lambmubuoyancy
 
 DTYPE = torch.float64
-NY, NX, NT, N_SHOTS = 30, 34, 150, 3
+# Compact grid with NT=48 (>= 6 chunks at callback_frequency=7 with non-zero
+# remainder, enough steps for waves to traverse the domain and populate every
+# model gradient across all 3 shots). Do not shrink NT below 48.
+NY, NX, NT, N_SHOTS = 22, 24, 48, 3
 DX, DT = 5.0, 0.0005
 PML_FREQ = 25.0
 
@@ -59,11 +63,12 @@ Build = Callable[[torch.device], tuple[Any, tuple, dict, list[torch.Tensor]]]
 # source/receiver component suffixes its 2-D signature uses.
 CASES = {
     "scalar": ([1500.0], "", ""),
-    "acoustic": ([1500.0, 2200.0], "_p", "_p"),
+    "acoustic": ([1500.0, 2200.0], "_volume_rate", "_p"),
     "viscoacoustic": ([1500.0, 2200.0, 40.0], "_pressure_rate", "_p"),
-    "elastic": ([1.2e10, 0.8e10, 1 / 2200.0], "_p", "_p"),
+    "elastic": ([1.2e10, 0.8e10, 1 / 2200.0], "_pressure_rate", "_p"),
     "acoustic_vti": ([1.2e10, 0.4e10, 1.0e10, 1 / 2200.0], "_sigma_v", "_y"),
     "elastic_vti": ([1.2e10, 0.4e10, 1.0e10, 0.5e10, 1 / 2200.0], "_y", "_y"),
+    "viscoelastic": ([1.2e10, 0.8e10, 1 / 2200.0, 40.0, 35.0], "_pressure_rate", "_p"),
 }
 
 
@@ -105,7 +110,7 @@ def _simple_build(name: str) -> Build:
             f"source_locations{source_suffix}": sources,
             f"receiver_locations{receiver_suffix}": receivers,
         }
-        if name == "viscoacoustic":
+        if name in ("viscoacoustic", "viscoelastic"):
             # The frequency Q is specified at; required on the attenuating
             # propagators, refused on the rest.
             kwargs["q_freq"] = PML_FREQ
@@ -130,7 +135,7 @@ def _scalar_born_build(device: torch.device) -> tuple[Any, tuple, dict, list]:
         "dv": dv,
         "source_amplitudes": amplitudes,
         "source_locations": sources,
-        "receiver_locations": receivers,
+        "sc_receiver_locations": receivers,
     }
     return deepwave.scalar_born, (v, DX, DT), kwargs, [v, dv]
 
@@ -218,7 +223,7 @@ EXTRA_CASES: dict[str, Build] = {
 
 
 def _gradients(
-    build: Build, device: torch.device, callback_frequency: Optional[int]
+    build: Build, device: torch.device, callback_frequency: int | None
 ) -> list[torch.Tensor]:
     """Runs one propagation and returns the gradient of every model.
 
@@ -230,7 +235,9 @@ def _gradients(
     if callback_frequency is not None:
         kwargs["backward_callback"] = lambda state: None
         kwargs["callback_frequency"] = callback_frequency
-    out = function(*args, **kwargs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        out = function(*args, **kwargs)
     # Sum every non-empty output tensor: the multi-component propagators
     # return a long list in which the channels this survey did not request are
     # empty, and several return wavefields as well as receiver amplitudes.
@@ -260,7 +267,9 @@ def _assert_chunking_invariant(
     )
     for callback_frequency in callback_frequencies:
         chunked = _gradients(build, device, callback_frequency)
-        for index, (actual, expected) in enumerate(zip(chunked, reference)):
+        for index, (actual, expected) in enumerate(
+            zip(chunked, reference, strict=True)
+        ):
             relative = ((actual - expected).norm() / expected.norm()).item()
             assert relative < 1e-10, (
                 f"{name} on {device}, model {index}: gradient with "
@@ -312,9 +321,14 @@ def test_born_and_pm_model_gradient_is_independent_of_callback_frequency_cpu(
     slowest propagators in the file; 7 does not divide ``NT``, so the last
     chunk is short.
     """
-    _assert_chunking_invariant(
-        EXTRA_CASES[name], name, torch.device("cpu"), callback_frequencies=(1, 7)
-    )
+    import warnings
+
+    with warnings.catch_warnings():
+        if name == "scalar_born":
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        _assert_chunking_invariant(
+            EXTRA_CASES[name], name, torch.device("cpu"), callback_frequencies=(1, 7)
+        )
 
 
 @pytest.mark.parametrize("name", sorted(EXTRA_CASES))

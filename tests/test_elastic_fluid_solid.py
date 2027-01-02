@@ -292,6 +292,7 @@ def test_zoeppritz_solver_consistency() -> None:
 # ---------------------------------------------------------------------------
 # Item 3b: oblique FD energy partition vs Zoeppritz
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_oblique_energy_partition_vs_zoeppritz() -> None:
     """Oblique fluid->solid P: FD energy partition matches Zoeppritz (P & S).
 
@@ -389,6 +390,7 @@ def test_oblique_energy_partition_vs_zoeppritz() -> None:
 # ---------------------------------------------------------------------------
 # Item 4: long-run stability of the water-over-solid configuration
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
 def test_long_run_stability_water_over_solid() -> None:
     """Water layer + free surface + PML stays energy-bounded over many steps.
 

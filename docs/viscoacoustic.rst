@@ -6,7 +6,7 @@ Viscoacoustic (attenuating) wave equation
    Stability: **experimental** -- the label records that this propagator has
    never appeared in a release, so ``0.1.0`` is the first time real use meets
    its design. It is not a lesser promise: its interface is frozen exactly as
-   the other eight propagators' are, calling it emits no warning about its
+   the other nine propagators' are, calling it emits no warning about its
    maturity, and every other Deepwave promise applies to it unchanged. See
    :doc:`stability`.
 
@@ -48,6 +48,17 @@ Minimal example
         pml_freq=25,
     )
     out.receiver_amplitudes_p  # shape [1, 1, 200]
+
+.. note::
+
+   **Switching from** :func:`deepwave.acoustic`. Two things change on the
+   source side: ``viscoacoustic`` takes ``source_amplitudes_pressure_rate`` /
+   ``sources={"pressure_rate": ...}`` (units Pa/s) instead of ``acoustic``'s
+   ``source_amplitudes_volume_rate`` (units 1/s), so to match lossless
+   ``acoustic`` waveforms as :math:`Q \to \infty`, multiply the
+   ``volume_rate`` source by the local bulk modulus :math:`K = \rho v^2`
+   (see :doc:`units`). The pressure receiver channel stays
+   ``receiver_locations_p`` / ``out.receiver_amplitudes_p``.
 
 Governing equations
 ^^^^^^^^^^^^^^^^^^^^
@@ -168,7 +179,7 @@ Here :math:`h=\texttt{out.info.internal_dt}` is the internal time step;
 :math:`n` indexes that internal clock. The velocity update is the acoustic one.
 Writing
 :math:`\theta = \nabla\!\cdot\!\mathbf{v}^{\,n+1/2}` for the (PML-augmented)
-divergence at the half time level, the memory variable is advanced with an
+divergence at the half time level, the memory variable is advanced with a
 Crank--Nicolson (trapezoidal) step centred at
 :math:`n+1/2`, and the pressure uses the time-centred average
 :math:`r^{\,n+1/2}=(r^n+r^{n+1})/2`:
@@ -237,8 +248,9 @@ one; larger strides use the documented temporal quadrature approximation
 (see :doc:`operator_contract`). The reciprocity test interchanges pressure
 sources and receivers in a homogeneous medium; it does not establish
 unweighted reciprocity for arbitrary heterogeneous direct pressure forcing.
-The full derivation is in
-the header of ``src/deepwave/viscoacoustic.c``.
+The exact symbolic derivation and rational adjoint proof live in
+``scripts/generate_physics.py`` (generating the C/CUDA kernels under
+``src/deepwave/native/physics_gen/``).
 
 Units and locations
 ^^^^^^^^^^^^^^^^^^^^
@@ -298,10 +310,9 @@ Crank--Nicolson update, summed into the pressure update; all of them are
 carried in ``auxiliary_state``, so the output fields do not change with
 ``L``. Supported on the
 eager Python backend and the compiled C/CUDA backend (what ``backend="auto"``,
-the default, resolves to for this propagator; on the compiled backend it
-cannot be combined with ``storage_compression=True`` or per-shot batched
-models; the ``"torch_compile"`` Python mode does not
-implement it). The default ``q_n_mechanisms=1`` single-mechanism case is unchanged
+the default, resolves to for this propagator, including with
+``storage_compression=True``, ``Storage(dtype=torch.bfloat16)``, and per-shot
+batched models). The default ``q_n_mechanisms=1`` single-mechanism case is unchanged
 and remains the common choice in seismic viscoacoustic FWI.
 
 The band fit uses the weak-attenuation (large-``Q``) approximation. Unlike the
@@ -368,6 +379,17 @@ quality factor. Reproduce a centre value with::
                  q_band=(10.0, 1000.0))
     actual_q = m.real / m.imag
 
+Because ``v`` is the **relaxed** (:math:`\omega \to 0`) speed and
+:math:`m(\omega) = M(\omega)/K` depends only on ``q`` (not on ``v``), the
+phase velocity in :eq:`phase_and_alpha` is
+:math:`c(\omega) = v / \operatorname{Re}\!\left(1 / \sqrt{m(\omega)}\right)`.
+To choose the relaxed input ``v`` that achieves a desired target phase speed
+``c_target`` at a reference frequency ``f0``::
+
+    m_f0 = response(q, torch.tensor([f0], dtype=q.dtype, device=q.device),
+                    q_n_mechanisms=3, q_band=(5.0, 50.0))[..., 0]
+    v_relaxed = c_target * (1.0 / m_f0.sqrt()).real
+
 Specifying sources and receivers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -391,3 +413,14 @@ The equivalent flat ``source_amplitudes_*``/``source_locations_*``/
 ``receiver_locations_p`` keywords are equally permanent and
 produce bit-identical results; giving one channel in both forms
 raises. See :doc:`usage` for the full vocabulary.
+
+.. note::
+
+   **Negative** ``dt`` **(discrete time reversal).** Passing a negative ``dt``
+   performs exact discrete Crank--Nicolson time reversal of the GSLS
+   recurrence (see :doc:`usage` for the ``step_ratio == 1`` 1-step velocity
+   advance and ``initial_state={"auxiliary_state": fwd.auxiliary_state}``
+   setup). Because physical attenuation is dissipative forward in time,
+   running it backwards amplifies wave energy exponentially over many
+   attenuation periods; use ``dt < 0`` only for short-time discrete
+   reversibility checks rather than long-time imaging.

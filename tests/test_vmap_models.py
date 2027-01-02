@@ -23,7 +23,9 @@ any model are pinned to their ``NotImplementedError`` rather than skipped,
 so that a change either way is visible here.
 """
 
-from typing import Any, Callable
+import warnings
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -49,6 +51,7 @@ _POSITIONAL_MODELS = {
     "elastic": ("lamb", "mu", "buoyancy"),
     "elastic_born": ("lamb", "mu", "buoyancy"),
     "elastic_vti": ("c11", "c13", "c33", "c55", "buoyancy"),
+    "viscoelastic": ("lamb", "mu", "buoyancy", "q_k", "q_s"),
 }
 
 #: The remaining model arguments, which are passed by keyword.
@@ -58,8 +61,8 @@ _KEYWORD_MODELS = {
     "elastic_born": ("dlamb", "dmu", "dbuoyancy"),
 }
 
-#: The propagators that reject ``vmap`` over any of their models outright.
-_REJECT_VMAP = ("acoustic_born", "elastic_born")
+#: All ten propagators support ``vmap`` on both compiled and eager backends.
+_REJECT_VMAP: tuple[str, ...] = ()
 
 #: The channel suffix these propagators' survey keywords carry, where it is
 #: not derived from the spec. The two scalar propagators have no suffix at
@@ -73,8 +76,8 @@ def _model_names(name: str) -> tuple[str, ...]:
     return _POSITIONAL_MODELS[name] + _KEYWORD_MODELS.get(name, ())
 
 
-def _survey_kwargs(name: str, ndim: int) -> dict[str, Any]:
-    """A minimal valid keyword set for ``name`` on the eager backend."""
+def _survey_kwargs(name: str, ndim: int, backend: str = "compiled") -> dict[str, Any]:
+    """A minimal valid keyword set for ``name`` on the given backend."""
     g = _grid(ndim)
     n, nt, dt = g["n"], g["nt"], g["dt"]
     src, src_loc, rec_loc = _survey(ndim, n, nt, dt)
@@ -89,7 +92,7 @@ def _survey_kwargs(name: str, ndim: int) -> dict[str, Any]:
         # Explicit rather than read from the (batched, and so extremum-less)
         # models -- see deepwave._common.velocity_extremes.
         "max_vel": 2500.0,
-        "backend": "eager",
+        "backend": backend,
         f"source_amplitudes{prefix}": src,
         f"source_locations{prefix}": src_loc,
     }
@@ -98,7 +101,7 @@ def _survey_kwargs(name: str, ndim: int) -> dict[str, Any]:
     if spec.has_bg_receivers:
         bg = "bg_receiver_locations" + ("" if name == "scalar_born" else "_p")
         kwargs[bg] = rec_loc
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = 25.0
     return kwargs
 
@@ -120,9 +123,10 @@ def _models(name: str, ndim: int) -> tuple[list[torch.Tensor], dict[str, torch.T
     ]
     keyword = {}
     for key in _KEYWORD_MODELS.get(name, ()):
-        # A non-zero scattering model, so that a Born propagator's scattered
-        # receiver data is not identically zero.
-        keyword[key] = m["v"].clone() * 1e-3
+        # A non-zero scattering model scaled to its background parameter, so
+        # each perturbation contributes meaningfully to the scattered data.
+        base_key = key[1:] if key.startswith("d") and key[1:] in m else "v"
+        keyword[key] = m[base_key].clone() * 1e-3
     return positional, keyword
 
 
@@ -137,11 +141,11 @@ def _receiver(out: tuple[torch.Tensor, ...]) -> torch.Tensor:
 
 
 def _make_call(
-    name: str, model: str, ndim: int
+    name: str, model: str, ndim: int, backend: str = "compiled"
 ) -> tuple[Callable[[torch.Tensor], torch.Tensor], torch.Tensor]:
     """``(f, batch)``: ``f`` runs ``name`` with ``model`` replaced by its argument."""
     positional, keyword = _models(name, ndim)
-    kwargs = _survey_kwargs(name, ndim)
+    kwargs = _survey_kwargs(name, ndim, backend=backend)
     kwargs.update(keyword)
     grid_spacing = 5.0 if ndim == 2 else [5.0] * ndim
     fn = getattr(deepwave, name)
@@ -177,15 +181,24 @@ def _make_call(
     return f, batch
 
 
-def _check_vmap_over_one_model(name: str, model: str, ndim: int = 2) -> None:
+def _check_vmap_over_one_model(
+    name: str, model: str, ndim: int = 2, backend: str = "compiled"
+) -> None:
     """``vmap`` over ``model`` runs and agrees with the equivalent loop."""
-    f, batch = _make_call(name, model, ndim)
+    f, batch = _make_call(name, model, ndim, backend=backend)
     if name in _REJECT_VMAP:
         with pytest.raises(NotImplementedError, match="vmap"):
             vmap(f)(batch)
         return
-    batched = vmap(f)(batch)
-    looped = torch.stack([f(entry) for entry in batch])
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*minimum non-zero velocity.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        batched = vmap(f)(batch)
+        looped = torch.stack([f(entry) for entry in batch])
     scale = float(looped.abs().max())
     assert scale > 0.0, f"{name}/{model}: the probe recorded nothing"
     spread = float((looped[0] - looped[-1]).abs().max())
@@ -197,13 +210,14 @@ def _check_vmap_over_one_model(name: str, model: str, ndim: int = 2) -> None:
     torch.testing.assert_close(batched, looped, rtol=0.0, atol=1e-12 * scale)
 
 
+@pytest.mark.parametrize("backend", ["compiled", "eager"])
 @pytest.mark.parametrize(
     ("name", "model"),
     [(name, model) for name in PROPAGATOR_NAMES for model in _model_names(name)],
 )
-def test_vmap_over_each_model_2d(name: str, model: str) -> None:
+def test_vmap_over_each_model_2d(name: str, model: str, backend: str) -> None:
     """Each propagator's each model argument, batched on its own, in 2-D."""
-    _check_vmap_over_one_model(name, model)
+    _check_vmap_over_one_model(name, model, backend=backend)
 
 
 @pytest.mark.parametrize("model", ["c11", "c13", "c33", "c55", "buoyancy", "c66"])
@@ -232,8 +246,15 @@ def test_vmap_over_each_elastic_vti_model_3d(model: str) -> None:
         else positional[_POSITIONAL_MODELS["elastic_vti"].index(model)]
     )
     batch = torch.stack([target, target * 1.001, target * 1.002])
-    batched = vmap(f)(batch)
-    looped = torch.stack([f(entry) for entry in batch])
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*minimum non-zero velocity.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        batched = vmap(f)(batch)
+        looped = torch.stack([f(entry) for entry in batch])
     scale = float(looped.abs().max())
     assert scale > 0.0, model
     torch.testing.assert_close(batched, looped, rtol=0.0, atol=1e-12 * scale)

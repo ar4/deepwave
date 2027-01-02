@@ -52,8 +52,8 @@ import contextlib
 import inspect
 import math
 import warnings
-from collections.abc import Iterator
-from typing import Any, Callable, Optional
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import pytest
 import torch
@@ -128,6 +128,8 @@ def _models(name: str, v: torch.Tensor) -> dict[str, torch.Tensor]:
         "v": v,
         "rho": rho,
         "q": 40.0 * constant,
+        "q_k": 40.0 * constant,
+        "q_s": 30.0 * constant,
         "qp": 40.0 * constant,
         "qs": 30.0 * constant,
         "lamb": lamb,
@@ -166,9 +168,10 @@ def _scatterers() -> dict[str, torch.Tensor]:
 
 
 def _wavelet(nt: int) -> torch.Tensor:
-    return (
-        deepwave.wavelets.ricker(FREQ, nt, DT, 1.5 / FREQ).to(DTYPE).reshape(1, 1, -1)
-    )
+    # Keep the Ricker peak inside [0, nt * DT] (for NT=30, DT=0.001 -> 0.03 s,
+    # 1.5 / 25 = 0.06 s would sit past the end of the trace).
+    peak_time = min(1.5 / FREQ, 0.35 * nt * DT)
+    return deepwave.wavelets.ricker(FREQ, nt, DT, peak_time).to(DTYPE).reshape(1, 1, -1)
 
 
 def _call(
@@ -178,7 +181,7 @@ def _call(
     source_cell: tuple[int, int],
     *,
     nt: int = NT,
-    models: Optional[dict[str, torch.Tensor]] = None,
+    models: dict[str, torch.Tensor] | None = None,
     **overrides: Any,
 ) -> Any:
     """Run ``name`` on the shared small grid, returning its output tuple.
@@ -220,7 +223,7 @@ def _call(
     if spec.has_bg_receivers:
         bg_channel = spec.bg_receiver_channels(2)[0]
         kwargs[spec.bg_receiver_locations_kwarg(bg_channel)] = locations
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = FREQ
     kwargs.update(overrides)
     return function(*positional, DX, DT, **kwargs)
@@ -416,7 +419,10 @@ def _cell_local_errors(
 
         adjoint = gradient[cell].item()
         difference = _central_difference(loss_at, v, cell, step)
-        errors[key] = abs(adjoint - difference) / max(abs(difference), 1e-300)
+        assert abs(difference) > 0.0, (
+            f"{name}: vacuous zero cell-local FD derivative at {key}={cell}"
+        )
+        errors[key] = abs(adjoint - difference) / abs(difference)
     return errors
 
 
@@ -570,12 +576,8 @@ def test_one_sided_difference_at_a_zero_shear_modulus() -> None:
 # (c) A batched model the maximum wave speed is read from
 # ---------------------------------------------------------------------------
 
-#: The propagators whose models ``vmap`` can be mapped over at all: the Born
-#: pairs reject a vmapped model outright, before ``max_vel`` is reached (see
-#: ``tests/test_torch_func_max_vel.py``).
-VMAP_PROPAGATORS: tuple[str, ...] = tuple(
-    name for name in PROPAGATORS if name not in ("acoustic_born", "elastic_born")
-)
+#: All ten propagators support ``vmap`` over their models.
+VMAP_PROPAGATORS: tuple[str, ...] = tuple(PROPAGATORS)
 
 
 @pytest.mark.parametrize("name", VMAP_PROPAGATORS)

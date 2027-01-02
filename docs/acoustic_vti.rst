@@ -6,7 +6,7 @@ Pseudo-acoustic VTI wave equation
    Stability: **experimental** -- the label records that this propagator has
    never appeared in a release, so ``0.1.0`` is the first time real use meets
    its design. It is not a lesser promise: its interface is frozen exactly as
-   the other eight propagators' are, calling it emits no warning about its
+   the other nine propagators' are, calling it emits no warning about its
    maturity, and every other Deepwave promise applies to it unchanged. See
    :doc:`stability`.
 
@@ -99,9 +99,10 @@ scalars: the normal stress **across** the symmetry axis :math:`\sigma_H`
 \sigma_{yy}` in 3D, :math:`\sigma_H = \sigma_{xx}` in 2D) and the normal
 stress **along** the symmetry axis :math:`\sigma_V`
 (:math:`\sigma_V = \sigma_{zz}` in 3D, :math:`\sigma_V = \sigma_{yy}` in 2D).
-The ``v`` and ``h`` suffixes read as vertical and horizontal only because
-the symmetry axis is conventionally drawn vertical; Deepwave attaches no
-orientation to any dimension, so read them as along and across that axis. With :math:`b = 1/\rho` the buoyancy and
+The ``v`` and ``h`` suffixes read as vertical and horizontal because the
+symmetry axis is fixed to dimension 0 (the slowest spatial axis, ``z`` in 3-D
+and ``y`` in 2-D) by construction, so read them as along and across that
+symmetry axis. With :math:`b = 1/\rho` the buoyancy and
 the symmetry axis along the slowest spatial dimension :math:`z` (drop :math:`y`
 in 2D), the system is
 
@@ -192,20 +193,32 @@ Where :math:`\epsilon \ne \delta`, a point source in the pseudo-acoustic VTI
 system emits, in addition to the qP wave, a spurious diamond/rhombic
 **pseudo-shear** wave -- the kinematic remnant of the shear wave that the
 ``V_S = 0`` approximation is supposed to remove. This is intrinsic to the
-formulation, not a numerical defect. The optional helper
-:func:`deepwave.anisotropy.source_taper` mitigates it, following Duveneck et
-al. (2008), by blending :math:`c_{13}` towards the locally elliptical value
-:math:`\sqrt{c_{11}c_{33}}` (:math:`\delta \to \epsilon`, for which no
-pseudo-shear is emitted) within a small raised-cosine radius of each source.
+formulation, not a numerical defect.
 
-What it returns is a **modified** :math:`c_{13}` model, not a mask: the
-propagator you then hand it to is running on a medium that differs from the
-one you built, within ``radius`` cells of every source, where the anisotropy
-has been made elliptical. That is what suppresses the artefact, but it also
-means the near-source wavefield is not your model's wavefield, and a gradient
-taken with respect to the tapered :math:`c_{13}` is not the gradient with
-respect to yours there. Keep the radius to a few cells, and leave the helper
-alone if the near-source medium is what you are trying to recover.
+For a standard isotropic ``pressure_rate`` source (which injects equal
+amplitudes into :math:`\sigma_v` and :math:`\sigma_h`), use
+:func:`deepwave.anisotropy.isotropic_source_taper`: it blends both
+:math:`c_{11}` and :math:`c_{13}` towards :math:`c_{33}`
+(:math:`\epsilon, \delta \to 0`, locally isotropic) within a raised-cosine
+radius of each source, suppressing the pseudo-shear mode by roughly two orders
+of magnitude. Alternatively, :func:`deepwave.anisotropy.elliptical_source_taper`
+(previously named ``source_taper``, now deprecated for removal in ``0.4.0``)
+blends only :math:`c_{13}` towards the elliptical value :math:`\sqrt{c_{11}c_{33}}`
+(:math:`\delta \to \epsilon`, following Duveneck et al., 2008); because an
+elliptical medium with :math:`c_{11} \ne c_{33}` has a non-isotropic qP stress
+eigenvector :math:`(\sigma_v, \sigma_h) \propto (1, \sqrt{c_{11}/c_{33}})`,
+:func:`~deepwave.anisotropy.elliptical_source_taper` should be paired with
+eigenvector ``sigma_v`` / ``sigma_h`` injection rather than equal
+``pressure_rate``.
+
+Both helpers return **modified** stiffness tensors, not a mask: the propagator
+you then hand them to is running on a medium that differs from the one you
+built within ``radius`` cells of every source. That is what suppresses the
+artefact, but it also means the near-source wavefield is not your model's
+wavefield, and a gradient taken with respect to the tapered model is not the
+gradient with respect to yours there. Keep the radius to a few cells, and
+leave the helper alone if the near-source medium is what you are trying to
+recover.
 
 Correctness
 ^^^^^^^^^^^

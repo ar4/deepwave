@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from typing import TYPE_CHECKING
@@ -243,16 +244,18 @@ def test_segmented_hicks_inference_matches_direct() -> None:
         "pml_width": 5,
         "backend": "compiled",
     }
-    direct = deepwave.scalar(model, 5.0, dt, source_amplitudes=source, **kwargs)
-    segmented = deepwave.checkpointing.run_segments(
-        deepwave.scalar,
-        [model],
-        5.0,
-        dt,
-        {"source_amplitudes": source},
-        n_segments=2,
-        **kwargs,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        direct = deepwave.scalar(model, 5.0, dt, source_amplitudes=source, **kwargs)
+        segmented = deepwave.checkpointing.run_segments(
+            deepwave.scalar,
+            [model],
+            5.0,
+            dt,
+            {"source_amplitudes": source},
+            n_segments=2,
+            **kwargs,
+        )
     assert direct.info.pml_freq == segmented.info.pml_freq
     torch.testing.assert_close(
         direct.receiver_amplitudes, segmented.receiver_amplitudes, rtol=0, atol=0
@@ -361,7 +364,7 @@ def test_retained_history_backward_overlap(
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             observed = list(pool.map(concurrent, (0, 1)))
-        for actual, reference in zip(observed, expected):
+        for actual, reference in zip(observed, expected, strict=True):
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
@@ -388,16 +391,23 @@ def test_segmented_inference_accepts_cpu_geometry_and_masks() -> None:
         "max_vel": 1600.0,
         "pml_width": 2,
     }
-    direct = deepwave.scalar(model, 5.0, 0.001, source_amplitudes=source, **kwargs)
-    segmented = deepwave.checkpointing.run_segments(
-        deepwave.scalar,
-        [model],
-        5.0,
-        0.001,
-        {"source_amplitudes": source},
-        2,
-        **kwargs,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*At least six grid cells per wavelength.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings("ignore", category=deepwave.PmlFreqInferenceWarning)
+        direct = deepwave.scalar(model, 5.0, 0.001, source_amplitudes=source, **kwargs)
+        segmented = deepwave.checkpointing.run_segments(
+            deepwave.scalar,
+            [model],
+            5.0,
+            0.001,
+            {"source_amplitudes": source},
+            2,
+            **kwargs,
+        )
     assert segmented.info.pml_freq == direct.info.pml_freq
     torch.testing.assert_close(
         segmented.receiver_amplitudes, direct.receiver_amplitudes, rtol=0, atol=0

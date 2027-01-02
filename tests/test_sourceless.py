@@ -11,7 +11,7 @@ wavefield arguments or inside an ``initial_state`` bundle.
 """
 
 import warnings
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import torch
@@ -42,7 +42,7 @@ def _extras(name: str) -> dict[str, Any]:
         return {"dv": zeros}
     if name == "elastic_born":
         return {"dlamb": zeros}
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         return {"q_freq": 15.0}
     return {}
 
@@ -105,7 +105,7 @@ def test_sourceless_call_infers_ndim(name: str, mode: str) -> None:
     for field in deepwave.wavefield_names(name, NDIM):
         if field == "auxiliary_state":
             continue
-        value: Optional[torch.Tensor] = getattr(out, field)
+        value: torch.Tensor | None = getattr(out, field)
         assert value is not None
         assert value.shape[0] == 1
         assert torch.isfinite(value).all()

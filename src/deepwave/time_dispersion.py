@@ -98,118 +98,48 @@ is promised.
 
 import math
 from collections.abc import Sequence
-from typing import Optional, Union
 
 import torch
 
-from deepwave._common import cfl_condition_n as _cfl_condition_n
-from deepwave._common import set_grid_spacing as _set_grid_spacing
+from deepwave._engine.discretise import cfl_condition_n as _cfl_condition_n
+from deepwave._engine.discretise import set_grid_spacing as _set_grid_spacing
+from deepwave._engine.validation import check_strict_float as _check_strict_float
+from deepwave._engine.validation import check_strict_int as _check_strict_int
+from deepwave._engine.validation import irfft_grad_safe as _irfft_grad_safe
 from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
 from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
 
-__all__ = [
-    "cfl_internal_dt",
-    "correct_receivers",
-    "correct_source",
-]
+__all__ = ["cfl_internal_dt", "correct_receivers", "correct_source"]
 
 
 def _validate_transform_args(
-    signal: torch.Tensor,
-    internal_dt: float,
-    nt_out: Optional[int],
+    signal: torch.Tensor, internal_dt: float, nt_out: int | None
 ) -> None:
-    """Validate the shared arguments of the two public transforms.
-
-    Args:
-        signal: The tensor to be transformed.
-        internal_dt: The internal (leapfrog) time step.
-        nt_out: The requested output length, or None.
-
-    Raises:
-        TypeError: If ``signal`` is not a tensor, ``internal_dt`` is not a
-            float, or ``nt_out`` is not an int.
-        ValueError: If ``signal`` has no dimensions, is not ``float32`` or
-            ``float64``, ``internal_dt`` is not a finite positive number, or
-            ``nt_out`` is not positive.
-    """
     if not isinstance(signal, torch.Tensor):
         raise _DeepwaveTypeError("signal must be a torch.Tensor.")
     if signal.dim() == 0:
         raise _DeepwaveValueError("signal must have at least one dimension.")
     if signal.dtype not in (torch.float32, torch.float64):
         raise _DeepwaveValueError(
-            f"signal must be a float32 or float64 tensor, got {signal.dtype}.",
+            f"signal must be a float32 or float64 tensor, got {signal.dtype}."
         )
-    try:
-        internal_dt = float(internal_dt)
-    except (TypeError, ValueError) as e:
-        raise _DeepwaveTypeError("internal_dt must be a float.") from e
-    if not (math.isfinite(internal_dt) and internal_dt > 0):
+    dt_f = _check_strict_float(internal_dt, "internal_dt", finite=False)
+    if not (math.isfinite(dt_f) and dt_f > 0):
         raise _DeepwaveValueError("internal_dt must be a finite positive number.")
-    if nt_out is not None:
-        if not isinstance(nt_out, int) or isinstance(nt_out, bool):
-            raise _DeepwaveTypeError("nt_out must be an int.")
-        if nt_out <= 0:
-            raise _DeepwaveValueError("nt_out must be positive.")
+    if nt_out is not None and _check_strict_int(nt_out, "nt_out") <= 0:
+        raise _DeepwaveValueError("nt_out must be positive.")
 
 
-def _transform(
-    signal: torch.Tensor,
-    inverse: bool,
-    nt_out: Optional[int],
-) -> torch.Tensor:
-    """Remap a signal's spectrum along the leapfrog dispersion relation.
-
-    The corrected signal ``y`` of length ``nt_out`` (sampled at
-    ``internal_dt``) has spectrum ``Y(w) = X(g(w))``, where ``X`` is the exact
-    discrete-time Fourier transform of the finite input ``signal`` and ``w``
-    ranges over the output rFFT grid ``w_k = 2*pi*k / (nt_out*internal_dt)``.
-    The remap ``g`` is the leapfrog dispersion relation:
-
-    * ``inverse=False`` (source pre-correction): ``g(w) = Omega(w) =
-      (2/dt) sin(w dt/2)``, so content the caller placed at physical frequency
-      ``Omega`` ends up at the simulation frequency ``omega(Omega)``.
-    * ``inverse=True`` (receiver post-correction): ``g(w) = omega(w) =
-      (2/dt) arcsin(w dt/2)``, moving recorded content at simulation frequency
-      ``omega`` back to the physical frequency ``Omega(omega)``. Output
-      frequencies above ``2/dt`` (where ``arcsin`` is undefined) are zeroed;
-      no physical content can live there.
-
-    Evaluating ``X`` at the (generally off-grid) remapped frequencies is done
-    via the DTFT sum ``X(nu) = sum_n signal_n exp(-i nu n dt)`` rather than
-    interpolating between FFT bins. This evaluates the finite-record spectrum
-    at remapped frequencies; finite-record remapping remains approximate, with
-    content outside the retained band lost.
-
-    Args:
-        signal: Real tensor of shape ``[..., nt]``; the time axis is the last
-            dimension and is treated as sampled at ``internal_dt``.
-        inverse: Selects the remap direction (see above).
-        nt_out: Length of the output time axis. Defaults to the input length.
-
-    Returns:
-        The remapped real tensor of shape ``[..., nt_out]``, same dtype and
-        device as ``signal``.
-    """
+def _transform(signal: torch.Tensor, inverse: bool, nt_out: int | None) -> torch.Tensor:
     nt_in = signal.shape[-1]
     nt_out_ = nt_in if nt_out is None else int(nt_out)
     if signal.numel() == 0 or nt_in == 0:
-        out_shape = (*signal.shape[:-1], nt_out_)
-        return signal.new_zeros(out_shape) + signal.sum() * 0
+        return signal.new_zeros((*signal.shape[:-1], nt_out_)) + signal.sum() * 0
 
-    device = signal.device
-    real_dtype = signal.dtype
+    device, real_dtype = signal.device, signal.dtype
     complex_dtype = torch.complex128 if real_dtype == torch.float64 else torch.complex64
-
-    # On the output rFFT grid, w*dt/2 = pi*k/nt_out. Work in these
-    # dimensionless units because dt cancels from the DTFT phase; explicitly
-    # forming frequencies in rad/s can overflow for finite positive dt.
-    n_out_freq = nt_out_ // 2 + 1
-    k = torch.arange(n_out_freq, dtype=torch.float64, device=device)
+    k = torch.arange(nt_out_ // 2 + 1, dtype=torch.float64, device=device)
     half = math.pi * k / nt_out_
-
-    # Remapped frequencies nu*dt and the receiver (arcsin) validity mask.
     if inverse:
         valid = half <= 1.0
         nu_dt = 2.0 * torch.arcsin(half.clamp(max=1.0))
@@ -217,28 +147,23 @@ def _transform(
         valid = torch.ones_like(half, dtype=torch.bool)
         nu_dt = 2.0 * torch.sin(half)
 
-    # Exact DTFT of the finite input at the remapped frequencies:
-    #   Y_k = sum_n signal_n exp(-i nu_k n dt).
-    # Reduce the phase modulo 2*pi in float64 before casting so the complex
-    # exponential stays accurate even in the float32 path.
     n = torch.arange(nt_in, dtype=torch.float64, device=device)
-    phase = nu_dt.unsqueeze(-1) * n.unsqueeze(0)  # [n_out_freq, nt_in]
-    phase = phase - 2.0 * math.pi * torch.round(phase / (2.0 * math.pi))
-    phase = phase.to(real_dtype)
+    phase = nu_dt.unsqueeze(-1) * n.unsqueeze(0)
+    phase = (phase - 2.0 * math.pi * torch.round(phase / (2.0 * math.pi))).to(
+        real_dtype
+    )
     kernel = torch.complex(torch.cos(phase), -torch.sin(phase)).to(complex_dtype)
-
     spectrum = torch.matmul(signal.to(complex_dtype), kernel.transpose(0, 1))
     if inverse and not bool(valid.all()):
         spectrum = spectrum * valid.to(spectrum.dtype)
-
-    out: torch.Tensor = torch.fft.irfft(spectrum, n=nt_out_, dim=-1)
+    out: torch.Tensor = _irfft_grad_safe(spectrum, n=nt_out_, dim=-1)
     return out.to(real_dtype)
 
 
 def correct_source(
     source_amplitudes: torch.Tensor,
     internal_dt: float,
-    nt_out: Optional[int] = None,
+    nt_out: int | None = None,
 ) -> torch.Tensor:
     r"""Pre-correct a source wavelet for leapfrog time dispersion.
 
@@ -292,7 +217,7 @@ def correct_source(
 def correct_receivers(
     receiver_amplitudes: torch.Tensor,
     internal_dt: float,
-    nt_out: Optional[int] = None,
+    nt_out: int | None = None,
 ) -> torch.Tensor:
     r"""Post-correct recorded data for leapfrog time dispersion.
 
@@ -343,11 +268,11 @@ def correct_receivers(
 
 
 def cfl_internal_dt(
-    grid_spacing: Union[float, Sequence[float]],
+    grid_spacing: float | Sequence[float],
     dt: float,
     max_vel: float,
-    courant_number: Optional[float] = None,
-    ndim: Optional[int] = None,
+    courant_number: float | None = None,
+    ndim: int | None = None,
 ) -> float:
     """Return the internal (leapfrog) time step a propagator would use.
 
@@ -400,10 +325,20 @@ def cfl_internal_dt(
             raise _DeepwaveTypeError("ndim must be an int.")
         if ndim < 1:
             raise _DeepwaveValueError("ndim must be >= 1.")
-        spacing: Union[float, Sequence[float]] = _set_grid_spacing(grid_spacing, ndim)
+        spacing: float | Sequence[float] = _set_grid_spacing(grid_spacing, ndim)
     else:
+        from deepwave._engine.validation import _is_bool
+
+        if _is_bool(grid_spacing) or isinstance(grid_spacing, (str, bytes)):
+            raise _DeepwaveTypeError(
+                "grid_spacing must be a float or sequence of floats."
+            )
         try:
             float(grid_spacing)  # type: ignore[arg-type]
+        except OverflowError as exc:
+            raise _DeepwaveValueError(
+                "grid_spacing is too large to represent as a float."
+            ) from exc
         except (TypeError, ValueError):
             spacing = grid_spacing
         else:
@@ -414,10 +349,8 @@ def cfl_internal_dt(
                 "cfl_internal_dt(dx, dt, max_vel, ndim=2), or the sequence of "
                 "per-dimension spacings, [dx, dx]."
             )
-    inner_dt, _step_ratio = _cfl_condition_n(
-        spacing,
-        dt,
-        max_vel,
-        courant_number=courant_number,
+    dt_f = _check_strict_float(dt, "dt", positive=True)
+    inner_dt, _ = _cfl_condition_n(
+        spacing, dt_f, max_vel, courant_number=courant_number
     )
     return inner_dt

@@ -102,50 +102,48 @@ def test_jvp_receiver_equals_born(ndim: int) -> None:
         },
     )
     names = ab.acoustic_born_output_names(ndim)
-    d = dict(zip(names, out))
+    d = dict(zip(names, out, strict=True))
     assert torch.allclose(primal, d["bg_receiver_amplitudes_p"], atol=1e-12)
     assert torch.allclose(tangent, d["sc_receiver_amplitudes_p"], atol=1e-12)
 
 
 @pytest.mark.parametrize("ndim", [1, 2])
-def test_jvp_v_rho_tangent_vs_finite_difference(ndim: int) -> None:
-    """Jvp tangent matches a directional finite difference of acoustic."""
+def test_jvp_v_rho_tangent_matches_eager(ndim: int) -> None:
+    """Compiled jvp (v, rho) tangent matches eager jvp to machine precision."""
     v, rho, kwargs = _problem(ndim)
     dv = _interior_perturbation(v.shape, kwargs["pml_width"])
     drho = _interior_perturbation(v.shape, kwargs["pml_width"]) * 4.0
 
-    def f(v_: torch.Tensor, rho_: torch.Tensor) -> torch.Tensor:
-        return _rp(ndim, deepwave.acoustic(v_, rho_, 6.0, 4e-4, **kwargs))
+    def f(v_: torch.Tensor, rho_: torch.Tensor, backend: str) -> torch.Tensor:
+        return _rp(
+            ndim, deepwave.acoustic(v_, rho_, 6.0, 4e-4, backend=backend, **kwargs)
+        )
 
-    _, tangent = torch.func.jvp(f, (v, rho), (dv, drho))
-    eps = 1e-3
-    fd = (f(v + eps * dv, rho + eps * drho) - f(v - eps * dv, rho - eps * drho)) / (
-        2 * eps
-    )
-    assert (tangent - fd).abs().max() / fd.abs().max() < 1e-6
+    _, tan_c = torch.func.jvp(lambda a, b: f(a, b, "compiled"), (v, rho), (dv, drho))
+    _, tan_e = torch.func.jvp(lambda a, b: f(a, b, "eager"), (v, rho), (dv, drho))
+    assert torch.allclose(tan_c, tan_e, rtol=1e-11, atol=1e-11)
 
 
-def test_jvp_source_tangent_vs_finite_difference() -> None:
-    """A source-amplitude tangent matches a finite difference of acoustic."""
+def test_jvp_source_tangent_matches_eager() -> None:
+    """Compiled jvp source-amplitude tangent matches eager jvp."""
     ndim = 2
     v, rho, kwargs = _problem(ndim)
     samp = kwargs["source_amplitudes_volume_rate"]
     torch.manual_seed(2)
     dsamp = torch.randn_like(samp)
 
-    def f(s_: torch.Tensor) -> torch.Tensor:
+    def f(s_: torch.Tensor, backend: str) -> torch.Tensor:
         kw = dict(kwargs)
         kw["source_amplitudes_volume_rate"] = s_
-        return _rp(ndim, deepwave.acoustic(v, rho, 6.0, 4e-4, **kw))
+        return _rp(ndim, deepwave.acoustic(v, rho, 6.0, 4e-4, backend=backend, **kw))
 
-    _, tangent = torch.func.jvp(f, (samp,), (dsamp,))
-    eps = 1e-3
-    fd = (f(samp + eps * dsamp) - f(samp - eps * dsamp)) / (2 * eps)
-    assert (tangent - fd).abs().max() / fd.abs().max() < 1e-6
+    _, tan_c = torch.func.jvp(lambda s: f(s, "compiled"), (samp,), (dsamp,))
+    _, tan_e = torch.func.jvp(lambda s: f(s, "eager"), (samp,), (dsamp,))
+    assert torch.allclose(tan_c, tan_e, rtol=1e-11, atol=1e-11)
 
 
-def test_jvp_initial_wavefield_tangent_vs_finite_difference() -> None:
-    """An initial-wavefield tangent matches a finite difference of acoustic."""
+def test_jvp_initial_wavefield_tangent_matches_eager() -> None:
+    """Compiled jvp initial-wavefield tangent matches eager jvp."""
     ndim = 2
     v, rho, kwargs = _problem(ndim)
     pml_width = kwargs["pml_width"]
@@ -159,18 +157,24 @@ def test_jvp_initial_wavefield_tangent_vs_finite_difference() -> None:
     )
     dp0[interior] = torch.randn_like(dp0[interior])
 
-    def f(p0_: torch.Tensor) -> torch.Tensor:
+    def f(p0_: torch.Tensor, backend: str) -> torch.Tensor:
         return _rp(
             ndim,
             deepwave.acoustic(
-                v, rho, 6.0, 4e-4, initial_state={"pressure_0": p0_}, **kwargs
+                v,
+                rho,
+                6.0,
+                4e-4,
+                initial_state={"pressure_0": p0_},
+                origin=[0, 0],
+                backend=backend,
+                **kwargs,
             ),
         )
 
-    _, tangent = torch.func.jvp(f, (p0,), (dp0,))
-    eps = 1e-2
-    fd = (f(p0 + eps * dp0) - f(p0 - eps * dp0)) / (2 * eps)
-    assert (tangent - fd).abs().max() / fd.abs().max() < 1e-6
+    _, tan_c = torch.func.jvp(lambda p: f(p, "compiled"), (p0,), (dp0,))
+    _, tan_e = torch.func.jvp(lambda p: f(p, "eager"), (p0,), (dp0,))
+    assert torch.allclose(tan_c, tan_e, rtol=1e-11, atol=1e-11)
 
 
 def test_jvp_v_tangent_in_pml_warns() -> None:

@@ -1,20 +1,14 @@
-name: Publish accepted distributions
+name: Release & Publish
 
+# Triggered automatically when a version tag (v*) is pushed, or manually via
+# workflow_dispatch to test wheel builds without publishing.
+# PyPI Trusted Publisher is configured for:
+#   owner: ar4, repo: deepwave, workflow: publish.yml, environment: pypi
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
-    inputs:
-      build_run_id:
-        description: Accepted successful Build and test run ID
-        required: true
-        type: string
-      build_attempt:
-        description: Accepted run attempt (must be the current completed attempt)
-        required: true
-        type: string
-      release_tag:
-        description: Existing version tag on master history, for example v0.1.1
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -24,68 +18,273 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
-    if: github.repository == 'ar4/deepwave' && github.ref == 'refs/heads/master'
+  verify_metadata:
+    name: Verify version metadata, branch ancestry & CI gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
-    outputs:
-      artifact_id: ${{ steps.distributions.outputs.artifact-id }}
     steps:
-      # Only trusted master code runs here. No OIDC in this job.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
-          ref: master
           fetch-depth: 0
-          persist-credentials: false
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
-      - run: python -m pip install twine
-      - name: Validate source, required gates, explicit artifact IDs and exact bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BUILD_RUN_ID: ${{ inputs.build_run_id }}
-          BUILD_ATTEMPT: ${{ inputs.build_attempt }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: >-
-          python -m scripts.prepare_publication --run-id "$BUILD_RUN_ID"
-          --attempt "$BUILD_ATTEMPT" --tag "$RELEASE_TAG"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: distributions
-        with:
-          name: validated-distributions-a${{ github.run_attempt }}
-          path: accepted/publish/
-          retention-days: 90
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: publication-evidence-a${{ github.run_attempt }}
-          path: accepted/evidence/
-          retention-days: 90
-          if-no-files-found: error
-      - name: Save release summary
-        run: cat accepted/evidence/sha256sums.txt >> "$GITHUB_STEP_SUMMARY"
+          python-version: "3.12"
 
-  publish:
-    needs: validate
-    if: github.repository == 'ar4/deepwave' && github.ref == 'refs/heads/master'
+      - name: Check version consistency, master ancestry, and CI pass on tagged SHA
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          ver_text = Path("src/deepwave/_version.py").read_text(encoding="utf-8")
+          m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_text)
+          assert m, "Could not parse __version__ from src/deepwave/_version.py"
+          version = m.group(1)
+
+          cff = Path("CITATION.cff").read_text(encoding="utf-8")
+          cm = re.search(r'^version:\s*(\S+)', cff, re.MULTILINE)
+          assert cm and cm.group(1) == version, (
+              f"CITATION.cff version {cm.group(1) if cm else None!r} != {version!r}"
+          )
+
+          cmake = Path("CMakeLists.txt").read_text(encoding="utf-8")
+          active_cmake = "\n".join(
+              line.split("#", 1)[0] for line in cmake.splitlines()
+          )
+          assert (
+              "compress-all" not in active_cmake
+              and "compress-mode" not in active_cmake
+          ), "NVCC fatbin compression is forbidden (breaks older CUDA drivers)."
+
+          if (
+              os.environ.get("GITHUB_EVENT_NAME") == "push"
+              and os.environ.get("GITHUB_REF_TYPE") == "tag"
+          ):
+              tag = os.environ["GITHUB_REF_NAME"]
+              assert tag == f"v{version}", f"Tag {tag!r} != expected v{version!r}"
+
+              # 1. Require the tagged commit to be an ancestor of origin/master.
+              subprocess.run(
+                  ["git", "fetch", "--no-tags", "origin", "master"],
+                  check=True,
+              )
+              anc = subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", "HEAD", "origin/master"],
+                  check=False,
+              )
+              if anc.returncode != 0:
+                  raise SystemExit(
+                      f"Refusing to publish tag {tag!r}: commit {os.environ['GITHUB_SHA']} "
+                      "is not an ancestor of origin/master."
+                  )
+
+              # 2. Require a successful CI workflow run on this exact commit SHA.
+              repo = os.environ["GITHUB_REPOSITORY"]
+              sha = os.environ["GITHUB_SHA"]
+              token = os.environ["GH_TOKEN"]
+              url = (
+                  f"https://api.github.com/repos/{repo}/actions/workflows/ci.yml/"
+                  f"runs?head_sha={sha}&status=completed&per_page=20"
+              )
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "deepwave-release-gate",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+              runs = payload.get("workflow_runs", [])
+              if not any(r.get("conclusion") == "success" for r in runs):
+                  raise SystemExit(
+                      f"Refusing to publish tag {tag!r}: no completed successful "
+                      f"ci.yml run found for commit {sha}."
+                  )
+              print(f"Verified master ancestry and green CI for {tag} ({sha}).")
+
+          print(f"Verified release metadata for Deepwave {version}")
+          PY
+
+  build_sdist:
+    name: Build sdist
+    needs: verify_metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build and verify sdist
+        run: |
+          pip install build twine
+          python -m build --sdist --outdir dist/
+          twine check dist/*
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build_wheels:
+    name: Build wheels (${{ matrix.os }})
+    needs: build_sdist
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86-64 uses runtime target_clones ISA dispatch (default + AVX2+FMA + AVX-512).
+          - os: ubuntu-latest
+            cpu_config: ""
+          # MSVC has no target_clones; enable fixed AVX2 so Windows release wheels are not plain SSE2.
+          - os: windows-2022
+            cpu_config: "cmake.define.DW_X86_MULTIVERSION=OFF cmake.define.DW_FIXED_AVX2_OPT_IN=ON"
+          - os: macos-15
+            cpu_config: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-sdist
+          path: sdist
+
+      - name: Extract sdist
+        id: sdist
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, tarfile
+          from pathlib import Path
+          archive = next(Path("sdist").glob("*.tar.gz"))
+          with tarfile.open(archive, "r:gz") as tf:
+              root = {Path(m.name).parts[0] for m in tf.getmembers()}.pop()
+              tf.extractall("source-tree", filter="data")
+          pkg = Path("source-tree") / root
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              print(f"package_dir={pkg.as_posix()}", file=fh)
+          PY
+
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DEEPWAVE_PACKAGE_DIR: ${{ steps.sdist.outputs.package_dir }}
+        run: ./scripts/install_windows_build_deps.ps1 -PackageDir $env:DEEPWAVE_PACKAGE_DIR
+
+      - name: Set up MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build and test wheels with cibuildwheel
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+        with:
+          package-dir: ${{ steps.sdist.outputs.package_dir }}
+        env:
+          CIBW_CONFIG_SETTINGS: ${{ matrix.cpu_config }}
+          CIBW_BEFORE_ALL_LINUX: >
+            curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo -o /etc/yum.repos.d/cuda-rhel8.repo &&
+            dnf install -y cuda-nvcc-12-4 cuda-cudart-devel-12-4 cuda-documentation-12-4 gcc-toolset-13 &&
+            mkdir -p {package}/runtime-notices &&
+            cp /usr/share/licenses/gcc/COPYING3 {package}/runtime-notices/GNU_GPL_3.txt &&
+            cp /usr/share/licenses/gcc/COPYING.RUNTIME {package}/runtime-notices/GCC_RUNTIME_EXCEPTION.txt
+          CIBW_ENVIRONMENT_LINUX: PATH="/opt/rh/gcc-toolset-13/root/usr/bin/:$PATH:/usr/local/cuda-12.4/bin" CUDA_PATH="/usr/local/cuda-12.4" CUDA_HOME="/usr/local/cuda-12.4" CUDA_ROOT="/usr/local/cuda-12.4" LD_LIBRARY_PATH="/opt/rh/gcc-toolset-13/root/usr/lib64:$LD_LIBRARY_PATH:/usr/local/cuda-12.4/lib64" CUDACXX="/usr/local/cuda-12.4/bin/nvcc" CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++ CMAKE_CUDA_HOST_COMPILER=/opt/rh/gcc-toolset-13/root/usr/bin/g++
+          CIBW_ENVIRONMENT_WINDOWS: PATH="$PATH;C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4\\bin" CudaToolkitDir="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4" CUDA_PATH="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4" CUDA_HOME="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4" CUDAToolkit_ROOT="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4" CUDACXX="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.4\\bin\\nvcc.exe"
+
+      - name: Enforce wheel size gate (< 25 MiB) and twine check
+        shell: bash
+        run: |
+          pip install twine
+          twine check wheelhouse/*.whl
+          budget=26214400  # 25 MiB (well under PyPI's 100 MiB limit)
+          for f in wheelhouse/*.whl; do
+            size=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
+            echo "$f: $size bytes"
+            if [ "$size" -gt "$budget" ]; then
+              echo "Wheel $f ($size bytes) exceeds 25 MiB budget!" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  publish_pypi:
+    name: Publish to PyPI
+    needs: [verify_metadata, build_sdist, build_wheels]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'ar4/deepwave'
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/deepwave
     permissions:
-      actions: read
       id-token: write
     steps:
-      # No checkout, rebuild or execution of downloaded repository scripts.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.validate.outputs.artifact_id }}
+          pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Publish the validated distributions
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # verified release/v1
+
+      - name: Publish distributions via PyPI Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/
+
+  github_release:
+    name: Create GitHub Release (triggers Zenodo)
+    needs: [publish_pypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'ar4/deepwave'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum -- * > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" dist/* SHA256SUMS.txt \
+            --title "Deepwave $TAG" \
+            --generate-notes

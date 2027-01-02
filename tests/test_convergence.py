@@ -153,12 +153,14 @@ def _gaussian_pulse(refinement):
     ~1e-9), so the representation of the initial data never limits the
     measured order.
     """
-    n, _, _, coord = _refined_grid(refinement)
+    n, dx, pml_width, _ = _refined_grid(refinement)
+    coord = torch.arange(-pml_width, n + pml_width, dtype=DTYPE) * dx
     centre = (GRID_N - 1) / 2 * GRID_DX  # a node on every grid
     squared_radius = (coord.reshape(-1, 1) - centre) ** 2 + (
         coord.reshape(1, -1) - centre
     ) ** 2
-    return torch.exp(-squared_radius / (2 * GRID_SIGMA**2)).reshape(1, n, n)
+    n_pad = n + 2 * pml_width
+    return torch.exp(-squared_radius / (2 * GRID_SIGMA**2)).reshape(1, n_pad, n_pad)
 
 
 def _smooth_vp(refinement):

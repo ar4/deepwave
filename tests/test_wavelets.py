@@ -202,8 +202,11 @@ def test_ricker_both_length_and_nt_raises_error() -> None:
     freq = 25
     dt = 0.001
     peak_time = 0.05
-    with pytest.raises(
-        ValueError, match="Pass only nt, not both nt and the deprecated length"
+    with (
+        pytest.warns(deepwave.DeepwaveFutureWarning, match="length is deprecated"),
+        pytest.raises(
+            ValueError, match="Pass only nt, not both nt and the deprecated length"
+        ),
     ):
         ricker(freq, length=100, dt=dt, peak_time=peak_time, nt=100)
 

@@ -219,6 +219,7 @@ def run_case(
             "tier": case.tier,
             "storage_mode": case.storage_mode,
             "storage_compression": case.storage_compression,
+            "storage_dtype": case.storage_dtype,
             "n_shots": case.n_shots,
             "size_per_dim": case.size_per_dim,
             "nt": case.nt,
@@ -245,7 +246,18 @@ def run_case(
         }
         if case.storage_mode == "disk":
             scratch = Path(storage_scratch_dir) if storage_scratch_dir else _REPO_ROOT
-            built.kwargs["storage_path"] = str(scratch)
+            if "storage" in built.kwargs and isinstance(
+                built.kwargs["storage"], deepwave.Storage
+            ):
+                prev = built.kwargs["storage"]
+                built.kwargs["storage"] = deepwave.Storage(
+                    mode=prev.mode,
+                    path=str(scratch),
+                    lossy_compression=prev.lossy_compression,
+                    dtype=prev.dtype,
+                )
+            else:
+                built.kwargs["storage_path"] = str(scratch)
             disk_poller = DiskUsagePoller(scratch)
             disk_poller.start()
 

@@ -57,6 +57,7 @@ _FUNCTIONS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 _CLASSES = (
@@ -69,6 +70,7 @@ _CLASSES = (
     "Elastic",
     "ElasticBorn",
     "ElasticVti",
+    "Viscoelastic",
 )
 
 #: The propagators whose symmetry axis really is dimension 0.
@@ -265,6 +267,42 @@ def test_transposing_an_elastic_problem_changes_nothing() -> None:
         transposed=True,
     )
     torch.testing.assert_close(original, relabelled, rtol=1e-10, atol=0.0)
+
+    # Also verify viscoelastic transpose invariance (including Q_K/Q_S fields).
+    vs = v / 2.0
+    rho = 1000.0 + 0.2 * v
+    qk = 25.0 + 0.01 * v
+    qs = 18.0 + 0.01 * v
+    lamb, mu, buoy = deepwave.vpvsrho_to_lambmubuoyancy(v, vs, rho)
+    ve_orig = deepwave.viscoelastic(
+        lamb,
+        mu,
+        buoy,
+        qk,
+        qs,
+        [_DY, _DX],
+        _DT,
+        q_freq=15.0,
+        source_amplitudes_y=_wavelet(),
+        source_locations_y=sources,
+        receiver_locations_p=receivers,
+        pml_freq=15.0,
+    ).receiver_amplitudes_p
+    ve_tr = deepwave.viscoelastic(
+        lamb.T.contiguous(),
+        mu.T.contiguous(),
+        buoy.T.contiguous(),
+        qk.T.contiguous(),
+        qs.T.contiguous(),
+        [_DX, _DY],
+        _DT,
+        q_freq=15.0,
+        source_amplitudes_x=_wavelet(),
+        source_locations_x=_swap_columns(sources),
+        receiver_locations_p=_swap_columns(receivers),
+        pml_freq=15.0,
+    ).receiver_amplitudes_p
+    torch.testing.assert_close(ve_orig, ve_tr, rtol=1e-10, atol=0.0)
 
 
 def test_transposing_only_the_model_does_change_the_answer() -> None:

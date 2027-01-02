@@ -23,8 +23,13 @@ def test_docs_check_installed_version(
     package = tmp_path / "installed" / "deepwave"
     package.mkdir(parents=True)
     source_package = pathlib.Path(__file__).resolve().parents[1] / "src/deepwave"
-    for path in source_package.glob("*.py"):
-        (package / path.name).write_bytes(path.read_bytes())
+    for path in source_package.rglob("*.py"):
+        rel = path.relative_to(source_package)
+        if "native" in rel.parts:
+            continue
+        dest = package / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(path.read_bytes())
     installed = types.ModuleType("deepwave")
     installed.__file__ = str(package / "__init__.py")
     installed.__version__ = conf["version"] if matching_version else "0.0.0"
@@ -54,14 +59,19 @@ def test_docs_reject_different_sources_at_the_same_version(
     package = tmp_path / "installed" / "deepwave"
     package.mkdir(parents=True)
     source_package = pathlib.Path(__file__).resolve().parents[1] / "src/deepwave"
-    for path in source_package.glob("*.py"):
-        (package / path.name).write_bytes(path.read_bytes())
+    for path in source_package.rglob("*.py"):
+        rel = path.relative_to(source_package)
+        if "native" in rel.parts:
+            continue
+        dest = package / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(path.read_bytes())
     if difference == "changed":
-        (package / "scalar.py").write_text("# stale candidate\n")
+        (package / "scalar.py").write_text("# stale candidate\n", encoding="utf-8")
     elif difference == "missing":
         (package / "scalar.py").unlink()
     else:
-        (package / "obsolete.py").write_text("# leftover module\n")
+        (package / "obsolete.py").write_text("# leftover module\n", encoding="utf-8")
     installed = types.ModuleType("deepwave")
     installed.__file__ = str(package / "__init__.py")
     installed.__version__ = conf["version"]

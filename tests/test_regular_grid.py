@@ -5,11 +5,13 @@ import math
 import pytest
 import torch
 
-from deepwave import _common, _regular_grid
+from deepwave._engine import discretise as _common
+from deepwave._physics import pml as _pml
+from deepwave._physics import stencils as _stencils
 
 
 def _profiles(width: list[int], spacing: list[float]) -> list[torch.Tensor]:
-    return _regular_grid.set_pml_profiles(
+    return _pml.set_regular_pml_profiles(
         width,
         4,
         [0, 0, 0, 0],
@@ -108,7 +110,7 @@ def test_second_derivative_preserves_constants(accuracy, dtype, dim) -> None:
     """A constant has zero curvature, including near the floating-point limits."""
     for value in (0.0, 1.0, -1.0, 0.1, torch.finfo(dtype).tiny, torch.finfo(dtype).max):
         field = torch.full((9, 9, 9), value, dtype=dtype)
-        derivative = _regular_grid.diff2(field, dim, accuracy, 0.04, 3)
+        derivative = _stencils.reg_diff2(field, dim, accuracy, 0.04, 3)
         assert derivative[4, 4, 4].item() == 0.0
 
 
@@ -120,10 +122,65 @@ def test_second_derivative_of_quadratic(accuracy, dtype, dim) -> None:
     coords = torch.arange(-4, 5, dtype=dtype)
     zz, yy, xx = torch.meshgrid(coords, coords, coords, indexing="ij")
     field = zz.square() + yy.square() + xx.square()
-    derivative = _regular_grid.diff2(field, dim, accuracy, 0.04, 3)
+    derivative = _stencils.reg_diff2(field, dim, accuracy, 0.04, 3)
     torch.testing.assert_close(
         derivative[4, 4, 4],
         torch.tensor(0.08, dtype=dtype),
         rtol=8 * torch.finfo(dtype).eps,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("accuracy", [2, 4, 6, 8])
+@pytest.mark.parametrize(
+    ("axis_name", "axis_idx"),
+    [("x", -1), ("y", -2), ("z", -3)],
+)
+def test_directional_regular_grid_shims_polynomial_exactness_and_autograd(
+    accuracy: int, axis_name: str, axis_idx: int
+) -> None:
+    """``regular_grid.diff{x,y,z}{1,2}`` differentiate polynomials & support grad."""
+    import deepwave
+    import deepwave.regular_grid as rg
+
+    with pytest.warns(deepwave.DeepwaveFutureWarning):
+        d1_fn = getattr(rg, f"diff{axis_name}1")
+    with pytest.warns(deepwave.DeepwaveFutureWarning):
+        d2_fn = getattr(rg, f"diff{axis_name}2")
+
+    # Need size >= 2*(accuracy//2) + 3 so interior nodes away from zero-padded
+    # boundary collars are exact for polynomials up to degree ``accuracy``.
+    n = 2 * (accuracy // 2) + 5
+    h = 0.5
+    coords = (torch.arange(n, dtype=torch.float64) - n // 2) * h
+    zz, yy, xx = torch.meshgrid(coords, coords, coords, indexing="ij")
+    c = (zz, yy, xx)[axis_idx + 3]
+
+    # Degree-``accuracy`` polynomial: exact 1st and 2nd derivatives at interior.
+    p = accuracy
+    field = (c**p + 0.3 * c**2 - 0.7 * c + 1.2).unsqueeze(0).requires_grad_(True)
+    expected_d1 = (p * c ** (p - 1) + 0.6 * c - 0.7).unsqueeze(0)
+    expected_d2 = (p * (p - 1) * c ** (p - 2) + 0.6).unsqueeze(0)
+
+    out1 = d1_fn(field, accuracy, 1.0 / h)
+    out2 = d2_fn(field, accuracy, 1.0 / (h * h))
+    r = accuracy // 2
+    sl = [slice(None)] * 4
+    sl[axis_idx] = slice(r, n - r)
+    idx = tuple(sl)
+    torch.testing.assert_close(out1[idx], expected_d1[idx], rtol=1e-11, atol=1e-11)
+    torch.testing.assert_close(out2[idx], expected_d2[idx], rtol=1e-10, atol=1e-10)
+
+    # Autograd backward: verify linear operator adjoint matches finite-vector dot test.
+    torch.manual_seed(10 + accuracy)
+    w1 = torch.randn_like(out1)
+    w2 = torch.randn_like(out2)
+    (g_field,) = torch.autograd.grad((out1 * w1 + out2 * w2).sum(), (field,))
+    assert torch.isfinite(g_field).all()
+    assert g_field.abs().max().item() > 0.0
+    probe = torch.randn_like(field)
+    lhs = (d1_fn(probe, accuracy, 1.0 / h) * w1).sum() + (
+        d2_fn(probe, accuracy, 1.0 / (h * h)) * w2
+    ).sum()
+    rhs = (probe * g_field).sum()
+    torch.testing.assert_close(lhs, rhs, rtol=1e-11, atol=1e-11)

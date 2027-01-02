@@ -9,6 +9,7 @@ before paying for it.
 
 import os
 
+import matplotlib.pyplot as plt
 import torch
 
 import deepwave
@@ -152,3 +153,64 @@ assert torch.isfinite(out.receiver_amplitudes).all(), (
     "receiver data is not finite"
 )
 assert out.receiver_amplitudes.abs().max() > 0, "receiver data is all zeros"
+
+if not smoke:
+    # Compare CPU-offloaded compressed gradient against exact device storage
+    v_exact = v_background.clone().requires_grad_()
+    out_exact = scalar(
+        v_exact,
+        [dz, dy, dx],
+        dt,
+        source_amplitudes=source_amplitudes,
+        source_locations=source_locations,
+        receiver_locations=receiver_locations,
+        pml_width=pml_width,
+        pml_freq=freq,
+        storage_mode="device",
+    )
+    loss_fn(out_exact.receiver_amplitudes, observed_data).backward()
+
+    v_comp = v_background.clone().requires_grad_()
+    out_comp = scalar(
+        v_comp,
+        [dz, dy, dx],
+        dt,
+        source_amplitudes=source_amplitudes,
+        source_locations=source_locations,
+        receiver_locations=receiver_locations,
+        pml_width=pml_width,
+        pml_freq=freq,
+        storage=policy,
+    )
+    loss_fn(out_comp.receiver_amplitudes, observed_data).backward()
+
+    z_mid = nz // 2
+    g_ex = v_exact.grad[z_mid].detach().cpu()
+    g_cp = v_comp.grad[z_mid].detach().cpu()
+    rel_err = float((g_cp - g_ex).norm() / g_ex.norm().clamp_min(1e-30))
+    vmax = float(g_ex.abs().max().item()) or 1.0
+
+    fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.5))
+    im0 = axes[0].imshow(v_true[z_mid].cpu(), cmap="viridis", aspect="auto")
+    axes[0].set_title(f"True velocity (z={z_mid})")
+    axes[0].set_xlabel("x (cells)")
+    axes[0].set_ylabel("y (cells)")
+    fig.colorbar(im0, ax=axes[0], shrink=0.8)
+
+    im1 = axes[1].imshow(
+        g_ex, cmap="seismic", vmin=-vmax, vmax=vmax, aspect="auto"
+    )
+    axes[1].set_title("Exact gradient (mode='device')")
+    axes[1].set_xlabel("x (cells)")
+    fig.colorbar(im1, ax=axes[1], shrink=0.8)
+
+    im2 = axes[2].imshow(
+        g_cp, cmap="seismic", vmin=-vmax, vmax=vmax, aspect="auto"
+    )
+    axes[2].set_title(f"CPU + 8-bit ({rel_err:.1%} rel. diff)")
+    axes[2].set_xlabel("x (cells)")
+    fig.colorbar(im2, ax=axes[2], shrink=0.8)
+
+    plt.tight_layout()
+    plt.savefig("example_storage.jpg", dpi=150)
+    plt.close(fig)

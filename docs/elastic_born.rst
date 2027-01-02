@@ -6,7 +6,7 @@ Born Modelling with the Elastic Wave Equation
    Stability: **experimental** -- the label records that this propagator has
    never appeared in a release, so ``0.1.0`` is the first time real use meets
    its design. It is not a lesser promise: its interface is frozen exactly as
-   the other ten propagators' are, calling it emits no warning about its
+   the other nine propagators' are, calling it emits no warning about its
    maturity, and every other Deepwave promise applies to it unchanged. See
    :doc:`stability`.
 
@@ -103,8 +103,10 @@ run with the perturbed model
 **Inputs and outputs**
 
 The propagator takes the same background model as :func:`deepwave.elastic`
-(``lamb``, ``mu``, ``buoyancy``) plus the scattering perturbations
-``dlamb``, ``dmu``, ``dbuoyancy``, applied to that background model.
+(``lamb``, ``mu``, ``buoyancy``) plus the optional scattering perturbations
+``dlamb``, ``dmu``, ``dbuoyancy``, applied to that background model. Any
+omitted perturbation defaults to zeros (omitting all three is valid and
+produces zero scattered fields).
 Receiver data can be recorded from both fields independently: the
 ``sc_receiver_locations_*`` arguments record the scattered field (the elastic
 Born data, the basis of elastic LSRTM/FWI gradients), and the optional

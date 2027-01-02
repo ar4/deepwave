@@ -3,48 +3,31 @@
 Deepwave 0.0.27 exposed this module at the package's top level. It was never
 a designed interface -- it is the ``ctypes`` plumbing that finds the compiled
 library and builds argument-type lists for its entry points -- but it *was*
-importable, and Deepwave does not remove in 0.1.0 anything that 0.0.27
-shipped. The implementation now lives in the private
-``deepwave._backend_utils``, and nothing here is a supported API: the
-templates, the loaded library handle and the resolution helpers all change
-shape whenever a propagator or a build option does.
+importable, and Deepwave honours its 0.1.0 stability promise by keeping the
+shim until 0.4.0. The native ABI now lives in ``deepwave._engine.native``.
 
 **Deprecated.** Every attribute access here emits a
-:class:`deepwave.DeepwaveFutureWarning`
-naming the private module. The shim is removed in Deepwave 0.4.0.
-Importing :mod:`deepwave` does not warn -- only touching one of these names
-does.
-
-**What is covered.** Deepwave 0.0.27's module had no ``__all__`` and 33
-names that do not start with an underscore. Fourteen of those were imported
-modules (``ctypes``, ``pathlib``, ``platform``, ``torch``), ``typing``
-imports (``Any``, ``Callable``, ``List``, ``TypeAlias``) and ``ctypes``
-scalar types re-exported by the import that brought them in (``c_bool``,
-``c_double``, ``c_float``, ``c_int64``, ``c_size_t``, ``c_void_p``); they
-were incidental to the import statements, have their own canonical homes,
-and are not carried. The nineteen this module defined itself are, and are
-listed in ``__all__``, so ``from deepwave.backend_utils import *`` binds them
-and warns about each -- an empty ``__all__`` would make that route bind
-nothing, warn nothing, and fail on the caller's next line as an unrelated
-``NameError``.
-
-The same rule was applied to the ``deepwave.common`` and
-``deepwave.location_interpolation`` shims.
+:class:`deepwave.DeepwaveFutureWarning` naming the private module. The shim is
+removed in Deepwave 0.4.0. Importing :mod:`deepwave` does not warn -- only
+touching one of these names does.
 """
 
-import importlib as _importlib
+from collections.abc import Callable as _Callable
+from ctypes import c_float as _c_float
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 
+import torch as _torch
+
+from deepwave._engine import native as _native
+from deepwave._engine.spec import propagator_spec as _propagator_spec
+from deepwave._exceptions import (
+    DeepwaveRuntimeError as _DeepwaveRuntimeError,
+)
 from deepwave._exceptions import (
     warn_deprecated_name as _warn_deprecated_name,
 )
 
-#: The names Deepwave 0.0.27's ``deepwave.backend_utils`` defined itself,
-#: confirmed against a 0.0.27 install. Each resolves to the same attribute of
-#: ``deepwave._backend_utils``, so the shim cannot drift from the private
-#: module it forwards to; a name that stops existing there fails this
-#: module's own test rather than silently returning something else.
 _FORWARDED: tuple[str, ...] = (
     "CFunctionPointer",
     "FLOAT_TYPE",
@@ -67,9 +50,6 @@ _FORWARDED: tuple[str, ...] = (
     "templates",
 )
 
-# Kept in step with ``_FORWARDED`` by a test. Written out rather than computed
-# from it so that static tooling can read the exported surface without running
-# the module.
 __all__ = [
     "FLOAT_TYPE",
     "SO_EXT",
@@ -92,105 +72,109 @@ __all__ = [
     "templates",
 ]
 
-if _TYPE_CHECKING:  # pragma: no cover -- lets mypy resolve the forwards
-    from deepwave._backend_utils import (
-        FLOAT_TYPE as FLOAT_TYPE,
-    )
-    from deepwave._backend_utils import (
-        SO_EXT as SO_EXT,
-    )
-    from deepwave._backend_utils import (
-        USE_OPENMP as USE_OPENMP,
-    )
-    from deepwave._backend_utils import (
-        CFunctionPointer as CFunctionPointer,
-    )
-    from deepwave._backend_utils import (
-        current_accuracy as current_accuracy,
-    )
-    from deepwave._backend_utils import (
-        current_dtype as current_dtype,
-    )
-    from deepwave._backend_utils import (
-        current_ndim as current_ndim,
-    )
-    from deepwave._backend_utils import (
-        dll as dll,
-    )
-    from deepwave._backend_utils import (
-        get_acoustic_backward_template as get_acoustic_backward_template,
-    )
-    from deepwave._backend_utils import (
-        get_acoustic_forward_template as get_acoustic_forward_template,
-    )
-    from deepwave._backend_utils import (
-        get_backend_function as get_backend_function,
-    )
-    from deepwave._backend_utils import (
-        get_elastic_backward_template as get_elastic_backward_template,
-    )
-    from deepwave._backend_utils import (
-        get_elastic_forward_template as get_elastic_forward_template,
-    )
-    from deepwave._backend_utils import (
-        get_scalar_backward_template as get_scalar_backward_template,
-    )
-    from deepwave._backend_utils import (
-        get_scalar_born_backward_sc_template as get_scalar_born_backward_sc_template,
-    )
-    from deepwave._backend_utils import (
-        get_scalar_born_backward_template as get_scalar_born_backward_template,
-    )
-    from deepwave._backend_utils import (
-        get_scalar_born_forward_template as get_scalar_born_forward_template,
-    )
-    from deepwave._backend_utils import (
-        get_scalar_forward_template as get_scalar_forward_template,
-    )
-    from deepwave._backend_utils import (
-        templates as templates,
-    )
+if _TYPE_CHECKING:  # pragma: no cover -- static declarations for PEP 562 shim
+    CFunctionPointer: _Any
+    FLOAT_TYPE: type
+    SO_EXT: str
+    USE_OPENMP: bool
+    current_accuracy: int | None
+    current_dtype: _torch.dtype | None
+    current_ndim: int | None
+    dll: _Any
+    get_acoustic_backward_template: _Callable[[int], list[_Any]]
+    get_acoustic_forward_template: _Callable[[int], list[_Any]]
+    get_backend_function: _Callable[..., _Any]
+    get_elastic_backward_template: _Callable[[int], list[_Any]]
+    get_elastic_forward_template: _Callable[[int], list[_Any]]
+    get_scalar_backward_template: _Callable[[int], list[_Any]]
+    get_scalar_born_backward_sc_template: _Callable[[int], list[_Any]]
+    get_scalar_born_backward_template: _Callable[[int], list[_Any]]
+    get_scalar_born_forward_template: _Callable[[int], list[_Any]]
+    get_scalar_forward_template: _Callable[[int], list[_Any]]
+    templates: dict[str, _Callable[[int], list[_Any]]]
+
+_current_ndim: int | None = None
+_current_accuracy: int | None = None
+_current_dtype: _torch.dtype | None = None
+
+
+def _legacy_template_removed(name: str) -> _Callable[[int], list[_Any]]:
+    def _stub(_ndim: int) -> list[_Any]:
+        raise _DeepwaveRuntimeError(
+            f"deepwave.backend_utils.{name} was removed when Deepwave moved "
+            "to the unified DwCall ABI (deepwave._engine.native.execute)."
+        )
+
+    _stub.__name__ = name
+    return _stub
+
+
+def _get_backend_function(
+    propagator: str,
+    ndim: int,
+    direction: str,
+    accuracy: int,
+    dtype: _torch.dtype,
+    device: _torch.device,
+    extra: str = "",
+) -> _Any:
+    global _current_ndim, _current_accuracy, _current_dtype
+    del direction, extra
+    spec = _propagator_spec(propagator)
+    _native.validate_compiled_target(spec, ndim, accuracy, dtype, device)
+    _current_ndim = ndim
+    _current_accuracy = accuracy
+    _current_dtype = dtype
+    return _native.dll.dw_execute
+
+
+_TEMPLATE_STUBS: dict[str, _Callable[[int], list[_Any]]] = {
+    name: _legacy_template_removed(name)
+    for name in _FORWARDED
+    if name.startswith("get_") and name.endswith("_template")
+}
+_EMPTY_TEMPLATES: dict[str, _Callable[[int], list[_Any]]] = {}
 
 
 def __getattr__(name: str) -> _Any:
-    """Resolves a ``deepwave.backend_utils`` name, with a warning.
-
-    Looked up lazily (PEP 562) rather than imported eagerly, so that
-    ``import deepwave`` does not warn. ``stacklevel=2`` attributes the
-    warning to the line that touched the name, for a plain attribute access
-    and for ``from deepwave.backend_utils import dll`` alike.
-    """
+    """Resolve a deprecated ``deepwave.backend_utils`` name with a warning."""
     if name not in _FORWARDED:
         raise AttributeError(
             f"module 'deepwave.backend_utils' has no attribute {name!r}. It "
             "is a compatibility shim carrying the nineteen names that "
             "Deepwave 0.0.27's deepwave.backend_utils defined itself: "
-            f"{', '.join(_FORWARDED)}. The other names 0.0.27 happened to "
-            "expose here were imported modules, typing imports and ctypes "
-            "scalar types, which have their own canonical homes. None of "
-            "this is a supported interface; it is the compiled backend's "
-            "internal plumbing, and it now lives in "
-            "deepwave._backend_utils."
+            f"{', '.join(_FORWARDED)}. None of this is a supported interface; "
+            "the native engine ABI lives in deepwave._engine.native."
         )
     _warn_deprecated_name(
         f"deepwave.backend_utils.{name}",
-        f"deepwave._backend_utils.{name}",
+        f"deepwave._engine.native.{name}",
         stacklevel=2,
         detail=(
             "deepwave.backend_utils was never a supported interface -- it is "
-            "the compiled backend's ctypes plumbing -- so the private "
-            "module's contents may change in any release."
+            "the compiled backend's ctypes plumbing -- so private engine "
+            "internals may change in any release."
         ),
     )
-    # Deliberately not cached: every access should warn. Resolved from the
-    # private module on each access, so that a name whose value the engine
-    # rebinds (``current_ndim`` and its neighbours) reads through rather than
-    # freezing the value at first touch, as reading the 0.0.27 module global
-    # did.
-    module = _importlib.import_module("deepwave._backend_utils")
-    return getattr(module, name)
+    if name in ("dll", "USE_OPENMP", "SO_EXT"):
+        return getattr(_native, name)
+    if name == "CFunctionPointer":
+        return _Any
+    if name == "FLOAT_TYPE":
+        return _c_float
+    if name == "current_ndim":
+        return _current_ndim
+    if name == "current_accuracy":
+        return _current_accuracy
+    if name == "current_dtype":
+        return _current_dtype
+    if name == "get_backend_function":
+        return _get_backend_function
+    if name == "templates":
+        return _EMPTY_TEMPLATES
+    return _TEMPLATE_STUBS[name]
 
 
 def __dir__() -> list[str]:
-    """The deprecated names, so that tab-completion still finds them."""
+    """Return the deprecated names so tab-completion still finds them."""
     return sorted(_FORWARDED)

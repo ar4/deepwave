@@ -5,7 +5,7 @@ Deepwave propagators: instead of storing a forward-wavefield snapshot at every
 time step (the ``storage_mode="device"`` / ``"cpu"`` / ``"disk"`` behaviour),
 the propagation is split into ``n_segments`` contiguous segments in time and
 each segment is threaded to the next via ``initial_state``. Wrapping each
-segment in ``torch.utils.checkpoint`` (reentrant mode) -- which
+segment in ``torch.utils.checkpoint`` (non-reentrant mode by default) -- which
 :func:`run_segments` does for you with ``checkpoint=True`` --
 recomputes a segment's forward pass on demand during the backward pass instead
 of keeping every segment's activations alive at once, trading extra forward
@@ -57,55 +57,14 @@ import contextlib
 import dataclasses
 import importlib
 import inspect
+import math
 import operator
-from collections.abc import Container, Iterator, Mapping, Sequence
-from typing import (
-    Any,
-    Callable,
-    NamedTuple,
-    Optional,
-    Union,
-    cast,
-)
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
+from typing import Any, Literal, NamedTuple, cast
 
 import torch
 import torch.utils.checkpoint
 
-from deepwave._common import (
-    _infer_pml_freq,
-    _InferredPmlFreq,
-    _propagator_user_model_names,
-)
-from deepwave._common import (
-    active_source_amplitudes as _active_source_amplitudes,
-)
-from deepwave._common import (
-    cfl_condition_n as _cfl_condition_n,
-)
-from deepwave._common import (
-    downsample as _downsample,
-)
-from deepwave._common import (
-    fit_source_amplitudes_to_nt as _fit_source_amplitudes_to_nt,
-)
-from deepwave._common import (
-    set_accuracy as _set_accuracy,
-)
-from deepwave._common import (
-    set_grid_spacing as _set_grid_spacing,
-)
-from deepwave._common import (
-    set_nt as _set_nt,
-)
-from deepwave._common import (
-    set_pml_width as _set_pml_width,
-)
-from deepwave._common import (
-    upsample as _upsample,
-)
-from deepwave._common import (
-    warn_pml_freq_migration as _warn_pml_freq_migration,
-)
 from deepwave._engine import (
     AuxiliaryState as _AuxiliaryState,
 )
@@ -116,14 +75,19 @@ from deepwave._engine import (
     PropagatorSpec as _PropagatorSpec,
 )
 from deepwave._engine import (
-    _reject_legacy_state_keys,
     _stored_region_text,
+)
+from deepwave._engine import (
+    apply_autograd as _apply_autograd,
 )
 from deepwave._engine import (
     auxiliary_state_of as _auxiliary_state_of,
 )
 from deepwave._engine import (
     collapse_auxiliary_state_values as _collapse_auxiliary_state_values,
+)
+from deepwave._engine import (
+    enable_grad as _enable_grad,
 )
 from deepwave._engine import (
     expand_channel_mappings as _expand_channel_mappings,
@@ -138,9 +102,68 @@ from deepwave._engine import (
     inherited_pml_freq as _inherited_pml_freq,
 )
 from deepwave._engine import (
+    normalize_compat_kwargs as _normalize_compat_kwargs,
+)
+from deepwave._engine import (
     receiver_output_names as _receiver_output_names,
 )
-from deepwave._exceptions import DeepwaveRuntimeError as _DeepwaveRuntimeError
+from deepwave._engine.discretise import (
+    _infer_pml_freq,
+    _InferredPmlFreq,
+)
+from deepwave._engine.discretise import (
+    active_source_amplitudes as _active_source_amplitudes,
+)
+from deepwave._engine.discretise import (
+    cfl_condition_n as _cfl_condition_n,
+)
+from deepwave._engine.discretise import (
+    downsample as _downsample,
+)
+from deepwave._engine.discretise import (
+    fit_source_amplitudes_to_nt as _fit_source_amplitudes_to_nt,
+)
+from deepwave._engine.discretise import (
+    set_accuracy as _set_accuracy,
+)
+from deepwave._engine.discretise import (
+    set_grid_spacing as _set_grid_spacing,
+)
+from deepwave._engine.discretise import (
+    set_nt as _set_nt,
+)
+from deepwave._engine.discretise import (
+    set_pml_width as _set_pml_width,
+)
+from deepwave._engine.discretise import (
+    upsample as _upsample,
+)
+from deepwave._engine.discretise import (
+    warn_pml_freq_migration as _warn_pml_freq_migration,
+)
+from deepwave._engine.memory import _propagator_user_model_names
+from deepwave._engine.revolve import (
+    binomial_forward_checkpoints as _binomial_forward_checkpoints,
+)
+from deepwave._engine.revolve import (
+    revolve_split as _revolve_split,  # noqa: F401
+)
+from deepwave._engine.revolve import (
+    run_revolve_reverse as _run_revolve_reverse,
+)
+from deepwave._engine.runtime import (
+    resolved_model_gradient_stride as _resolved_model_gradient_stride,
+)
+from deepwave._engine.runtime import unpack_blocks as _unpack_blocks
+from deepwave._engine.validation import (
+    check_q_n_mechanisms as _check_q_n_mechanisms,
+)
+from deepwave._engine.validation import (
+    check_strict_int as _check_strict_int,
+)
+from deepwave._exceptions import (
+    DeepwaveRuntimeError as _DeepwaveRuntimeError,
+)
 from deepwave._exceptions import (
     DeepwaveTypeError as _DeepwaveTypeError,
 )
@@ -151,7 +174,13 @@ from deepwave._storage import (
     STORAGE_DEFAULT as _STORAGE_DEFAULT,
 )
 from deepwave._storage import (
+    Storage as _Storage,
+)
+from deepwave._storage import (
     resolve_storage_arguments as _resolve_storage_arguments,
+)
+from deepwave._storage import (
+    resolved_storage_for_device as _resolved_storage_for_device,
 )
 from deepwave.types import (
     InitialState as _InitialState,
@@ -169,7 +198,7 @@ from deepwave.types import (
     StoragePath as _StoragePath,
 )
 
-__all__ = ["SnapshotResult", "run_segments", "snapshots"]
+__all__ = ["SnapshotResult", "revolve", "run_segments", "snapshots"]
 
 
 class SnapshotResult(NamedTuple):
@@ -193,29 +222,82 @@ class SnapshotResult(NamedTuple):
     snapshots: dict[int, dict[str, torch.Tensor]]
 
 
-# The names run_segments() exposes as explicit parameters of its own, which
-# therefore must not be smuggled through the forwarded **kwargs of a caller
-# that wraps it (snapshots(), deepwave.wavefields.measure()).
 _SEGMENT_DRIVER_RESERVED: tuple[str, ...] = (
     "checkpoint",
     "checkpoint_device",
     "use_reentrant",
+    "schedule",
+    "max_checkpoints",
 )
-
-#: The channel-keyed survey mappings a segment driver absorbs rather than
-#: forwards. A driver slices the source amplitudes per segment itself, from
-#: its own ``source_amplitudes`` mapping; a ``sources=`` mapping (or a flat
-#: ``source_amplitudes*`` keyword) forwarded to every segment whole would make
-#: every segment inject the entire record -- silently wrong results with no
-#: exception anywhere. So they are not forwarded: they are resolved into the
-#: flat keywords here, and the amplitudes are lifted into the mapping the
-#: driver slices, which is what makes every call form the propagator accepts
-#: work here too.
 _SEGMENT_DRIVER_SURVEY_RESERVED: tuple[str, ...] = (
     "sources",
     "receivers",
     "bg_receivers",
 )
+_SEGMENT_DRIVER_RENAMED: dict[str, str] = {
+    "callback": "segment_callback",
+    "checkpoint_use_reentrant": "use_reentrant",
+    "slab_pml": "_slab_pml",
+    "checkpoint_slab_pml": "_slab_pml",
+}
+_STEP_RATIO_REMEDIES: dict[str, str] = {
+    "measure": (
+        "to use a segmented measurement, or pass n_segments=1 for a "
+        "receiver-only measurement (a single-segment run has no step_ratio "
+        "restriction)"
+    ),
+}
+
+
+def _normalize_segment_compat(
+    spec_name: str,
+    source_amplitudes: Mapping[str, torch.Tensor],
+    optional_model_args: Mapping[str, torch.Tensor] | None,
+    kwargs: dict[str, Any],
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+    """Translate v0.1.0-deprecated spellings once before segmenting."""
+    if not isinstance(source_amplitudes, Mapping):
+        raise _DeepwaveTypeError(
+            "source_amplitudes must be a mapping from source channel name to "
+            f"torch.Tensor, got {type(source_amplitudes).__name__}."
+        )
+    amps = dict(source_amplitudes)
+    opt_args = dict(optional_model_args) if optional_model_args is not None else None
+    if spec_name == "scalar_born" and opt_args is not None and "scatter" in opt_args:
+        sc = opt_args.pop("scatter")
+        if opt_args.get("dv") is not None or kwargs.get("dv") is not None:
+            raise _DeepwaveValueError("Specify either dv or scatter, not both.")
+        from deepwave._exceptions import warn_deprecated_name
+
+        warn_deprecated_name("scatter", "dv", stacklevel=3)
+        opt_args["dv"] = sc
+    if (
+        spec_name == "scalar_born"
+        and "scatter" in kwargs
+        and kwargs["scatter"] is not None
+        and opt_args is not None
+        and opt_args.get("dv") is not None
+    ):
+        raise _DeepwaveValueError("Specify either dv or scatter, not both.")
+    if "source_amplitudes_p" in amps:
+        p_probe: dict[str, Any] = {
+            "source_amplitudes_p": amps.pop("source_amplitudes_p")
+        }
+        for key in list(amps):
+            p_probe[key] = amps[key]
+        _normalize_compat_kwargs(spec_name, p_probe)
+        amps = p_probe
+    _normalize_compat_kwargs(spec_name, kwargs)
+    if kwargs.get("backend") == "torch_compile":
+        from deepwave._engine.runtime import (
+            _CompatBackendStr,
+            _warn_torch_compile_deprecated,
+        )
+
+        if not isinstance(kwargs["backend"], _CompatBackendStr):
+            _warn_torch_compile_deprecated(stacklevel=4)
+            kwargs["backend"] = _CompatBackendStr("torch_compile")
+    return amps, opt_args
 
 
 def _absorb_survey_kwargs(
@@ -285,22 +367,10 @@ def _absorb_survey_kwargs(
         nt = _set_nt(nt, list(amplitudes.values()), 1)
         fitted = _fit_source_amplitudes_to_nt(list(amplitudes.values()), nt)
         amplitudes = {
-            name: cast("torch.Tensor", value) for name, value in zip(amplitudes, fitted)
+            name: cast("torch.Tensor", value)
+            for name, value in zip(amplitudes, fitted, strict=True)
         }
     return amplitudes
-
-
-#: Keywords the segment driver used to have, and what each is spelled now.
-#: Without an explicit check these fall through ``**kwargs`` to the
-#: propagator, which never had any of them, so the caller is told that the
-#: *propagator* rejected an argument they typed on ``run_segments`` -- and is
-#: told nothing about the replacement.
-_SEGMENT_DRIVER_RENAMED: dict[str, str] = {
-    "callback": "segment_callback",
-    "checkpoint_use_reentrant": "use_reentrant",
-    "slab_pml": "_slab_pml",
-    "checkpoint_slab_pml": "_slab_pml",
-}
 
 
 def _reject_renamed_kwargs(kwargs: Mapping[str, Any], func_name: str) -> None:
@@ -340,23 +410,33 @@ def _reject_renamed_kwargs(kwargs: Mapping[str, Any], func_name: str) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# Propagator introspection
-# ---------------------------------------------------------------------------
-
-
 def _get_spec(propagator: Callable[..., Any]) -> _PropagatorSpec:
     """Returns the :class:`PropagatorSpec` for a public propagator function.
 
     Deepwave-internal API consumed across modules (checkpointing.py,
     wavefields.py); not a public interface.
     """
-    module = importlib.import_module(propagator.__module__)
+    from deepwave._engine import PropagatorModule
+
+    if isinstance(propagator, (type, PropagatorModule)) or not callable(propagator):
+        raise _DeepwaveTypeError(
+            f"{propagator!r} is not a Deepwave propagator function; pass the "
+            "functional entry point (e.g. deepwave.scalar)."
+        )
+    mod_name = getattr(propagator, "__module__", None)
+    if not isinstance(mod_name, str):
+        raise _DeepwaveTypeError(
+            f"{propagator!r} does not look like a Deepwave propagator function."
+        )
+    module = importlib.import_module(mod_name)
     spec = getattr(module, "SPEC", None)
-    if not isinstance(spec, _PropagatorSpec):
+    if (
+        not isinstance(spec, _PropagatorSpec)
+        or getattr(module, spec.name, None) is not propagator
+    ):
         raise _DeepwaveTypeError(
             f"{propagator!r} does not look like a Deepwave propagator function "
-            "(its module has no PropagatorSpec named SPEC). checkpoint(), "
+            "(its module has no PropagatorSpec named SPEC). revolve(), "
             "snapshots(), run_segments(), and deepwave.wavefields.measure() "
             "operate on any Deepwave propagator whose module exposes one -- "
             "currently every propagator deepwave provides."
@@ -366,12 +446,12 @@ def _get_spec(propagator: Callable[..., Any]) -> _PropagatorSpec:
 
 def _ndim_of(
     model_args: Sequence[torch.Tensor],
-    kwargs: Optional[Mapping[str, Any]] = None,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> int:
     """Number of spatial dimensions of the propagation.
 
     Determined the way the propagators themselves determine it (see
-    :func:`deepwave._common.get_ndim`): from the trailing dimension of a
+    :func:`deepwave._engine.validation.get_ndim`): from the trailing dimension of a
     location argument (``source_locations``, ``receiver_locations_y``, ...) in
     ``kwargs``. A model tensor cannot be used, because the propagators accept
     models that are either unbatched (``ndim`` dimensions, shared by every shot)
@@ -402,7 +482,7 @@ def _ndim_of(
             if not callable(get_locations):
                 continue
             locations = get_locations()
-        if locations.dim() > 0:
+        if isinstance(locations, torch.Tensor) and locations.dim() > 0:
             return int(locations.shape[-1])
     return model_args[0].dim()
 
@@ -416,8 +496,7 @@ def _segment_lengths(nt: int, n_segments: int) -> list[int]:
     internal time step when the user ``dt`` needs sub-stepping -- the split need
     not be even.
     """
-    if n_segments < 1:
-        raise _DeepwaveValueError(f"n_segments must be >= 1, got {n_segments}.")
+    n_segments = _check_strict_int(n_segments, "n_segments", min_value=1)
     if n_segments > nt:
         raise _DeepwaveValueError(
             f"n_segments ({n_segments}) cannot exceed the number of time steps "
@@ -446,28 +525,14 @@ def _nt_of(source_amplitudes: Mapping[str, torch.Tensor]) -> int:
     return nt
 
 
-# Per-caller remedy clause for _validate_step_ratio's ValueError, appended
-# after "Reduce dt (...)". Each names the actual alternative available to
-# that caller's own users -- wavefields.measure() hard-codes
-# storage_mode="device" internally, so recommending a storage_mode change
-# would be meaningless for it.
-_STEP_RATIO_REMEDIES: dict[str, str] = {
-    "measure": (
-        "to use a segmented measurement, or pass n_segments=1 for a "
-        "receiver-only measurement (a single-segment run has no step_ratio "
-        "restriction)"
-    ),
-}
-
-
 def _validate_step_ratio(
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
-    max_vel: Optional[float],
-    courant_number: Optional[float],
+    max_vel: float | None,
+    courant_number: float | None,
     func_name: str,
-    kwargs: Optional[Mapping[str, Any]] = None,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> None:
     """Raises unless ``step_ratio == 1`` for this call (see module exactness note).
 
@@ -490,13 +555,11 @@ def _validate_step_ratio(
     gs = _set_grid_spacing(grid_spacing, ndim)
     if max_vel is None:
         raise _DeepwaveValueError("Resolve max_vel before validating segmentation.")
-    mv = float(max_vel)
-    _, step_ratio = _cfl_condition_n(gs, dt, mv, courant_number=courant_number)
+    _, step_ratio = _cfl_condition_n(
+        gs, dt, float(max_vel), courant_number=courant_number
+    )
     if step_ratio != 1:
-        remedy = _STEP_RATIO_REMEDIES.get(
-            func_name,
-            "to avoid internal sub-stepping",
-        )
+        remedy = _STEP_RATIO_REMEDIES.get(func_name, "to avoid internal sub-stepping")
         raise _DeepwaveValueError(
             f"{func_name}() requires "
             f"step_ratio == 1, but this call has step_ratio == {step_ratio} "
@@ -510,59 +573,28 @@ def _validate_step_ratio(
         )
 
 
-# ---------------------------------------------------------------------------
-# Segment driver (forward-only), reusable by snapshot features
-# ---------------------------------------------------------------------------
-
-
-def _canonical_source_order(
+def _ordered_source_names(
     propagator: Callable[..., Any],
     source_amplitudes: Mapping[str, torch.Tensor],
-) -> list[torch.Tensor]:
-    """Orders the source-amplitude tensors by the propagator's signature.
-
-    ``pml_freq`` inference sums one normalised spectrum per source channel in
-    float64, so the order the channels are visited in is (at the last bit) part
-    of the answer. A ``dict`` preserves the order the *caller* happened to
-    build it in, which is not a property of the propagator; ordering by the
-    propagator's own parameter declaration makes the result depend only on
-    which channels are present. Anything the signature does not name (there
-    should be nothing) keeps its original position at the end.
-
-    Args:
-        propagator: The propagator being segmented.
-        source_amplitudes: Mapping from source-amplitude argument name to
-            tensor.
-
-    Returns:
-        The tensors, in canonical order.
-
-    """
+) -> list[str]:
     try:
         declared = list(inspect.signature(propagator).parameters)
-    except (TypeError, ValueError):  # builtins/C callables
+    except (TypeError, ValueError):
         declared = []
-    position = {name: i for i, name in enumerate(declared)}
-    names = sorted(source_amplitudes, key=lambda n: position.get(n, len(position)))
-    return [source_amplitudes[name] for name in names]
+    pos = {name: i for i, name in enumerate(declared)}
+    return sorted(source_amplitudes, key=lambda n: pos.get(n, len(pos)))
 
 
 def _active_source_order(
     propagator: Callable[..., Any],
     source_amplitudes: Mapping[str, torch.Tensor],
     kwargs: Mapping[str, Any],
-) -> list[Optional[torch.Tensor]]:
-    """Use the direct call's active, unspread sources for PML inference."""
-    try:
-        declared = list(inspect.signature(propagator).parameters)
-    except (TypeError, ValueError):
-        declared = []
-    position = {name: i for i, name in enumerate(declared)}
-    names = sorted(source_amplitudes, key=lambda n: position.get(n, len(position)))
-    amplitudes = [source_amplitudes[name] for name in names]
+) -> list[torch.Tensor | None]:
+    """Return active, masked source amplitudes in canonical propagator order."""
+    names = _ordered_source_names(propagator, source_amplitudes)
+    amplitudes = [source_amplitudes[n] for n in names]
     locations = [
-        kwargs.get(name.replace("source_amplitudes", "source_locations", 1))
-        for name in names
+        kwargs.get(n.replace("source_amplitudes", "source_locations", 1)) for n in names
     ]
     active = _active_source_amplitudes(amplitudes, locations)
     for i, name in enumerate(names):
@@ -570,22 +602,19 @@ def _active_source_order(
         if mask is not None:
             if not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool:
                 raise _DeepwaveValueError("source masks must have dtype torch.bool.")
-            amplitude = active[i]
-            if amplitude is not None:
-                active[i] = amplitude.masked_fill(
-                    ~mask.to(amplitude.device).unsqueeze(-1), 0
-                )
+            amp = active[i]
+            if amp is not None:
+                active[i] = amp.masked_fill(~mask.to(amp.device).unsqueeze(-1), 0)
     return active
 
 
 def _split_sources(
     source_amplitudes: Mapping[str, torch.Tensor], seg_lengths: Sequence[int]
 ) -> list[dict[str, torch.Tensor]]:
-    """Slices each source tensor along its last (time) dimension per segment."""
+    """Slice each source tensor along its trailing time dimension per segment."""
     per_segment: list[dict[str, torch.Tensor]] = [{} for _ in range(len(seg_lengths))]
     for name, tensor in source_amplitudes.items():
-        chunks = torch.split(tensor, list(seg_lengths), dim=-1)
-        for i, chunk in enumerate(chunks):
+        for i, chunk in enumerate(torch.split(tensor, list(seg_lengths), dim=-1)):
             per_segment[i][name] = chunk
     return per_segment
 
@@ -608,10 +637,8 @@ class _SegmentResampling:
     time_taper: bool
 
     def upsample(self, signal: torch.Tensor) -> torch.Tensor:
-        """Upsamples a source tensor from the user rate to the internal rate."""
+        """Upsample a source tensor from user rate to internal rate."""
         if signal.numel() == 0:
-            # upsample() returns empty tensors unchanged, but the time length
-            # must still scale so per-segment splitting stays consistent.
             return signal.new_zeros(
                 *signal.shape[:-1], signal.shape[-1] * self.step_ratio
             )
@@ -624,7 +651,7 @@ class _SegmentResampling:
         )
 
     def downsample(self, signal: torch.Tensor) -> torch.Tensor:
-        """Downsamples a receiver tensor from the internal rate to the user rate."""
+        """Downsample a receiver tensor from internal rate to user rate."""
         if signal.numel() == 0:
             return signal
         return _downsample(
@@ -637,12 +664,12 @@ class _SegmentResampling:
 
 
 def _resolve_segment_resampling(
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     ndim: int,
     n_segments: int,
     kwargs: Mapping[str, Any],
-) -> Optional[_SegmentResampling]:
+) -> _SegmentResampling | None:
     """Resolves whole-trace resampling for a segmented run, or None if not needed.
 
     Returns ``None`` when the run needs no internal sub-stepping (``step_ratio
@@ -670,7 +697,7 @@ def _resolve_segment_resampling(
     if step_ratio == 1:
         return None
     _, check = _cfl_condition_n(gs, inner_dt, speed, courant_number=courant_number)
-    if check != 1:  # floating-point edge case
+    if check != 1:
         raise _DeepwaveRuntimeError(
             "the internally computed dt / step_ratio "
             f"({dt} / {step_ratio}) still fails the CFL check (it would itself "
@@ -690,8 +717,8 @@ def _output_from_flat(
     spec: _PropagatorSpec,
     ndim: int,
     values: Mapping[str, torch.Tensor],
-    fingerprint: Optional[_AuxiliaryState],
-    info: Optional[Any],
+    fingerprint: _AuxiliaryState | None,
+    info: Any | None,
     n_mechanisms: int = 1,
 ) -> _PropagatorOutput:
     """Rebuilds a public :class:`PropagatorOutput` from flat state tensors.
@@ -715,6 +742,33 @@ def _output_from_flat(
     return _PropagatorOutput(names, folded, info=info)
 
 
+def _collect_active_grad_pairs(
+    out_tensors: Sequence[torch.Tensor],
+    grad_outputs: Sequence[torch.Tensor | None],
+    tagged_inputs: Sequence[tuple[str, Sequence[torch.Tensor | None]]],
+) -> tuple[
+    list[torch.Tensor],
+    list[torch.Tensor],
+    list[torch.Tensor],
+    list[tuple[str, int]],
+]:
+    """Filter outputs with non-None grads and inputs with ``requires_grad``."""
+    active_outs: list[torch.Tensor] = []
+    active_grads: list[torch.Tensor] = []
+    for o, g in zip(out_tensors, grad_outputs, strict=True):
+        if g is not None and o.requires_grad:
+            active_outs.append(o)
+            active_grads.append(g)
+    active_ins: list[torch.Tensor] = []
+    in_tags: list[tuple[str, int]] = []
+    for kind, seq in tagged_inputs:
+        for pos, t_opt in enumerate(seq):
+            if t_opt is not None and t_opt.requires_grad:
+                active_ins.append(t_opt)
+                in_tags.append((kind, pos))
+    return active_outs, active_grads, active_ins, in_tags
+
+
 def _check_caller_state_keys(
     supplied: Mapping[str, Any],
     caller_state: Any,
@@ -724,47 +778,18 @@ def _check_caller_state_keys(
     public_state_names: Mapping[str, str],
     receiver_names: Container[str],
 ) -> None:
-    """Applies a propagator's ``initial_state`` key rules to a caller's bundle.
+    """Applies a propagator's ``initial_state`` key rules to a caller's bundle."""
+    from deepwave._engine.state import validate_caller_initial_state_keys
 
-    The checkpointed branch of :func:`run_segments` unpacks the caller's
-    ``initial_state`` into positional tensors itself, so the propagator never
-    sees the mapping and cannot apply its own checks to it. This applies them
-    here, with the same messages, so that a direct call,
-    ``checkpoint=False`` and ``checkpoint=True`` all give the
-    same answer about what is a valid key: an unrecognised one is a typo and
-    raises, a pre-fold auxiliary-field spelling is deprecated on the released
-    propagators and rejected on the rest, and naming a field both inside
-    ``auxiliary_state`` and beside it is ambiguous.
-
-    ``supplied`` is the caller's own mapping with the ``"auxiliary_state"``
-    entry removed; ``caller_state`` is that entry (or ``None``).
-    """
-    valid = [public_state_names[n] for n in state_names if n not in boundary_internal]
-    if boundary_internal:
-        valid.append("auxiliary_state")
-    boundary_public = {public_state_names[n] for n in boundary_internal}
-    known = set(public_state_names.values())
-    if isinstance(caller_state, _AuxiliaryState):
-        for name in supplied:
-            if name in caller_state:
-                raise _DeepwaveValueError(
-                    f"{name!r} was given both inside initial_state's "
-                    "auxiliary_state and as a separate initial_state key; "
-                    "provide it in only one place."
-                )
-    for name in supplied:
-        if name not in known and name not in receiver_names:
-            raise _DeepwaveValueError(
-                f"initial_state contains unexpected key {name!r}; the valid "
-                f"initial-state names are: {', '.join(valid)}."
-            )
-    legacy = [
-        name
-        for name, value in supplied.items()
-        if name in boundary_public and value is not None
-    ]
-    if legacy:
-        _reject_legacy_state_keys(legacy, spec.name)
+    validate_caller_initial_state_keys(
+        supplied,
+        caller_state,
+        spec.name,
+        state_names,
+        boundary_internal,
+        public_state_names,
+        receiver_names,
+    )
 
 
 def _combine_outputs(
@@ -772,8 +797,8 @@ def _combine_outputs(
     ndim: int,
     final_output: _PropagatorOutput,
     receiver_chunks: list[dict[str, torch.Tensor]],
-    resampling: Optional[_SegmentResampling] = None,
-    nt: Optional[int] = None,
+    resampling: _SegmentResampling | None = None,
+    nt: int | None = None,
     requested_model_gradient_sampling_interval: int = 1,
 ) -> _PropagatorOutput:
     """Builds a combined :class:`PropagatorOutput` for the whole propagation.
@@ -799,19 +824,14 @@ def _combine_outputs(
     values: list[Any] = []
     for name in names:
         if name not in receiver_names:
-            # Every non-receiver field -- including the single, opaque
-            # ``auxiliary_state`` -- is the last segment's, unresampled.
             values.append(final_map[name])
         else:
-            chunks = [rc[name] for rc in receiver_chunks]
-            cat = torch.cat(chunks, dim=-1)
+            cat = torch.cat([rc[name] for rc in receiver_chunks], dim=-1)
             if cat.numel() == 0:
-                # A channel with no receivers records nothing, but it still
-                # reports the record's shape: resampling would leave the
-                # concatenated (internal-rate) length in place, which would
-                # disagree with the requested channels beside it.
                 values.append(
-                    cat.reshape(cat.shape[0], 0, cat.shape[-1] if nt is None else nt)
+                    cat.reshape(
+                        cat.shape[0], cat.shape[1], cat.shape[-1] if nt is None else nt
+                    )
                 )
             else:
                 values.append(cat if resampling is None else resampling.downsample(cat))
@@ -825,7 +845,9 @@ def _combine_outputs(
                 nt=nt,
                 dt=info.internal_dt * resampling.step_ratio,
                 step_ratio=resampling.step_ratio,
-                model_gradient_sampling_interval=requested_model_gradient_sampling_interval,
+                model_gradient_sampling_interval=(
+                    requested_model_gradient_sampling_interval
+                ),
             )
     return _PropagatorOutput(names, values, info=info)
 
@@ -855,79 +877,21 @@ def _reject_storage_mode_kwarg(
             )
 
 
-# ---------------------------------------------------------------------------
-# Slab storage of PML memory variables in the threaded auxiliary state
-# ---------------------------------------------------------------------------
-#
-# A PML memory variable (scalar's ``psi``/``zeta``, acoustic's ``phi``/``psi``,
-# elastic's ``m_*``, ...) is exactly zero outside two thin slabs at the two
-# ends of one spatial axis, so only those slabs need to cross a checkpoint
-# boundary. Threading the slabs instead of the whole field cuts the
-# ``n_segments x auxiliary-state`` term of checkpointed peak memory by a factor
-# that grows with grid size, and it is bitwise-exact. The argument, with K the
-# kept region (per-axis slabs of thickness ``pml_width_side + accuracy`` per
-# side, in "pml view" coordinates -- model plus PML, finite-difference padding
-# removed) and D its complement:
-#
-# Forward, bitwise. A segment's output field is built from buffers seeded by
-# the re-padded threaded input and written by the compiled kernel. The
-# propagator's ``zero_wavefields`` hook is called on every forward entry
-# (``_engine.run_forward``) and zeroes each declared field's interior along its
-# own axis, i.e. everything beyond ``pml_width`` from that axis's view edge, so
-# no interior value from the input survives; any ping-pong partner buffer is
-# allocated with ``zeros_like``. The kernel writes the field only inside that
-# axis's PML index range (``_engine._pml_region``), whose view-coordinate
-# support is at most ``pml_width_side + accuracy`` per side over both grid
-# types and both directions -- exactly K. Values on D are therefore exactly
-# ``0.0``, so reconstructing them as exact zeros reproduces the uncompressed
-# tensor bitwise, and every downstream forward value with it.
-#
-# Backward, bitwise. Forwards being bitwise-identical, the incoming gradient
-# ``g`` w.r.t. a segment's output field is the same in both paths. The
-# reconstruction node's backward forwards ``g|K`` and drops ``g|D``, which
-# changes nothing, for two independent reasons: ``g`` is the adjoint field
-# returned by the next segment's backward, whose support is likewise within K
-# (the backward PML ranges; and the PML ``a``/``b`` profiles are exactly zero
-# outside the PML, so even the ungated adjoint writes produce zeros there); and
-# the segment's own backward seeds its adjoint fields with ``g`` and
-# immediately applies ``zero_wavefields`` (``_engine.run_backward_core``),
-# which zeroes a superset of D, so ``g|D`` could not reach any leaf gradient
-# anyway. Reconstruction uses ``new_zeros`` + ``cat`` with no detaching, so the
-# recompute chain stays an ordinary differentiable graph.
-#
-# The invariant is a property of the compiled backend under standard per-axis
-# PML, so :func:`_build_slab_plan` refuses to compress unless the propagator
-# declares ``PropagatorSpec.pml_slab_axes``, the compiled backend is the one
-# being used, ``mpml_fraction`` is zero (an M-PML memory variable is legitimately
-# nonzero wherever *any* axis is in its PML), and ``boundary`` is the default.
-#
-# Residual risk, recorded here because the optimisation is unconditional. The
-# invariant is a property of the compiled kernels, not something checked at
-# run time: a propagator that declares ``pml_slab_axes`` for a field whose
-# kernel writes outside the two slabs, or a kernel change that widens the
-# written PML region beyond ``pml_width_side + accuracy``, would silently
-# corrupt the threaded state -- wrong numbers, no exception anywhere.
-# ``tests/test_checkpointing.py``'s
-# ``test_slab_margin_envelope_pins_pml_region`` exists exactly to catch that
-# and is the only guard on it; it must keep running.
-
-
 @dataclasses.dataclass(frozen=True)
 class _SlabSpec:
-    """Kept-slab geometry for one PML memory-variable state field (pml view)."""
+    """Kept-slab geometry for one per-axis PML memory variable (pml view)."""
 
-    axis: int  # spatial axis (0 = slowest); tensor dim is axis + 1
-    lo: int  # kept thickness at the low end
-    hi: int  # kept thickness at the high end
-    full: int  # full extent along axis, for validation and reconstruction
+    axis: int
+    lo: int
+    hi: int
+    full: int
 
 
 def _signature_default(propagator: Callable[..., Any], name: str) -> Any:
-    """The default value of ``propagator``'s ``name`` parameter, or ``None``."""
-    parameter = inspect.signature(propagator).parameters.get(name)
-    if parameter is None or parameter.default is inspect.Parameter.empty:
+    param = inspect.signature(propagator).parameters.get(name)
+    if param is None or param.default is inspect.Parameter.empty:
         return None
-    return parameter.default
+    return param.default
 
 
 def _build_slab_plan(
@@ -937,7 +901,7 @@ def _build_slab_plan(
     kwargs: Mapping[str, Any],
     state_names: Sequence[str],
     state: Mapping[str, torch.Tensor],
-) -> Optional[dict[str, _SlabSpec]]:
+) -> dict[str, _SlabSpec] | None:
     """Plans which threaded state fields may be stored as boundary slabs.
 
     Returns ``None`` -- meaning "thread every field full-size, exactly as
@@ -954,8 +918,6 @@ def _build_slab_plan(
     if spec.pml_slab_axes is None or not spec.has_compiled_backend:
         return None
     if kwargs.get("backend", "auto") not in ("auto", "compiled"):
-        return None
-    if kwargs.get("python_backend") not in (None, False):
         return None
     if kwargs.get("boundary") is not None:
         return None
@@ -974,27 +936,25 @@ def _build_slab_plan(
         if axis is None:
             continue
         full = state[name].shape[1 + axis]
-        lo = pml[2 * axis] + accuracy
-        hi = pml[2 * axis + 1] + accuracy
-        if lo + hi >= full:
-            continue
-        plan[name] = _SlabSpec(axis=axis, lo=lo, hi=hi, full=full)
+        lo, hi = pml[2 * axis] + accuracy, pml[2 * axis + 1] + accuracy
+        if lo + hi < full:
+            plan[name] = _SlabSpec(axis=axis, lo=lo, hi=hi, full=full)
     return plan or None
 
 
 def _compress_state(
-    state_tensors: tuple[Optional[torch.Tensor], ...],
+    state_tensors: tuple[torch.Tensor | None, ...],
     state_names: Sequence[str],
     plan: Mapping[str, _SlabSpec],
-) -> tuple[Optional[torch.Tensor], ...]:
+) -> tuple[torch.Tensor | None, ...]:
     """Replaces each planned state field by its two concatenated end slabs.
 
     ``torch.cat`` allocates fresh contiguous storage, so the full-size tensor
     is genuinely released rather than kept alive by a view -- which is the
     whole point, since reentrant checkpointing saves its tensor inputs.
     """
-    compressed: list[Optional[torch.Tensor]] = []
-    for name, tensor in zip(state_names, state_tensors):
+    compressed: list[torch.Tensor | None] = []
+    for name, tensor in zip(state_names, state_tensors, strict=True):
         slab = plan.get(name)
         if tensor is None or slab is None:
             compressed.append(tensor)
@@ -1021,7 +981,7 @@ def _decompress_state(
     state: dict[str, torch.Tensor],
     plan: Mapping[str, _SlabSpec],
 ) -> dict[str, torch.Tensor]:
-    """Rebuilds full-size state fields from their end slabs, zero-filling the gap."""
+    """Rebuild full-size state fields from boundary slabs, zero-filling the gap."""
     for name, slab in plan.items():
         compressed = state.get(name)
         if compressed is None:
@@ -1040,7 +1000,25 @@ def _decompress_state(
     return state
 
 
-def _suggest_aligned_n_segments(nt: int, mgsi: int, requested: int) -> Optional[int]:
+def _pack_checkpoint_tensors(
+    state_t: tuple[torch.Tensor | None, ...],
+    state_names: Sequence[str],
+    slab_plan: Mapping[str, _SlabSpec] | None,
+    checkpoint_device: str | torch.device | None,
+) -> tuple[torch.Tensor | None, ...]:
+    packed = (
+        _compress_state(state_t, state_names, slab_plan)
+        if slab_plan is not None
+        else state_t
+    )
+    if checkpoint_device is not None:
+        return tuple(
+            t.detach().to(checkpoint_device) if t is not None else None for t in packed
+        )
+    return tuple(t.detach() if t is not None else None for t in packed)
+
+
+def _suggest_aligned_n_segments(nt: int, mgsi: int, requested: int) -> int | None:
     """A segment count whose near-equal split is all multiples of ``mgsi``.
 
     :func:`_segment_lengths` gives ``k`` lengths that differ by at most one
@@ -1057,15 +1035,13 @@ def _suggest_aligned_n_segments(nt: int, mgsi: int, requested: int) -> Optional[
         return None
     quotient = nt // mgsi
     divisors = [k for k in range(1, quotient + 1) if quotient % k == 0]
-    if not divisors:  # quotient >= 1 always has divisor 1
+    if not divisors:
         return None
     return min(divisors, key=lambda k: (abs(k - requested), k))
 
 
 def _check_segment_mgsi_alignment(
-    lengths: Sequence[int],
-    mgsi: int,
-    step_ratio: int,
+    lengths: Sequence[int], mgsi: int, step_ratio: int
 ) -> None:
     """Raises unless every segment length is a multiple of ``mgsi``.
 
@@ -1080,9 +1056,7 @@ def _check_segment_mgsi_alignment(
     """
     if mgsi < 2 or len(lengths) < 2:
         return
-    misaligned = next(
-        (i for i, length in enumerate(lengths) if length % mgsi != 0), None
-    )
+    misaligned = next((i for i, n in enumerate(lengths) if n % mgsi != 0), None)
     if misaligned is None:
         return
     nt = sum(lengths)
@@ -1095,13 +1069,14 @@ def _check_segment_mgsi_alignment(
         )
     )
     suggestion = _suggest_aligned_n_segments(nt, mgsi, len(lengths))
-    if suggestion is None:
-        advice = ""
-    else:
-        advice = (
+    advice = (
+        ""
+        if suggestion is None
+        else (
             f"Use n_segments={suggestion} (lengths "
             f"{', '.join(str(x) for x in _segment_lengths(nt, suggestion))}) or "
         )
+    )
     raise _DeepwaveValueError(
         f"Segment {misaligned + 1} of {len(lengths)} is {lengths[misaligned]} "
         "time steps long, which is not a multiple of "
@@ -1142,6 +1117,28 @@ def _segment_region_errors() -> Iterator[None]:
         ) from None
 
 
+def _clone_if_inference(t: Any) -> Any:
+    """Clone an inference-mode tensor so autograd can save/track it normally."""
+    return t.clone() if isinstance(t, torch.Tensor) and t.is_inference() else t
+
+
+def _has_grad_tensor(obj: Any) -> bool:
+    """Return True if ``obj`` holds any tensor with ``requires_grad=True``."""
+    if isinstance(obj, torch.Tensor):
+        return bool(obj.requires_grad)
+    from deepwave._location_interpolation import Hicks
+
+    if isinstance(obj, Hicks):
+        return _has_grad_tensor(obj.locations) or _has_grad_tensor(obj.weights)
+    if isinstance(obj, (_PropagatorOutput, _AuxiliaryState)):
+        return any(_has_grad_tensor(v) for v in obj.as_dict().values())
+    if isinstance(obj, Mapping):
+        return any(_has_grad_tensor(v) for v in obj.values())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return any(_has_grad_tensor(v) for v in obj)
+    return False
+
+
 def _any_requires_grad(obj: Any) -> bool:
     """Reports whether ``obj`` holds any tensor with ``requires_grad=True``.
 
@@ -1152,37 +1149,621 @@ def _any_requires_grad(obj: Any) -> bool:
     other object is reported as not requiring grad: nothing else in the input
     set :func:`run_segments` scans can hold a tensor.
     """
-    if isinstance(obj, torch.Tensor):
-        return bool(obj.requires_grad)
-    if isinstance(obj, (_PropagatorOutput, _AuxiliaryState)):
-        return any(_any_requires_grad(value) for value in obj.as_dict().values())
-    if isinstance(obj, Mapping):
-        return any(_any_requires_grad(value) for value in obj.values())
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        return any(_any_requires_grad(value) for value in obj)
-    return False
+    return _has_grad_tensor(obj)
+
+
+def _no_grad_storage_mode(
+    spec: _PropagatorSpec, kwargs: Mapping[str, Any]
+) -> _StorageMode:
+    """Storage mode for pure forward (``torch.no_grad``) sweeps."""
+    if spec.has_compiled_backend and kwargs.get("backend", "auto") in (
+        "auto",
+        "compiled",
+    ):
+        return "none"
+    return "device"
+
+
+@dataclasses.dataclass(frozen=True)
+class _RevolveConfig:
+    """Immutable configuration shared between Revolve forward and backward."""
+
+    propagator: Callable[..., Any]
+    spec: _PropagatorSpec
+    ndim: int
+    n_mechanisms: int
+    grid_spacing: float | int | Sequence[float]
+    seg_dt: float
+    lengths: tuple[int, ...]
+    split_lengths: tuple[int, ...]
+    n_model: int
+    opt_names: tuple[str, ...]
+    source_names: tuple[str, ...]
+    state_names: tuple[str, ...]
+    public_state_names: Mapping[str, str]
+    boundary_names: tuple[str, ...]
+    boundary_internal: tuple[str, ...]
+    recv_names: tuple[str, ...]
+    storage: _Storage
+    no_grad_storage_mode: _StorageMode
+    combine: bool
+    max_checkpoints: int
+    checkpoint_device: str | torch.device | None
+    slab_enabled: bool
+    pin_origin: bool
+    seg_kwargs: Mapping[str, Any]
+    initial_fingerprint: _AuxiliaryState | None
+    segment_callback: Callable[[int, _PropagatorOutput], None] | None
+    compute_device: torch.device
+    result_box: dict[str, Any]
+
+
+def _pack_initial_state_mapping(
+    state_names: Sequence[str],
+    state_tensors: Sequence[torch.Tensor | None],
+    boundary_names: Sequence[str],
+    boundary_internal: Sequence[str],
+    public_state_names: Mapping[str, str],
+    fingerprint: _AuxiliaryState | None,
+    *,
+    device: torch.device | None = None,
+    state_plan: Any | None = None,
+    fp_transform: Callable[
+        [_AuxiliaryState | None, dict[str, torch.Tensor]], _AuxiliaryState | None
+    ]
+    | None = None,
+) -> dict[str, Any] | None:
+    """Convert flat internal state tensors into a propagator ``initial_state``."""
+    seg_state: dict[str, Any] = {
+        n: (t.to(device) if device is not None else t)
+        for n, t in zip(state_names, state_tensors, strict=True)
+        if t is not None
+    }
+    if not seg_state:
+        return None
+    if state_plan is not None:
+        seg_state = dict(_decompress_state(seg_state, state_plan))
+    if boundary_names:
+        folded = {
+            public_state_names[n]: seg_state.pop(n)
+            for n in boundary_internal
+            if n in seg_state
+        }
+        if folded:
+            fp = (
+                fp_transform(fingerprint, folded)
+                if fp_transform is not None
+                else fingerprint
+            )
+            seg_state["auxiliary_state"] = _AuxiliaryState._from_flat(  # noqa: SLF001
+                folded, fp
+            )
+    return {public_state_names.get(n, n): t for n, t in seg_state.items()}
+
+
+def _build_segment_initial_state(
+    cfg: _RevolveConfig,
+    state_tensors: Sequence[torch.Tensor | None],
+    fingerprint: _AuxiliaryState | None,
+) -> dict[str, Any] | None:
+    """Convert flat internal state tensors into a propagator ``initial_state``."""
+    return _pack_initial_state_mapping(
+        cfg.state_names,
+        state_tensors,
+        cfg.boundary_names,
+        cfg.boundary_internal,
+        cfg.public_state_names,
+        fingerprint,
+    )
+
+
+def _call_revolve_segment(
+    cfg: _RevolveConfig,
+    models: Sequence[torch.Tensor],
+    src_kwargs: Mapping[str, torch.Tensor],
+    opt_kwargs: Mapping[str, torch.Tensor],
+    cur_kwargs: Mapping[str, Any],
+    state_tensors: Sequence[torch.Tensor | None],
+    fingerprint: _AuxiliaryState | None,
+    *,
+    with_storage: bool,
+) -> _PropagatorOutput:
+    """Invoke ``cfg.propagator`` for one Revolve segment (forward or recompute)."""
+    seg_init = (
+        _build_segment_initial_state(cfg, state_tensors, fingerprint)
+        if state_tensors
+        else None
+    )
+    storage_kw: dict[str, Any] = (
+        {"storage": cfg.storage}
+        if with_storage
+        else {
+            "storage_mode": cfg.no_grad_storage_mode,
+            "storage_path": None,
+            "storage_compression": False,
+        }
+    )
+    with _segment_region_errors():
+        return cast(
+            "_PropagatorOutput",
+            cfg.propagator(
+                *models,
+                cfg.grid_spacing,
+                cfg.seg_dt,
+                **src_kwargs,
+                initial_state=seg_init,
+                **storage_kw,
+                **opt_kwargs,
+                **cur_kwargs,
+            ),
+        )
+
+
+class _RevolveSegmentsFunc(torch.autograd.Function):
+    """Griewank-Walther optimal binomial checkpointing over propagator segments.
+
+    During forward, runs every segment once under ``torch.no_grad()`` with
+    ``storage_mode="none"`` (zero forward wavefield history) while saving at
+    most ``max_checkpoints`` slab-PML-compressed boundary states in a fixed
+    slot pool. During backward, reverses the segments in strictly decreasing
+    chronological order using the provably optimal binomial recomputation tree,
+    freeing each segment's forward history immediately after differentiating it
+    and supporting both ``loss.backward()`` and ``torch.autograd.grad()``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        cfg: _RevolveConfig,
+        *flat_args: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        n_m, n_o, n_s = cfg.n_model, len(cfg.opt_names), len(cfg.source_names)
+        m_blk, o_blk, s_blk = _unpack_blocks(flat_args, n_m, n_o, n_s)
+        models = tuple(cast("torch.Tensor", t) for t in m_blk)
+        opts = tuple(cast("torch.Tensor", t) for t in o_blk)
+        srcs = tuple(cast("torch.Tensor", t) for t in s_blk)
+        init_states = flat_args[n_m + n_o + n_s :]
+        has_init = len(init_states) > 0
+
+        n_segs = len(cfg.lengths)
+        c_eff = min(n_segs, cfg.max_checkpoints + (1 if not has_init else 0))
+        init_ckpts = _binomial_forward_checkpoints(0, n_segs, c_eff)
+
+        per_seg_srcs = _split_sources(
+            dict(zip(cfg.source_names, srcs, strict=True)), cfg.split_lengths
+        )
+        opt_kwargs = dict(zip(cfg.opt_names, opts, strict=True))
+        seg0_kwargs = dict(cfg.seg_kwargs)
+        later_kwargs = (
+            {**cfg.seg_kwargs, "check_inputs": False}
+            if not cfg.seg_kwargs.get("check_output_finite", True)
+            else dict(cfg.seg_kwargs)
+        )
+        seg_fingerprint = cfg.initial_fingerprint
+        slab_plan: dict[str, _SlabSpec] | None = None
+        seg_info: Any = None
+
+        slots: dict[int, tuple[torch.Tensor | None, ...]] = {
+            0: (
+                ()
+                if not has_init
+                else _pack_checkpoint_tensors(
+                    init_states, cfg.state_names, None, cfg.checkpoint_device
+                )
+            )
+        }
+        cur_state: tuple[torch.Tensor | None, ...] = (
+            tuple(
+                t.to(cfg.compute_device) if t is not None else None for t in init_states
+            )
+            if has_init
+            else ()
+        )
+        recv_lists: dict[str, list[torch.Tensor]] = {n: [] for n in cfg.recv_names}
+        last_recvs: tuple[torch.Tensor, ...] = ()
+        cumulative_step = 0
+
+        for i, length in enumerate(cfg.lengths):
+            cur_kw = seg0_kwargs if i == 0 else later_kwargs
+            out = _call_revolve_segment(
+                cfg,
+                models,
+                per_seg_srcs[i],
+                opt_kwargs,
+                cur_kw,
+                cur_state,
+                seg_fingerprint,
+                with_storage=False,
+            )
+            seg_info = out.info
+            if cfg.boundary_names and seg_fingerprint is None:
+                seg_fingerprint = dataclasses.replace(out.auxiliary_state, _tensors={})
+            if i == 0 and cfg.pin_origin and seg_info is not None:
+                pinned = getattr(seg_info, "origin", None)
+                if pinned is not None:
+                    later_kwargs = {**later_kwargs, "origin": list(pinned)}
+
+            flat = _flat_state(out, cfg.spec, cfg.ndim, cfg.n_mechanisms)
+            cur_state = tuple(flat[n] for n in cfg.state_names)
+            if i == 0 and cfg.slab_enabled:
+                slab_plan = _build_slab_plan(
+                    cfg.spec,
+                    cfg.propagator,
+                    cfg.ndim,
+                    later_kwargs,
+                    cfg.state_names,
+                    {n: flat[n] for n in cfg.state_names},
+                )
+            if (i + 1) in init_ckpts:
+                slots[i + 1] = _pack_checkpoint_tensors(
+                    cur_state, cfg.state_names, slab_plan, cfg.checkpoint_device
+                )
+
+            if cfg.combine:
+                for n in cfg.recv_names:
+                    recv_lists[n].append(getattr(out, n))
+            elif i == n_segs - 1:
+                last_recvs = tuple(getattr(out, n) for n in cfg.recv_names)
+
+            cumulative_step += length
+            if cfg.segment_callback is not None:
+                cfg.segment_callback(cumulative_step, out)
+
+        out_recvs = (
+            tuple(torch.cat(recv_lists[n], dim=-1) for n in cfg.recv_names)
+            if cfg.combine
+            else last_recvs
+        )
+        ctx.save_for_backward(
+            *(_clone_if_inference(t) for t in (*models, *opts, *srcs))
+        )
+        ctx.cfg = cfg
+        ctx.slots = slots
+        ctx.has_init = has_init
+        ctx.init_state_req_grad = tuple(
+            bool(t.requires_grad) if t is not None else False for t in init_states
+        )
+        ctx.init_state_devices = tuple(
+            t.device if t is not None else None for t in init_states
+        )
+        ctx.slab_plan = slab_plan
+        ctx.seg0_kwargs = seg0_kwargs
+        ctx.later_kwargs = later_kwargs
+        ctx.seg_fingerprint = seg_fingerprint
+        ctx.c_eff = c_eff
+        ctx.consumed = False
+        cfg.result_box["info"] = seg_info
+        cfg.result_box["fingerprint"] = seg_fingerprint
+
+        final_states = tuple(cast("torch.Tensor", t) for t in cur_state)
+        return (*final_states, *out_recvs)
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        *grad_outputs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        if torch.is_grad_enabled():
+            raise _DeepwaveRuntimeError(
+                'Revolve checkpointing (schedule="revolve") does not support '
+                "second-order differentiation (create_graph=True); use "
+                'schedule="uniform" with use_reentrant=False instead.'
+            )
+        if ctx.consumed:
+            raise _DeepwaveRuntimeError(
+                'Revolve checkpointing (schedule="revolve") does not support '
+                "backward(retain_graph=True); re-run the forward pass instead."
+            )
+        ctx.consumed = True
+
+        cfg: _RevolveConfig = ctx.cfg
+        n_m, n_o, n_s = cfg.n_model, len(cfg.opt_names), len(cfg.source_names)
+        n_state, n_recv, n_segs = (
+            len(cfg.state_names),
+            len(cfg.recv_names),
+            len(cfg.lengths),
+        )
+
+        models, opts, srcs = _unpack_blocks(ctx.saved_tensors, n_m, n_o, n_s)
+        m_req_l, o_req_l, s_req_l = _unpack_blocks(
+            ctx.needs_input_grad[1:], n_m, n_o, n_s
+        )
+        m_req = tuple(bool(x) for x in m_req_l)
+        o_req = tuple(bool(x) for x in o_req_l)
+        s_req = tuple(bool(x) for x in s_req_l)
+
+        per_seg_srcs = _split_sources(
+            dict(zip(cfg.source_names, srcs, strict=True)), cfg.split_lengths
+        )
+        slots: dict[int, tuple[torch.Tensor | None, ...]] = ctx.slots
+        slab_plan: dict[str, _SlabSpec] | None = ctx.slab_plan
+        seg_fingerprint: _AuxiliaryState | None = ctx.seg_fingerprint
+
+        grad_rec_all = grad_outputs[n_state:]
+        grad_rec_chunks: list[list[torch.Tensor | None]] = [
+            [None] * n_recv for _ in range(n_segs)
+        ]
+        if cfg.combine:
+            for r_idx, g_rec in enumerate(grad_rec_all):
+                if g_rec is None:
+                    continue
+                for seg_i, piece in enumerate(
+                    torch.split(g_rec, list(cfg.split_lengths), dim=-1)
+                ):
+                    grad_rec_chunks[seg_i][r_idx] = piece
+        else:
+            grad_rec_chunks[n_segs - 1] = list(grad_rec_all)
+
+        grad_models: list[torch.Tensor | None] = [None] * n_m
+        grad_opts: list[torch.Tensor | None] = [None] * n_o
+        grad_src_chunks: list[list[torch.Tensor | None]] = [
+            [None] * n_segs for _ in range(n_s)
+        ]
+
+        class _SegmentAdapter:
+            def pack_checkpoint(
+                self, state: tuple[torch.Tensor | None, ...]
+            ) -> tuple[bool, tuple[torch.Tensor | None, ...]]:
+                return (
+                    True,
+                    _pack_checkpoint_tensors(
+                        state, cfg.state_names, slab_plan, cfg.checkpoint_device
+                    ),
+                )
+
+            def unpack_checkpoint(
+                self, saved: tuple[bool, tuple[torch.Tensor | None, ...]]
+            ) -> tuple[torch.Tensor | None, ...]:
+                compressed, packed = saved
+                if not packed:
+                    return ()
+                on_dev = {
+                    n: t.to(cfg.compute_device)
+                    for n, t in zip(cfg.state_names, packed, strict=True)
+                    if t is not None
+                }
+                if compressed and slab_plan is not None:
+                    on_dev = _decompress_state(on_dev, slab_plan)
+                return tuple(on_dev.get(n) for n in cfg.state_names)
+
+            def advance_no_grad(
+                self,
+                state: tuple[torch.Tensor | None, ...],
+                start: int,
+                end: int,
+            ) -> tuple[torch.Tensor | None, ...]:
+                cur = state
+                opt_kw = dict(zip(cfg.opt_names, opts, strict=True))
+                with torch.no_grad():
+                    for j in range(start, end):
+                        cur_kw = ctx.seg0_kwargs if j == 0 else ctx.later_kwargs
+                        out = _call_revolve_segment(
+                            cfg,
+                            models,
+                            per_seg_srcs[j],
+                            opt_kw,
+                            cur_kw,
+                            cur,
+                            seg_fingerprint,
+                            with_storage=False,
+                        )
+                        flat = _flat_state(out, cfg.spec, cfg.ndim, cfg.n_mechanisms)
+                        cur = tuple(flat[n] for n in cfg.state_names)
+                        del out, flat
+                return cur
+
+            def reverse_step(
+                self,
+                step_idx: int,
+                state: tuple[torch.Tensor | None, ...],
+                grad_state: tuple[torch.Tensor | None, ...],
+            ) -> tuple[torch.Tensor | None, ...]:
+                idx, unpacked, adj_state = step_idx, state, grad_state
+                rec_grads = grad_rec_chunks[idx]
+                if all(g is None for g in adj_state) and all(
+                    g is None for g in rec_grads
+                ):
+                    return tuple([None] * n_state)
+
+                with torch.no_grad():
+                    m_leaves = [
+                        t.detach().requires_grad_(rg)
+                        for t, rg in zip(models, m_req, strict=True)
+                    ]
+                    o_leaves = [
+                        t.detach().requires_grad_(rg)
+                        for t, rg in zip(opts, o_req, strict=True)
+                    ]
+                    src_leaves = [
+                        per_seg_srcs[idx][name].detach().requires_grad_(rg)
+                        for name, rg in zip(cfg.source_names, s_req, strict=True)
+                    ]
+                    if idx == 0:
+                        s_leaves: list[torch.Tensor | None] = (
+                            [
+                                t.detach().requires_grad_(rg) if t is not None else None
+                                for t, rg in zip(
+                                    unpacked, ctx.init_state_req_grad, strict=True
+                                )
+                            ]
+                            if unpacked
+                            else []
+                        )
+                    else:
+                        s_leaves = [
+                            t.detach().requires_grad_(True) if t is not None else None
+                            for t in unpacked
+                        ]
+
+                cur_kw = ctx.seg0_kwargs if idx == 0 else ctx.later_kwargs
+                with _enable_grad():
+                    out = _call_revolve_segment(
+                        cfg,
+                        m_leaves,
+                        dict(zip(cfg.source_names, src_leaves, strict=True)),
+                        dict(zip(cfg.opt_names, o_leaves, strict=True)),
+                        cur_kw,
+                        s_leaves,
+                        seg_fingerprint,
+                        with_storage=True,
+                    )
+                    flat = _flat_state(out, cfg.spec, cfg.ndim, cfg.n_mechanisms)
+                    out_tensors = [flat[n] for n in cfg.state_names] + [
+                        getattr(out, n) for n in cfg.recv_names
+                    ]
+                    active_outs, active_grads, active_ins, in_tags = (
+                        _collect_active_grad_pairs(
+                            out_tensors,
+                            (*adj_state, *rec_grads),
+                            (
+                                ("m", m_leaves),
+                                ("o", o_leaves),
+                                ("s", src_leaves),
+                                ("st", s_leaves),
+                            ),
+                        )
+                    )
+
+                    next_adj: list[torch.Tensor | None] = [None] * n_state
+                    if active_outs and active_ins:
+                        grads = torch.autograd.grad(
+                            active_outs,
+                            active_ins,
+                            grad_outputs=active_grads,
+                            allow_unused=True,
+                        )
+                        for (kind, pos), g_val in zip(in_tags, grads, strict=True):
+                            if g_val is None:
+                                continue
+                            if kind == "m":
+                                prev = grad_models[pos]
+                                grad_models[pos] = (
+                                    g_val if prev is None else prev + g_val
+                                )
+                            elif kind == "o":
+                                prev = grad_opts[pos]
+                                grad_opts[pos] = g_val if prev is None else prev + g_val
+                            elif kind == "s":
+                                grad_src_chunks[pos][idx] = g_val
+                            else:
+                                next_adj[pos] = g_val
+                    del out, flat, active_outs, active_grads, active_ins
+                return tuple(next_adj)
+
+        interior_ckpts: dict[int, Any] = {
+            k: (True, v) for k, v in slots.items() if k > 0
+        }
+        start_entry = (False, slots[0])
+        slots.clear()
+
+        final_adj = _run_revolve_reverse(
+            0,
+            n_segs,
+            ctx.c_eff,
+            start_entry,
+            tuple(grad_outputs[:n_state]),
+            interior_ckpts=interior_ckpts,
+            adapter=_SegmentAdapter(),
+        )
+        grad_init: list[torch.Tensor | None] = (
+            [
+                g.to(dev) if (g is not None and dev is not None) else g
+                for g, dev in zip(final_adj, ctx.init_state_devices, strict=True)
+            ]
+            if ctx.has_init
+            else []
+        )
+
+        grad_srcs: list[torch.Tensor | None] = []
+        for s_idx, orig_src in enumerate(srcs):
+            chunks = grad_src_chunks[s_idx]
+            if all(ch is None for ch in chunks):
+                grad_srcs.append(None)
+            else:
+                filled = [
+                    ch
+                    if ch is not None
+                    else torch.zeros(
+                        (*orig_src.shape[:-1], seg_len),
+                        dtype=orig_src.dtype,
+                        device=orig_src.device,
+                    )
+                    for ch, seg_len in zip(chunks, cfg.split_lengths, strict=True)
+                ]
+                grad_srcs.append(torch.cat(filled, dim=-1))
+
+        return (None, *grad_models, *grad_opts, *grad_srcs, *grad_init)
+
+
+def _unpack_checkpoint_initial_state(
+    initial_state: _InitialState | None,
+    spec: _PropagatorSpec,
+    state_names: Sequence[str],
+    boundary_internal: Sequence[str],
+    public_state_names: Mapping[str, str],
+    recv_set: Container[str],
+) -> tuple[tuple[torch.Tensor | None, ...], _AuxiliaryState | None]:
+    """Unpack a caller's ``initial_state`` into flat tensors + stripped fingerprint."""
+    if initial_state is None:
+        return (), None
+    state_map = (
+        initial_state.as_dict()
+        if isinstance(initial_state, _PropagatorOutput)
+        else dict(initial_state)
+    )
+    if "auxiliary_state" in state_map and not isinstance(
+        state_map["auxiliary_state"], _AuxiliaryState
+    ):
+        bad = state_map["auxiliary_state"]
+        raise _DeepwaveTypeError(
+            "initial_state's 'auxiliary_state' entry must be a "
+            "deepwave.AuxiliaryState (take it from a previous call's "
+            f"out.auxiliary_state), got {type(bad).__name__}."
+        )
+    caller_state = state_map.pop("auxiliary_state", None)
+    supplied = dict(state_map)
+    fingerprint: _AuxiliaryState | None = None
+    if isinstance(caller_state, _AuxiliaryState):
+        fingerprint = dataclasses.replace(caller_state, _tensors={})
+        state_map.update(caller_state.as_dict())
+    _check_caller_state_keys(
+        supplied,
+        caller_state,
+        spec,
+        state_names,
+        boundary_internal,
+        public_state_names,
+        recv_set,
+    )
+    tensors = tuple(
+        cast("torch.Tensor | None", state_map.get(public_state_names[n]))
+        for n in state_names
+    )
+    return tensors, fingerprint
 
 
 def run_segments(
     propagator: Callable[..., Any],
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     source_amplitudes: Mapping[str, torch.Tensor],
-    n_segments: Optional[int] = None,
+    n_segments: int | None = None,
     *,
-    seg_lengths: Optional[Sequence[int]] = None,
-    initial_state: Optional[_InitialState] = None,
-    segment_callback: Optional[Callable[[int, _PropagatorOutput], None]] = None,
+    seg_lengths: Sequence[int] | None = None,
+    initial_state: _InitialState | None = None,
+    segment_callback: Callable[[int, _PropagatorOutput], None] | None = None,
     storage: _StorageLike = _STORAGE_DEFAULT,
-    storage_mode: Optional[_StorageMode] = None,
-    storage_path: Optional[_StoragePath] = None,
-    storage_compression: Optional[bool] = None,
+    storage_mode: _StorageMode | None = None,
+    storage_path: _StoragePath | None = None,
+    storage_compression: bool | None = None,
     combine: bool = True,
-    optional_model_args: Optional[Mapping[str, torch.Tensor]] = None,
+    optional_model_args: Mapping[str, torch.Tensor] | None = None,
     checkpoint: bool = False,
-    checkpoint_device: Optional[Union[str, torch.device]] = None,
-    use_reentrant: bool = True,
+    checkpoint_device: str | torch.device | None = None,
+    use_reentrant: bool = False,
+    schedule: Literal["uniform", "revolve"] = "uniform",
+    max_checkpoints: int | None = None,
     _slab_pml: bool = True,
     **kwargs: Any,
 ) -> _PropagatorOutput:
@@ -1379,12 +1960,6 @@ def run_segments(
             ``PropagatorSpec.pml_slab_axes``, for backends other than the
             compiled one, for ``mpml_fraction > 0``, for a non-default ``boundary``,
             and for grids too small for a slab to be smaller than the field.
-            Take the gradient of a checkpointed run with ``loss.backward()``:
-            the checkpointing is reentrant by default, and
-            ``torch.utils.checkpoint`` refuses ``torch.autograd.grad()`` (and
-            an ``inputs=`` argument to ``.backward()``) in that mode, raising
-            rather than returning a wrong number. Set ``use_reentrant=False``
-            if ``torch.autograd.grad`` is needed.
             Defaults to False.
         checkpoint_device: If given (with ``checkpoint=True``), the
             state tensors threaded between segments are moved to this device
@@ -1396,11 +1971,25 @@ def run_segments(
             without it. Giving it without ``checkpoint`` is a
             ``ValueError``.
         use_reentrant: The ``use_reentrant`` value passed to every
-            ``torch.utils.checkpoint.checkpoint`` call. Defaults to True,
-            which saves native wavefield history between segments. Set False
-            to use ``torch.autograd.grad`` or ``backward(inputs=...)`` with
-            checkpointing; this can retain a history buffer per segment and
-            substantially increase memory use.
+            ``torch.utils.checkpoint.checkpoint`` call when
+            ``schedule="uniform"``. Defaults to False, so both
+            ``.backward()`` and ``torch.autograd.grad()`` (as well as
+            ``backward(inputs=...)`` and ``create_graph=True``) work
+            transparently while retaining only one segment's native wavefield
+            history at a time. Set True for legacy reentrant checkpointing
+            (which runs the initial forward pass under ``torch.no_grad()`` and
+            supports only plain ``.backward()``). Prefer
+            ``schedule="revolve"`` (or :func:`revolve`) when peak memory must
+            be bounded by a fixed checkpoint budget ``max_checkpoints``.
+        schedule: Checkpointing schedule when ``checkpoint=True``:
+            ``"uniform"`` (default, saves one compressed boundary state per
+            segment via ``torch.utils.checkpoint``) or ``"revolve"`` (optimal
+            Griewank-Walther binomial checkpointing bounded to
+            ``max_checkpoints`` compressed states, supporting both
+            ``.backward()`` and ``torch.autograd.grad()``).
+        max_checkpoints: Maximum number of compressed segment-boundary states
+            held live under ``schedule="revolve"``. Defaults to
+            ``max(1, min(n_segments - 1, ceil(sqrt(n_segments))))``.
         _slab_pml: Set False to thread the PML memory-variable fields of the
             checkpointed state full-size instead of as their two per-axis
             boundary slabs. Underscored and outside the stability policy, for
@@ -1433,6 +2022,11 @@ def run_segments(
         A combined :class:`~deepwave.PropagatorOutput` (``combine=True``)
         or the last segment's output (``combine=False``).
     """
+    from deepwave._engine.validation import check_strict_bool
+
+    check_strict_bool(checkpoint, "checkpoint")
+    check_strict_bool(combine, "combine")
+    check_strict_bool(use_reentrant, "use_reentrant")
     if initial_state is not None and not isinstance(
         initial_state, (_PropagatorOutput, Mapping)
     ):
@@ -1444,30 +2038,21 @@ def run_segments(
     _reject_storage_mode_kwarg(
         kwargs,
         "run_segments",
-        (
-            "storage",
-            "storage_mode",
-            "storage_path",
-            "storage_compression",
-        ),
+        ("storage", "storage_mode", "storage_path", "storage_compression"),
     )
-    # Resolved once, here, and handed to every segment as the individual
-    # arguments, so that each segment runs the policy this call resolved
-    # rather than re-resolving (and re-warning) per segment.
-    _storage_policy = _resolve_storage_arguments(
-        storage,
-        storage_mode,
-        storage_path,
-        storage_compression,
+    policy = _resolve_storage_arguments(
+        storage, storage_mode, storage_path, storage_compression
     )
-    storage_mode = _storage_policy.mode
-    # Only forward a path when a mode will read it. ``_storage_policy.path``
-    # is always a real directory (that is what materialising it means), and
-    # handing that to each segment alongside a non-disk mode would make every
-    # segment warn that the path is being ignored -- a warning the caller
-    # never earned, once per segment.
-    storage_path = _storage_policy.path if _storage_policy.mode == "disk" else None
-    storage_compression = _storage_policy.lossy_compression
+    segment_storage = _Storage(
+        mode=policy.mode,
+        path=policy.path if policy.mode == "disk" else None,
+        lossy_compression=policy.lossy_compression,
+        dtype=policy.dtype if policy.mode != "none" else None,
+    )
+    spec = _get_spec(propagator)
+    source_amplitudes, optional_model_args = _normalize_segment_compat(
+        spec.name, source_amplitudes, optional_model_args, kwargs
+    )
     source_amplitudes = _absorb_survey_kwargs(propagator, kwargs, source_amplitudes)
     _reject_renamed_kwargs(kwargs, "run_segments")
     if not source_amplitudes:
@@ -1479,11 +2064,21 @@ def run_segments(
         raise _DeepwaveValueError(
             "run_segments requires exactly one of n_segments or seg_lengths."
         )
-    spec = _get_spec(propagator)
     ndim = _ndim_of(model_args, kwargs)
     nt = _nt_of(source_amplitudes)
     if seg_lengths is not None:
+        if isinstance(seg_lengths, (str, bytes)) or not isinstance(
+            seg_lengths, Sequence
+        ):
+            raise _DeepwaveTypeError("seg_lengths must be a sequence of positive ints.")
         lengths = list(seg_lengths)
+        if not lengths:
+            raise _DeepwaveValueError("seg_lengths must be non-empty.")
+        if any(
+            isinstance(length, bool) or not isinstance(length, int)
+            for length in lengths
+        ):
+            raise _DeepwaveTypeError("seg_lengths entries must be ints.")
         if any(length < 1 for length in lengths):
             raise _DeepwaveValueError(f"seg_lengths must all be >= 1, got {lengths}.")
         if sum(lengths) != nt:
@@ -1493,23 +2088,19 @@ def run_segments(
             )
     elif n_segments is not None:
         lengths = _segment_lengths(nt, n_segments)
-    else:  # the exactly-one check above guarantees this
+    else:
         raise _DeepwaveValueError(
             "run_segments requires exactly one of n_segments or seg_lengths."
         )
-    # The model tensors whose ``requires_grad`` decides whether the sampling
-    # interval is live, gathered before ``optional_model_args`` is folded into
-    # ``kwargs`` below. Optional models given directly in ``kwargs`` (supported
-    # without checkpointing) are found by name, so the condition matches
-    # ``set_model_gradient_sampling_interval``'s own on every path.
+
     optional_names = set(_propagator_user_model_names(spec.name, ndim))
     grad_models = [
         *model_args,
         *(optional_model_args or {}).values(),
         *(
-            value
-            for name, value in kwargs.items()
-            if name in optional_names and isinstance(value, torch.Tensor)
+            v
+            for n, v in kwargs.items()
+            if n in optional_names and isinstance(v, torch.Tensor)
         ),
     ]
     if optional_model_args:
@@ -1527,38 +2118,72 @@ def run_segments(
             "checkpoint_device only applies to the state threaded between "
             "checkpointed segments, so it requires checkpoint=True."
         )
+    if schedule not in ("uniform", "revolve"):
+        raise _DeepwaveValueError(
+            f"schedule must be 'uniform' or 'revolve', got {schedule!r}."
+        )
+    if schedule == "revolve" and not checkpoint:
+        raise _DeepwaveValueError('schedule="revolve" requires checkpoint=True.')
+    if max_checkpoints is not None:
+        if schedule != "revolve":
+            raise _DeepwaveValueError(
+                'max_checkpoints is only used with schedule="revolve".'
+            )
+        if isinstance(max_checkpoints, bool):
+            raise _DeepwaveTypeError(
+                f"max_checkpoints must be an int, not bool (got {max_checkpoints!r})."
+            )
+        if not isinstance(max_checkpoints, int) or max_checkpoints < 1:
+            raise _DeepwaveValueError(
+                f"max_checkpoints must be a positive int, got {max_checkpoints!r}."
+            )
+
+    def _is_location_kwarg(name: str) -> bool:
+        return name in {
+            "source_locations",
+            "receiver_locations",
+            "bg_receiver_locations",
+            "sc_receiver_locations",
+        } or name.startswith(
+            (
+                "source_locations_",
+                "receiver_locations_",
+                "bg_receiver_locations_",
+                "sc_receiver_locations_",
+            )
+        )
+
     if checkpoint:
         for name, value in kwargs.items():
-            if isinstance(value, torch.Tensor) and value.requires_grad:
+            if _has_grad_tensor(value):
+                if _is_location_kwarg(name) and isinstance(value, torch.Tensor):
+                    continue
                 raise _DeepwaveValueError(
-                    f"kwargs entry {name!r} is a tensor with "
+                    f"kwargs entry {name!r} carries a tensor with "
                     "requires_grad=True; under checkpoint=True keyword "
                     "arguments are closure-captured and would receive no "
                     "gradient -- pass differentiable optional model tensors via "
                     "optional_model_args instead."
                 )
 
+    aux_in = _auxiliary_state_of(initial_state)
     if kwargs.get("pml_freq") is None:
-        # A run that continues an earlier one takes that run's pml_freq
-        # rather than inferring a new one, for the reason
-        # `inherited_pml_freq` gives: the state's memory variables belong to
-        # the profiles it was built with. Done before the inference below so
-        # that the inference does not run, and does not warn.
-        inherited = _inherited_pml_freq(None, _auxiliary_state_of(initial_state))
+        inherited = _inherited_pml_freq(None, aux_in)
         if inherited is not None:
             kwargs = {**kwargs, "pml_freq": inherited}
-
     if kwargs.get("max_vel") is None:
-        inherited_speed = _inherited_max_vel(None, _auxiliary_state_of(initial_state))
+        inherited_speed = _inherited_max_vel(None, aux_in)
         if inherited_speed is not None:
             kwargs = {**kwargs, "max_vel": inherited_speed}
 
-    if spec.name == "viscoacoustic":
-        # Validate before fitting attenuation coefficients or resampling.
-        from deepwave import _gsls
+    if spec.name in ("viscoacoustic", "viscoelastic"):
+        from deepwave._physics import gsls as _gsls
 
         frequency, mechanisms, band = _gsls.validate_configuration(
-            kwargs.get("q_freq"), kwargs.get("q_n_mechanisms", 1), kwargs.get("q_band")
+            kwargs.get("q_freq"),
+            kwargs.get("q_n_mechanisms", 1),
+            kwargs.get("q_band"),
+            propagator=spec.name,
         )
         kwargs = {
             **kwargs,
@@ -1568,35 +2193,25 @@ def run_segments(
         }
 
     if kwargs.get("pml_freq") is None:
-        # Resolve pml_freq once, from the whole source record, and pass it to
-        # every segment explicitly. Each segment only sees its own slice of
-        # the sources, so leaving the propagator to infer per segment would
-        # give the segments different PML profiles while threading one set of
-        # boundary memory variables through them all -- silently breaking the
-        # guarantee that a segmented run equals the single call it replaces.
-        # (``origin`` is pinned for the same reason, further down.)
         kwargs = dict(kwargs)
-        # Wrapped in ``_InferredPmlFreq`` (a plain float otherwise) so the
-        # segments' grid-cells-per-wavelength warning still says the frequency
-        # was inferred rather than blaming the user for a value they never
-        # gave.
         inferred, inferred_from = _infer_pml_freq(
             _active_source_order(propagator, source_amplitudes, kwargs), dt
         )
         kwargs["pml_freq"] = _InferredPmlFreq(inferred)
-        # The fallback frame chain is user call -> run_segments() ->
-        # warn_pml_freq_migration. The warning is emitted here, once for the
-        # whole record, rather than once per segment: the
-        # segments are given the resolved value explicitly, so none of them
-        # infers anything.
         _warn_pml_freq_migration(inferred, stacklevel=3, inferred_from=inferred_from)
 
-    if len(lengths) > 1 and kwargs.get("max_vel") is None:
+    compiling = torch.compiler.is_compiling()
+    planned_info: Any = None
+    if (
+        len(lengths) > 1
+        and (
+            kwargs.get("max_vel") is None
+            or (schedule == "revolve" and kwargs.get("check_inputs", True))
+        )
+        and not compiling
+    ):
         from deepwave._plan import plan
 
-        # Use the actual front end, stopped before stepping/history allocation.
-        # A material-magnitude proxy can miss heterogeneous CFL substeps and
-        # would then resample each source slice independently.
         prepared = plan(
             propagator,
             *model_args,
@@ -1605,12 +2220,23 @@ def run_segments(
             **source_amplitudes,
             **(optional_model_args or {}),
             initial_state=initial_state,
-            storage_mode=storage_mode,
-            storage_path=storage_path,
-            storage_compression=storage_compression,
+            storage=segment_storage,
             **kwargs,
         )
+        planned_info = prepared.info
         kwargs = {**kwargs, "max_vel": prepared.info.max_vel}
+
+    if (
+        schedule == "revolve"
+        and len(lengths) > 1
+        and torch.is_grad_enabled()
+        and any(m.requires_grad for m in grad_models)
+        and segment_storage.mode == "none"
+    ):
+        raise _DeepwaveRuntimeError(
+            f"{spec.name}: storage_mode='none' cannot be used when a model "
+            "requires gradients. Use storage='device', 'cpu', or 'disk'."
+        )
 
     resampling = _resolve_segment_resampling(
         grid_spacing, dt, ndim, len(lengths), kwargs
@@ -1624,27 +2250,16 @@ def run_segments(
             "amplitudes for the whole run, or pass the internal time step "
             f"dt={resampling.dt:.6g} yourself so no resampling is needed."
         )
-    # Up front, in the forward, and before any segment runs. Without this the
-    # non-checkpointed path raises from inside the first segment (naming a
-    # time-step count the caller never typed) and the checkpointed path only
-    # raises during .backward(), from the recompute. The check is on the
-    # user-level lengths and interval; internal sub-stepping multiplies both by
-    # step_ratio, which cannot change the divisibility.
-    mgsi = kwargs.get("model_gradient_sampling_interval", 1)
-    if (
-        isinstance(mgsi, int)
-        and not isinstance(mgsi, bool)
-        and torch.is_grad_enabled()
-        and any(m.requires_grad for m in grad_models)
-    ):
-        # A non-int (or a bool) is left to the propagator, whose
-        # set_model_gradient_sampling_interval owns that type error and words
-        # it better than a segment-alignment message could.
+    mgsi = _check_strict_int(
+        kwargs.get("model_gradient_sampling_interval", 1),
+        "model_gradient_sampling_interval",
+        min_value=1,
+    )
+    if torch.is_grad_enabled() and any(m.requires_grad for m in grad_models):
         _check_segment_mgsi_alignment(
-            lengths,
-            mgsi,
-            1 if resampling is None else resampling.step_ratio,
+            lengths, mgsi, 1 if resampling is None else resampling.step_ratio
         )
+
     from deepwave._plan import active_probe
 
     probe = active_probe()
@@ -1658,66 +2273,105 @@ def run_segments(
                 **source_amplitudes,
                 **(optional_model_args or {}),
                 initial_state=initial_state,
-                storage_mode=storage_mode,
-                storage_path=storage_path,
-                storage_compression=storage_compression,
+                storage=segment_storage,
                 **kwargs,
             ),
         )
+
     if resampling is not None:
         source_amplitudes = {
             name: resampling.upsample(t) for name, t in source_amplitudes.items()
         }
         split_lengths = [length * resampling.step_ratio for length in lengths]
         seg_dt = resampling.dt
-        seg_kwargs = dict(kwargs)
-        # A direct call samples the model-gradient integral every
-        # step_ratio * model_gradient_sampling_interval internal steps; the
-        # segments run at the internal step, so the same stride must be
-        # requested of them explicitly or they would store step_ratio times as
-        # many wavefield snapshots as the direct call does.
-        seg_kwargs["model_gradient_sampling_interval"] = (
-            int(kwargs.get("model_gradient_sampling_interval", 1))
-            * resampling.step_ratio
-        )
+        seg_kwargs = {
+            **kwargs,
+            "model_gradient_sampling_interval": (
+                int(kwargs.get("model_gradient_sampling_interval", 1))
+                * resampling.step_ratio
+            ),
+        }
     else:
         split_lengths = list(lengths)
         seg_dt = dt
         seg_kwargs = kwargs
+
+    # When check_output_finite=False across multiple segments, an earlier
+    # segment is explicitly allowed to diverge to NaN/Inf and hand that state
+    # to the next segment.  Validate all source amplitudes upfront while
+    # check_inputs=True, then exempt later segments' carried-over intermediate
+    # wavefields from re-failing check_inputs.
+    relax_later_check_inputs = (
+        len(lengths) > 1
+        and seg_kwargs.get("check_inputs", True)
+        and not seg_kwargs.get("check_output_finite", True)
+    )
+    if relax_later_check_inputs and not compiling:
+        from deepwave._engine import IGNORE_LOCATION
+        from deepwave._location_interpolation import Hicks as _Hicks
+
+        for s_name, s_tensor in source_amplitudes.items():
+            if s_tensor.numel() > 0 and s_tensor.device.type != "meta":
+                check_t = s_tensor
+                loc_name = s_name.replace("source_amplitudes", "source_locations", 1)
+                loc = seg_kwargs.get(loc_name)
+                loc_t = loc.locations if isinstance(loc, _Hicks) else loc
+                if (
+                    isinstance(loc_t, torch.Tensor)
+                    and loc_t.ndim == 3
+                    and loc_t.shape[:2] == s_tensor.shape[:2]
+                ):
+                    valid = ~(loc_t == IGNORE_LOCATION).all(dim=-1).to(
+                        s_tensor.device
+                    ).unsqueeze(-1)
+                    check_t = torch.where(valid, check_t, torch.zeros_like(check_t))
+                mask_name = s_name.replace("source_amplitudes", "source_mask", 1)
+                mask = seg_kwargs.get(mask_name)
+                if (
+                    isinstance(mask, torch.Tensor)
+                    and mask.ndim == 2
+                    and mask.shape == s_tensor.shape[:2]
+                ):
+                    check_t = torch.where(
+                        mask.to(device=s_tensor.device, dtype=torch.bool).unsqueeze(-1),
+                        check_t,
+                        torch.zeros_like(check_t),
+                    )
+                if not bool(torch.isfinite(check_t).all().item()):
+                    raise _DeepwaveValueError(
+                        f"{spec.name}: {s_name} must contain only finite values "
+                        "(found NaN or Inf)."
+                    )
     per_segment_sources = _split_sources(source_amplitudes, split_lengths)
 
     receiver_chunks: list[dict[str, torch.Tensor]] = []
-    # The internal flat state names: what the checkpointed branch threads as
-    # positional tensors, which is what keeps a segment checkpointable.
-    n_mechanisms = kwargs["q_n_mechanisms"] if spec.name == "viscoacoustic" else 1
+    n_mechanisms = (
+        kwargs["q_n_mechanisms"]
+        if spec.name in ("viscoacoustic", "viscoelastic")
+        else 1
+    )
     state_names = list(
         spec._names_for_mechanisms(spec.wavefield_names, ndim, n_mechanisms)  # noqa: SLF001
     )
-    # The public spelling of each of those names, for the two places that meet
-    # the propagator's own public interface: the caller's ``initial_state``
-    # bundle, and the bundle each segment is started from.
     public_state_names = spec.public_state_name_map(ndim, n_mechanisms)
-    # The folded block, in both spellings. ``auxiliary_state_names`` is public,
-    # because that is the spelling the collapse and the bundle's own keys use;
-    # the flat tensors this function threads are keyed internally, and for the
-    # attenuating propagators the two differ (internal ``r_0``, public
-    # ``r_mech0``), so the internal list is what selects them out of a flat
-    # state.
     boundary_names = list(
-        spec._names_for_mechanisms(  # noqa: SLF001
-            spec.auxiliary_state_names, ndim, n_mechanisms
-        )
+        spec._names_for_mechanisms(spec.auxiliary_state_names, ndim, n_mechanisms)  # noqa: SLF001
     )
     internal_state_names = spec.internal_state_name_map(ndim, n_mechanisms)
     boundary_internal = [internal_state_names[n] for n in boundary_names]
     output_names = spec.output_names(ndim)
     recv_set = _receiver_output_names(spec)
     recv_names = [n for n in output_names if n in recv_set]
-    last_output: Optional[_PropagatorOutput] = None
+    last_output: _PropagatorOutput | None = None
     cumulative_step = 0
 
     if not checkpoint:
         state: Any = initial_state
+        later_no_ckpt_kwargs = (
+            {**seg_kwargs, "check_inputs": False}
+            if relax_later_check_inputs
+            else seg_kwargs
+        )
         for i, length in enumerate(lengths):
             with _segment_region_errors():
                 out = propagator(
@@ -1726,10 +2380,8 @@ def run_segments(
                     seg_dt,
                     **per_segment_sources[i],
                     initial_state=state,
-                    storage_mode=storage_mode,
-                    storage_path=storage_path,
-                    storage_compression=storage_compression,
-                    **seg_kwargs,
+                    storage=segment_storage,
+                    **(seg_kwargs if i == 0 else later_no_ckpt_kwargs),
                 )
             if combine:
                 receiver_chunks.append({n: getattr(out, n) for n in recv_names})
@@ -1744,193 +2396,89 @@ def run_segments(
         opt_tensors = (
             [optional_model_args[n] for n in opt_names] if optional_model_args else []
         )
-        n_model = len(model_args)
-        n_opt = len(opt_names)
-        n_src = len(source_names)
+        # Thread differentiable floating-point location tensors through the
+        # checkpoint boundary alongside optional_model_args so location
+        # optimisation works under run_segments / revolve / checkpoint_segments.
+        diff_loc_keys = [
+            k
+            for k, v in seg_kwargs.items()
+            if _is_location_kwarg(k)
+            and isinstance(v, torch.Tensor)
+            and v.requires_grad
+            and k not in opt_names
+        ]
+        if diff_loc_keys:
+            seg_kwargs = dict(seg_kwargs)
+            for k in diff_loc_keys:
+                opt_names.append(k)
+                opt_tensors.append(seg_kwargs.pop(k))
+        n_model, n_opt, n_src = len(model_args), len(opt_names), len(source_names)
         compute_device = model_args[0].device
-        # Threading the state as positional tensors (which is what keeps it
-        # checkpointable) loses the RunInfo a whole PropagatorOutput would carry,
-        # so recover the survey origin from it here, under the same rule
-        # resolve_initial_state uses (only when the caller gave neither origin
-        # nor survey_pad themselves).
+
         info = getattr(initial_state, "info", None)
         pin_origin = (
             seg_kwargs.get("origin") is None and seg_kwargs.get("survey_pad") is None
         )
         if info is not None and pin_origin:
-            seg_kwargs = dict(seg_kwargs)
-            seg_kwargs["origin"] = list(info.origin)
+            seg_kwargs = {**seg_kwargs, "origin": list(info.origin)}
             pin_origin = False
 
-        # The fingerprint of the auxiliary state the segments carry, captured
-        # from the first segment that produces one and thereafter reused, so
-        # that the state rebuilt from the threaded tensors describes itself the
-        # way the propagator's own output did.
-        seg_fingerprint: list[Optional[_AuxiliaryState]] = [None]
-        # torch.utils.checkpoint may return a plain tuple, which has no
-        # ``info``, so the RunInfo is captured here as a side effect instead.
-        # Re-running ``wrap`` during the backward pass rewrites the same value,
-        # so this is idempotent (contrast with ``state_plan`` below, a captured
-        # *input* that must never be mutated).
+        seg_fingerprint: list[_AuxiliaryState | None] = [None]
         seg_info: list[Any] = [None]
 
         def wrap(
-            state_plan: Optional[dict[str, _SlabSpec]],
+            state_plan: dict[str, _SlabSpec] | None,
             segment_kwargs: Mapping[str, Any],
             *args: Any,
         ) -> Any:
-            """Runs one segment from plain positional tensors (checkpointable).
-
-            ``state_plan`` describes how the threaded state tensors were
-            compressed (``None`` if they were not), and ``segment_kwargs`` is
-            the propagator keyword set this particular segment runs with. Both
-            are non-tensor arguments, which ``torch.utils.checkpoint`` stores
-            as constants and replays unchanged when it re-invokes this function
-            during the backward pass -- so neither may be mutated after a call
-            captures it. Passing the keywords in rather than reading the
-            enclosing ``seg_kwargs`` is what lets the origin pin below apply
-            from segment 1 onwards while segment 0's recompute still replays
-            byte-identical arguments to its forward.
-            """
-            margs = list(args[:n_model])
-            oargs = list(args[n_model : n_model + n_opt])
-            sargs = list(args[n_model + n_opt : n_model + n_opt + n_src])
+            margs, oargs, sargs = _unpack_blocks(args, n_model, n_opt, n_src)
             state_args = args[n_model + n_opt + n_src :]
-            source = dict(zip(source_names, sargs))
-            opt_kwargs = dict(zip(opt_names, oargs))
-            segment_state = {
-                n: t.to(compute_device)
-                for n, t in zip(state_names, state_args)
-                if t is not None
-            }
-            if state_plan is not None:
-                # After the move, so a checkpoint_device transfer carries only
-                # the slabs and the zero fill is allocated on the compute
-                # device.
-                segment_state = _decompress_state(segment_state, state_plan)
-            if boundary_names:
-                # Rebuild the opaque auxiliary state from the flat tensors. This
-                # is the internal, non-deprecated route: the individual names
-                # are the engine's own and no user asked for them. Selected by
-                # internal name (``segment_state`` is keyed that way here) and
-                # keyed by public name, which is what the bundle holds.
-                folded = {
-                    public_state_names[n]: segment_state.pop(n)
-                    for n in boundary_internal
-                    if n in segment_state
-                }
-                if folded:
-                    segment_state["auxiliary_state"] = _AuxiliaryState._from_flat(  # noqa: SLF001
-                        folded, seg_fingerprint[0]
-                    )
-            # The propagator names its ``initial_state`` slots publicly, which
-            # is the internal spelling for every propagator but the Born ones.
-            segment_state = {
-                public_state_names.get(n, n): t for n, t in segment_state.items()
-            }
+            segment_state = (
+                _pack_initial_state_mapping(
+                    state_names,
+                    state_args,
+                    boundary_names,
+                    boundary_internal,
+                    public_state_names,
+                    seg_fingerprint[0],
+                    device=compute_device,
+                    state_plan=state_plan,
+                )
+                if state_args
+                else None
+            )
             with _segment_region_errors():
                 out = propagator(
                     *margs,
                     grid_spacing,
                     seg_dt,
-                    **source,
-                    initial_state=segment_state or None,
-                    storage_mode=storage_mode,
-                    storage_path=storage_path,
-                    storage_compression=storage_compression,
-                    **opt_kwargs,
+                    **dict(zip(source_names, sargs, strict=True)),
+                    initial_state=segment_state,
+                    storage=segment_storage,
+                    **dict(zip(opt_names, oargs, strict=True)),
                     **segment_kwargs,
                 )
             seg_info[0] = out.info
             if boundary_names and seg_fingerprint[0] is None:
-                seg_fingerprint[0] = out.auxiliary_state
-            # A flat tuple of tensors, not the PropagatorOutput itself.
-            # ``torch.utils.checkpoint(use_reentrant=True)`` runs this function
-            # under ``torch.no_grad()`` and re-attaches only the ``Tensor``
-            # elements of what it returns, so a tensor held inside a
-            # non-``Tensor`` element -- every tensor of ``auxiliary_state`` --
-            # would come back detached and its gradient path would be lost
-            # silently rather than raising.
+                seg_fingerprint[0] = dataclasses.replace(
+                    out.auxiliary_state, _tensors={}
+                )
             flat = _flat_state(out, spec, ndim, n_mechanisms)
             return tuple(flat[n] for n in state_names) + tuple(
                 getattr(out, n) for n in recv_names
             )
 
-        if initial_state is None:
-            state_tensors: tuple[Optional[torch.Tensor], ...] = ()
-        else:
-            state_map = (
-                initial_state.as_dict()
-                if isinstance(initial_state, _PropagatorOutput)
-                else dict(initial_state)
-            )
-            # The caller's bundle may carry its auxiliary state opaquely; the
-            # segments thread the individual tensors, so unpack it (and keep
-            # its fingerprint, so the state handed to each segment describes
-            # itself the way the propagator's own output did).
-            if "auxiliary_state" in state_map and not isinstance(
-                state_map["auxiliary_state"], _AuxiliaryState
-            ):
-                state = state_map["auxiliary_state"]
-                raise _DeepwaveTypeError(
-                    "initial_state's 'auxiliary_state' entry must be a "
-                    "deepwave.AuxiliaryState (take it from a previous call's "
-                    f"out.auxiliary_state), got {type(state).__name__}."
-                )
-            caller_state = state_map.pop("auxiliary_state", None)
-            # What the caller itself wrote, captured before the auxiliary state
-            # is unpacked over the top of it. Threading the state as positional
-            # tensors means the propagator never sees the caller's mapping, so
-            # the checks it would have applied to it are applied here instead:
-            # without them this branch silently ignores a misspelt key (the
-            # field it names starts from rest and the numbers are quietly
-            # wrong) where a direct call and the non-checkpointed branch both
-            # raise.
-            supplied = dict(state_map)
-            if isinstance(caller_state, _AuxiliaryState):
-                # Only the recorded run parameters are wanted here. The tensors
-                # are dropped because keeping them would pin segment 0's
-                # auxiliary state -- and, with
-                # ``use_reentrant=False``, its whole graph edge --
-                # for the entire call, for the sake of a dozen scalar fields.
-                seg_fingerprint[0] = dataclasses.replace(caller_state, _tensors={})
-                state_map.update(caller_state.as_dict())
-            _check_caller_state_keys(
-                supplied,
-                caller_state,
-                spec,
-                state_names,
-                boundary_internal,
-                public_state_names,
-                recv_set,
-            )
-            # .get, not [...], so a partial initial-state mapping threads Nones
-            # (which torch.utils.checkpoint passes through as constants).
-            state_tensors = tuple(
-                cast("Optional[torch.Tensor]", state_map.get(public_state_names[n]))
-                for n in state_names
-            )
+        state_tensors, init_fp = _unpack_checkpoint_initial_state(
+            initial_state,
+            spec,
+            state_names,
+            boundary_internal,
+            public_state_names,
+            recv_set,
+        )
+        if init_fp is not None:
+            seg_fingerprint[0] = init_fp
 
-        # Whether wrapping the segments can achieve anything. Every tensor a
-        # segment could differentiate with respect to is covered: the models
-        # and optional models, the source amplitudes (per-segment slices of
-        # them, so a differentiable source is seen), the caller's initial
-        # state (already unpacked into ``state_tensors`` above, boundary
-        # tensors included, and scanned again in its original form as a
-        # backstop), and the keyword arguments every segment runs with --
-        # which ``wrap`` closes over rather than threading, so they are the
-        # one place a differentiable tensor could hide. A later segment's
-        # state is a function of these, so a set that requires no grad cannot
-        # produce one that does, and the scan is done once rather than per
-        # segment. Grad mode is checked too: under ``torch.no_grad()`` nothing
-        # downstream can require grad however the inputs are marked.
-        #
-        # When the answer is no, each segment is called directly instead. That
-        # is bit-exact -- ``torch.utils.checkpoint`` runs the very same
-        # function, merely under ``torch.no_grad()``, which changes bookkeeping
-        # and not arithmetic -- and it is both faster (no recomputation is ever
-        # needed without a backward pass) and quieter (torch warns "None of the
-        # inputs have requires_grad=True" once per wrapped segment otherwise).
         grad_active = torch.is_grad_enabled() and _any_requires_grad(
             (
                 model_args,
@@ -1941,89 +2489,182 @@ def run_segments(
                 seg_kwargs,
             )
         )
-
-        # Segment 0's state is the caller's own initial_state and is threaded
-        # untouched; the plan is built from segment 0's output shapes and then
-        # never rebuilt or mutated, since checkpoint calls capture it and
-        # replay it during the backward pass.
         slab_enabled = _slab_pml and len(lengths) > 1
-        slab_plan: Optional[dict[str, _SlabSpec]] = None
-        state_plan: Optional[dict[str, _SlabSpec]] = None
+        slab_plan: dict[str, _SlabSpec] | None = None
+        state_plan: dict[str, _SlabSpec] | None = None
 
-        for i, length in enumerate(lengths):
-            args = (
-                tuple(model_args)
-                + tuple(opt_tensors)
-                + tuple(per_segment_sources[i][n] for n in source_names)
-                + state_tensors
+        if grad_active:
+            model_args = [_clone_if_inference(t) for t in model_args]
+            opt_tensors = [_clone_if_inference(t) for t in opt_tensors]
+            per_segment_sources = [
+                {k: _clone_if_inference(t) for k, t in seg.items()}
+                for seg in per_segment_sources
+            ]
+            state_tensors = tuple(_clone_if_inference(t) for t in state_tensors)
+
+        if schedule == "revolve" and len(lengths) > 1 and grad_active and not compiling:
+            budget = (
+                max(1, min(len(lengths) - 1, math.ceil(math.sqrt(len(lengths)))))
+                if max_checkpoints is None
+                else max_checkpoints
             )
-            if i == len(lengths) - 1 or not grad_active:
-                out_values = wrap(state_plan, seg_kwargs, *args)
-            else:
-                out_values = torch.utils.checkpoint.checkpoint(
-                    wrap, state_plan, seg_kwargs, *args, use_reentrant=use_reentrant
-                )
-            if i == 0 and pin_origin and seg_info[0] is not None:
-                # Every segment after the first starts from a threaded
-                # wavefield, and a wavefield alone does not say which region of
-                # the model it covers: without being told, each one infers the
-                # origin from the shape and warns that it had to, in the
-                # forward and again in every backward recompute. The threaded
-                # ``AuxiliaryState`` carries segment 0's ``origin`` and is the
-                # primary route by which the later segments learn it, so this
-                # pin is the backstop for a state that does not carry one.
-                # Pinning the origin segment 0 itself resolved is exactly what
-                # the ``initial_state.info`` recovery above does. It is a
-                # rebind, never a mutation: the dict segment 0's checkpoint
-                # captured must keep describing segment 0's own forward, or its
-                # recompute would not reproduce it.
-                pinned = getattr(seg_info[0], "origin", None)
-                if pinned is not None:
-                    seg_kwargs = {**seg_kwargs, "origin": list(pinned)}
-                pin_origin = False
-            # ``wrap`` returns the flat state tensors followed by the
-            # receiver tensors, in those two fixed orders.
-            named = dict(zip(state_names, out_values[: len(state_names)]))
-            named.update(zip(recv_names, out_values[len(state_names) :]))
+            result_box: dict[str, Any] = {}
+            rev_cfg = _RevolveConfig(
+                propagator=propagator,
+                spec=spec,
+                ndim=ndim,
+                n_mechanisms=n_mechanisms,
+                grid_spacing=grid_spacing,
+                seg_dt=seg_dt,
+                lengths=tuple(lengths),
+                split_lengths=tuple(split_lengths),
+                n_model=n_model,
+                opt_names=tuple(opt_names),
+                source_names=tuple(source_names),
+                state_names=tuple(state_names),
+                public_state_names=public_state_names,
+                boundary_names=tuple(boundary_names),
+                boundary_internal=tuple(boundary_internal),
+                recv_names=tuple(recv_names),
+                storage=segment_storage,
+                no_grad_storage_mode=_no_grad_storage_mode(spec, seg_kwargs),
+                combine=combine,
+                max_checkpoints=budget,
+                checkpoint_device=checkpoint_device,
+                slab_enabled=slab_enabled,
+                pin_origin=pin_origin,
+                seg_kwargs=dict(seg_kwargs),
+                initial_fingerprint=seg_fingerprint[0],
+                segment_callback=segment_callback,
+                compute_device=compute_device,
+                result_box=result_box,
+            )
+            rev_out = cast(
+                "tuple[torch.Tensor, ...]",
+                _apply_autograd(
+                    _RevolveSegmentsFunc,
+                    rev_cfg,
+                    *model_args,
+                    *opt_tensors,
+                    *(source_amplitudes[n] for n in source_names),
+                    *state_tensors,
+                ),
+            )
+            named = dict(zip(state_names, rev_out[: len(state_names)], strict=True))
+            named.update(zip(recv_names, rev_out[len(state_names) :], strict=True))
             if combine:
                 receiver_chunks.append({n: named[n] for n in recv_names})
-            state_tensors = tuple(named[n] for n in state_names)
-            # torch.utils.checkpoint tracks tensor arguments and replays every
-            # other argument as a constant, so a non-tensor here would silently
-            # drop that field's gradient rather than raise.
-            if not all(t is None or isinstance(t, torch.Tensor) for t in state_tensors):
-                raise AssertionError(
-                    "run_segments threads state as plain tensors, but "
-                    f"{spec.name} produced a non-tensor state field."
-                )
-            if slab_enabled and i < len(lengths) - 1:
-                if slab_plan is None:
-                    slab_plan = _build_slab_plan(
-                        spec,
-                        propagator,
-                        ndim,
-                        seg_kwargs,
-                        state_names,
-                        {n: named[n] for n in state_names},
+            rev_info = result_box.get("info")
+            if rev_info is not None:
+                if planned_info is not None:
+                    rev_info = dataclasses.replace(
+                        rev_info,
+                        storage=planned_info.storage,
+                        lossy_compression_used=planned_info.lossy_compression_used,
+                        model_gradient_stride=planned_info.model_gradient_stride,
                     )
-                    if slab_plan is None:
-                        slab_enabled = False
-                if slab_plan is not None:
-                    state_tensors = _compress_state(
-                        state_tensors, state_names, slab_plan
+                else:
+                    eff_mgsi = int(kwargs.get("model_gradient_sampling_interval", 1))
+                    eff_sr = 1 if resampling is None else resampling.step_ratio
+                    rev_info = dataclasses.replace(
+                        rev_info,
+                        storage=_resolved_storage_for_device(policy, rev_info.device),
+                        lossy_compression_used=(
+                            policy.lossy_compression and policy.mode != "none"
+                        ),
+                        model_gradient_stride=_resolved_model_gradient_stride(
+                            grad_models,
+                            None
+                            if rev_info.backend == "compiled"
+                            else rev_info.backend,
+                            eff_sr,
+                            eff_mgsi,
+                        ),
                     )
-                    state_plan = slab_plan
-            if checkpoint_device is not None and i < len(lengths) - 1:
-                state_tensors = tuple(
-                    t.to(checkpoint_device) if t is not None else None
-                    for t in state_tensors
-                )
             last_output = _output_from_flat(
-                spec, ndim, named, seg_fingerprint[0], seg_info[0], n_mechanisms
+                spec,
+                ndim,
+                named,
+                result_box.get("fingerprint"),
+                rev_info,
+                n_mechanisms,
             )
-            cumulative_step += length
-            if segment_callback is not None:
-                segment_callback(cumulative_step, last_output)
+        else:
+            for i, length in enumerate(lengths):
+                args = (
+                    *model_args,
+                    *opt_tensors,
+                    *(per_segment_sources[i][n] for n in source_names),
+                    *state_tensors,
+                )
+                if i == len(lengths) - 1 or not grad_active:
+                    out_values: tuple[Any, ...] = wrap(state_plan, seg_kwargs, *args)
+                else:
+                    out_values = cast(
+                        "tuple[Any, ...]",
+                        torch.utils.checkpoint.checkpoint(
+                            wrap,
+                            state_plan,
+                            seg_kwargs,
+                            *args,
+                            use_reentrant=(
+                                False
+                                if (compiling and schedule == "revolve")
+                                else use_reentrant
+                            ),
+                        ),
+                    )
+                if i == 0 and pin_origin and seg_info[0] is not None:
+                    pinned = getattr(seg_info[0], "origin", None)
+                    if pinned is not None:
+                        seg_kwargs = {**seg_kwargs, "origin": list(pinned)}
+                    pin_origin = False
+                if i == 0 and relax_later_check_inputs:
+                    seg_kwargs = {**seg_kwargs, "check_inputs": False}
+                named = dict(
+                    zip(state_names, out_values[: len(state_names)], strict=True)
+                )
+                named.update(
+                    zip(recv_names, out_values[len(state_names) :], strict=True)
+                )
+                if combine:
+                    receiver_chunks.append({n: named[n] for n in recv_names})
+                state_tensors = tuple(named[n] for n in state_names)
+                if not all(
+                    t is None or isinstance(t, torch.Tensor) for t in state_tensors
+                ):
+                    raise AssertionError(
+                        "run_segments threads state as plain tensors, but "
+                        f"{spec.name} produced a non-tensor state field."
+                    )
+                if slab_enabled and i < len(lengths) - 1:
+                    if slab_plan is None:
+                        slab_plan = _build_slab_plan(
+                            spec,
+                            propagator,
+                            ndim,
+                            seg_kwargs,
+                            state_names,
+                            {n: named[n] for n in state_names},
+                        )
+                        if slab_plan is None:
+                            slab_enabled = False
+                    if slab_plan is not None:
+                        state_tensors = _compress_state(
+                            state_tensors, state_names, slab_plan
+                        )
+                        state_plan = slab_plan
+                if checkpoint_device is not None and i < len(lengths) - 1:
+                    state_tensors = tuple(
+                        t.to(checkpoint_device) if t is not None else None
+                        for t in state_tensors
+                    )
+                last_output = _output_from_flat(
+                    spec, ndim, named, seg_fingerprint[0], seg_info[0], n_mechanisms
+                )
+                cumulative_step += length
+                if segment_callback is not None:
+                    segment_callback(cumulative_step, last_output)
 
     if last_output is None:
         raise AssertionError("no segments were run (n_segments must be >= 1).")
@@ -2042,22 +2683,17 @@ def run_segments(
     )
 
 
-# ---------------------------------------------------------------------------
-# Differentiable intermediate snapshots
-# ---------------------------------------------------------------------------
-
-
 def snapshots(
     propagator: Callable[..., Any],
     model_args: Sequence[torch.Tensor],
-    grid_spacing: Union[float, int, Sequence[float]],
+    grid_spacing: float | int | Sequence[float],
     dt: float,
     source_amplitudes: Mapping[str, torch.Tensor],
     snapshot_steps: Sequence[int],
     *,
-    initial_state: Optional[_InitialState] = None,
-    max_vel: Optional[float] = None,
-    courant_number: Optional[float] = None,
+    initial_state: _InitialState | None = None,
+    max_vel: float | None = None,
+    courant_number: float | None = None,
     **kwargs: Any,
 ) -> SnapshotResult:
     """Differentiable intermediate wavefield snapshots of a propagation.
@@ -2110,8 +2746,10 @@ def snapshots(
             receive a gradient from any loss on the snapshots or final output.
         grid_spacing: Grid spacing, as passed to the propagator.
         dt: The user time step.
-        source_amplitudes: Mapping from source-amplitude argument name to tensor
-            (``{"source_amplitudes": src}`` for scalar), defining ``nt``.
+        source_amplitudes: Mapping from the propagator's flat source-amplitude
+            keyword name to its tensor (e.g. ``{"source_amplitudes": src}``
+            for ``scalar``, ``{"source_amplitudes_volume_rate": src}`` for
+            ``acoustic``), defining ``nt``.
         snapshot_steps: The outer-step indices at which to return a snapshot.
             Each must satisfy ``1 <= step <= nt``. Duplicates are ignored and the
             order does not matter (the returned mapping is keyed by step).
@@ -2134,10 +2772,16 @@ def snapshots(
         ``nt`` steps and the final wavefield state), as for a direct
         propagator call. ``snapshots`` is a ``dict`` mapping each requested
         step to a ``{wavefield_name: tensor}`` dict of that step's wavefield
-        state (differentiable).
+        state (differentiable), keyed by :func:`deepwave.wavefield_names`
+        (e.g. ``"wavefield_0"`` for ``scalar``, ``"pressure_0"``/``"vy_0"``/
+        ``"vx_0"`` for 2-D ``acoustic`` -- not channel names such as ``"u"``).
     """
     _reject_storage_mode_kwarg(
-        kwargs, "snapshots", ("storage_mode", *_SEGMENT_DRIVER_RESERVED)
+        kwargs, "snapshots", ("storage", "storage_mode", *_SEGMENT_DRIVER_RESERVED)
+    )
+    spec = _get_spec(propagator)
+    source_amplitudes, _ = _normalize_segment_compat(
+        spec.name, source_amplitudes, None, kwargs
     )
     source_amplitudes = _absorb_survey_kwargs(propagator, kwargs, source_amplitudes)
     _reject_renamed_kwargs(kwargs, "snapshots")
@@ -2152,9 +2796,7 @@ def snapshots(
     if courant_number is not None:
         kwargs.setdefault("courant_number", courant_number)
 
-    spec = _get_spec(propagator)
     ndim = _ndim_of(model_args, kwargs)
-
     nt = _nt_of(source_amplitudes)
 
     steps_set: set[int] = set()
@@ -2181,23 +2823,23 @@ def snapshots(
             "is simply initial_state)."
         )
 
-    # Segment boundaries are the requested steps, plus nt so the whole
-    # propagation runs even if the last snapshot is before the end.
     boundaries = list(steps)
     if boundaries[-1] != nt:
         boundaries.append(nt)
     seg_lengths = [boundaries[0]] + [
         boundaries[i] - boundaries[i - 1] for i in range(1, len(boundaries))
     ]
-
-    steps_set = set(steps)
     snaps: dict[int, dict[str, torch.Tensor]] = {}
+    raw_n_mech = kwargs.get("q_n_mechanisms", 1)
+    n_mechanisms = (
+        _check_q_n_mechanisms(raw_n_mech)
+        if spec.name in ("viscoacoustic", "viscoelastic")
+        else 1
+    )
 
     def grab_snapshot(cumulative_step: int, out: _PropagatorOutput) -> None:
         if cumulative_step in steps_set:
-            # The internal flat state, so that a snapshot's keys do not depend
-            # on which fields the propagator carries opaquely.
-            snaps[cumulative_step] = _flat_state(out, spec, ndim)
+            snaps[cumulative_step] = _flat_state(out, spec, ndim, n_mechanisms)
 
     combined = run_segments(
         propagator,
@@ -2212,3 +2854,66 @@ def snapshots(
         **kwargs,
     )
     return SnapshotResult(combined, snaps)
+
+
+def revolve(
+    propagator: str | Callable[..., Any],
+    *args: Any,
+    n_segments: int,
+    max_checkpoints: int | None = None,
+    checkpoint_device: str | torch.device | None = None,
+    **kwargs: Any,
+) -> _PropagatorOutput:
+    """Run any Deepwave propagator with optimal Revolve binomial checkpointing.
+
+    Stability: provisional (see :doc:`/stability`).
+
+    Accepts a propagator functional (``deepwave.scalar``), propagator name
+    (``"scalar"``), or ``nn.Module`` propagator instance (e.g.
+    :class:`~deepwave.Scalar`) together with the propagator's positional and
+    keyword arguments, and executes the run via :func:`run_segments` with
+    ``checkpoint=True`` and ``schedule="revolve"``.
+
+    Peak wavefield-state memory is strictly bounded by ``max_checkpoints``
+    slab-PML-compressed states (plus one segment's forward history during
+    backward recomputation), and both ``loss.backward()`` and
+    ``torch.autograd.grad()`` are supported natively.
+
+    Args:
+        propagator: Any Deepwave propagator functional (``deepwave.scalar``,
+            ``deepwave.acoustic``, ``deepwave.elastic``, ...), its string name,
+            or a constructed ``PropagatorModule`` instance.
+        *args: Positional arguments forwarded to ``propagator`` (models,
+            ``grid_spacing``, ``dt`` — or starting from ``dt`` when
+            ``propagator`` is a module instance).
+        n_segments: Number of contiguous time segments to split into.
+        max_checkpoints: Maximum number of compressed segment-boundary states
+            held live in memory. Defaults to
+            ``max(1, min(n_segments - 1, ceil(sqrt(n_segments))))``.
+        checkpoint_device: Optional device (e.g. ``"cpu"``) on which to park
+            saved checkpoint states between recomputations.
+        **kwargs: Remaining keyword arguments forwarded to ``propagator``.
+
+    Returns:
+        The combined :class:`~deepwave.PropagatorOutput` for the whole run.
+    """
+    from deepwave._engine import delegate_checkpoint_segments
+    from deepwave._survey import _resolve_propagator_and_args
+
+    func, spec, arguments = _resolve_propagator_and_args(
+        propagator, args, kwargs, caller_name="revolve"
+    )
+    if arguments.pop("checkpoint_segments", None) is not None:
+        raise _DeepwaveTypeError(
+            "revolve() controls segmentation via n_segments=; do not pass "
+            "checkpoint_segments=."
+        )
+    return delegate_checkpoint_segments(
+        func,
+        spec,
+        arguments,
+        n_segments=n_segments,
+        schedule="revolve",
+        max_checkpoints=max_checkpoints,
+        checkpoint_device=checkpoint_device,
+    )

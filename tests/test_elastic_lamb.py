@@ -105,6 +105,9 @@ def test_lamb_s0_phase_velocity_matches_rayleigh_lamb(record_property) -> None:
     f0 = 150e3
     n_cycles = 3
     dt = 3e-8
+    # nt=1600 (48 us) allows the 3-cycle 150 kHz tone burst (~20 us) to travel
+    # past both mid-plane receivers at ~5.3 km/s (~250 mm total travel) with
+    # clean spectral separation for phase-velocity extraction. Do not shrink nt.
     nt = 1600
 
     c_l, c_t = vp, vs

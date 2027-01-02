@@ -7,12 +7,16 @@ import pytest
 import torch
 
 import deepwave
-from deepwave._gsls import q_to_relaxation_times, sls_coefficients, unrelaxed_factor
+from deepwave._physics.gsls import (
+    q_to_relaxation_times,
+    sls_coefficients,
+    unrelaxed_factor,
+)
 
 
 @pytest.mark.parametrize(
     ("module", "class_name"),
-    [("elastic_tti", "ElasticTti"), ("viscoelastic", "Viscoelastic")],
+    [("elastic_tti", "ElasticTti")],
 )
 def test_deferred_propagators_are_not_public(module: str, class_name: str) -> None:
     """Unqualified research implementations are absent from the package API."""

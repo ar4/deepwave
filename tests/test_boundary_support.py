@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 import torch
+from helpers import primary_receiver
 from test_adjoint_dot_product import _grid, _media
 from test_capabilities import _positional, _survey_and_backend_kwargs
 
@@ -40,6 +41,7 @@ _MODULES = {
     "elastic": deepwave.Elastic,
     "elastic_vti": deepwave.ElasticVti,
     "elastic_born": deepwave.ElasticBorn,
+    "viscoelastic": deepwave.Viscoelastic,
 }
 
 _REGULAR_GRID = ("scalar", "scalar_born")
@@ -48,6 +50,7 @@ _ELASTIC = (
     "elastic",
     "elastic_vti",
     "elastic_born",
+    "viscoelastic",
 )
 
 
@@ -127,8 +130,10 @@ def _check(propagator: str, face: str, high: bool, accuracy: int, ndim: int) -> 
                 module(dt, **module_kwargs)
         else:
             out = function(*positional, **kwargs)
-            assert torch.isfinite(out[-1]).all()
-            assert torch.isfinite(module(dt, **module_kwargs)[-1]).all()
+            rec = primary_receiver(out)
+            assert torch.isfinite(rec).all()
+            mod_rec = primary_receiver(module(dt, **module_kwargs))
+            assert torch.isfinite(mod_rec).all()
 
 
 @pytest.mark.parametrize("name", PROPAGATOR_NAMES)

@@ -637,7 +637,9 @@ panels = [
     ("Deep image prior", results["DIP"][0]),
     ("DIP + dropout (MC point)", results["DIP+dropout"][0]),
 ]
-for ax, (title, model) in zip(axes.flat, panels):
+for ax, (title, model) in zip(
+    axes.flat[: len(panels)], panels, strict=True
+):
     im = ax.imshow(
         model.cpu().T, aspect="auto", cmap="viridis", vmin=vmin, vmax=vmax
     )

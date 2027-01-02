@@ -35,7 +35,14 @@ continues the propagation in a later call (see :doc:`usage`):
 
 See :doc:`usage` for the full set of source/receiver components (pressure and
 each velocity component) and :doc:`units` for what the source amplitude
-physically represents.
+physically represents: :func:`deepwave.acoustic` uses ``volume_rate``, whereas
+:func:`deepwave.viscoacoustic` and the elastic propagators use
+``pressure_rate`` (in a fluid with :math:`\mu = 0`, such as ``viscoacoustic``,
+``pressure_rate`` equals :math:`K = \rho v^2` times ``volume_rate``; in an
+elastic solid with :math:`\mu > 0`, matching imposed volume rate vs off-source
+pressure uses different moduli, and matching :func:`deepwave.scalar` to
+acoustic pressure in a homogeneous medium involves a time derivative
+:math:`f = -\rho\,\partial_t s`; see :ref:`converting-between-propagators`).
 
 Derivation
 ----------
@@ -83,7 +90,7 @@ For a 2D domain in the :math:`(y, x)` plane (using :math:`y` for the first dimen
 
 **Time Integration**
 
-Time stepping is performed using an explicit second-order leapfrog scheme. Pressure and particle velocities are staggered in time by half a time step :math:`h_t/2`.
+Time stepping is performed using an explicit second-order leapfrog scheme. Pressure and particle velocities are staggered in time by half an internal time step :math:`h_t/2` (where :math:`h_t = \texttt{out.info.internal\_dt} = \Delta t / \texttt{out.info.step\_ratio}`). Returned pressure sample :math:`j` has nominal time :math:`j\,\Delta t`, while returned velocity sample :math:`j` has nominal time :math:`j\,\Delta t - h_t/2` (**not** :math:`j\,\Delta t - \Delta t/2` when ``step_ratio > 1``); see :ref:`source-time-indexing` for source and receiver timing details.
 
 1.  **Update Particle Velocities:**
 

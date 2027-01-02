@@ -247,6 +247,7 @@ def _models(name: str, ndim: int) -> list[torch.Tensor]:
         "elastic": [lamb, mu, buoyancy],
         "elastic_born": [lamb, mu, buoyancy],
         "elastic_vti": [stiff, weak, stiff, mu, buoyancy],
+        "viscoelastic": [lamb, mu, buoyancy, q, q],
     }[name]
 
 
@@ -254,7 +255,7 @@ def _call(name: str, ndim: int, **extra: Any) -> deepwave.PropagatorOutput:
     spec = deepwave.spec(name)
     channel = spec.source_channels(ndim)[1 if name == "acoustic_vti" else 0]
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 12, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 12, 0.0005, 0.003).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[6] * ndim]])
     kwargs: dict[str, Any] = {
@@ -266,7 +267,7 @@ def _call(name: str, ndim: int, **extra: Any) -> deepwave.PropagatorOutput:
         "accuracy": 2,
         "max_vel": 2500.0,
     }
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = 15.0
     if name == "scalar_born":
         kwargs["dv"] = torch.zeros((12,) * ndim, dtype=torch.float64)
@@ -357,7 +358,7 @@ def test_record_boundary_channel_resolves() -> None:
     mu = torch.full((n, n), 1.0e9, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2000.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 20, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 20, 0.0005, 0.005).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[12, 12]]])
     box = [(8, 16), (8, 16)]
@@ -420,7 +421,7 @@ def test_record_boundary_scalar_default_is_unchanged() -> None:
 
     v = torch.full((16, 16), 1500.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 12, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 12, 0.0005, 0.003).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[8, 8]]])
     default, _ = record_boundary(
@@ -461,7 +462,7 @@ def test_reinject_boundary_channel_on_elastic() -> None:
     mu = torch.full((n, n), 1.0e9, dtype=torch.float64)
     buoyancy = torch.full((n, n), 1.0 / 2000.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 20, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 20, 0.0005, 0.005).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[12, 12]]])
     shared = {"pml_freq": 15.0, "pml_width": 3, "accuracy": 2, "max_vel": 2500.0}
@@ -508,7 +509,7 @@ def test_running_dft_accepts_a_channel_or_a_field_name() -> None:
 
     v = torch.full((16, 16), 1500.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.004).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[8, 8]]])
     shared: dict[str, Any] = {
@@ -577,7 +578,7 @@ def test_segment_drivers_accept_the_propagators_own_call_forms() -> None:
 
     v = torch.full((16, 16), 1500.0, dtype=torch.float64)
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.004).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[8, 8]]])
     shared: dict[str, Any] = {
@@ -615,7 +616,7 @@ def test_segment_drivers_reject_a_channel_given_twice() -> None:
     from deepwave.checkpointing import run_segments
 
     amplitudes = (
-        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.1).double().reshape(1, 1, -1)
+        deepwave.wavelets.ricker(15.0, 16, 0.0005, 0.004).double().reshape(1, 1, -1)
     )
     locations = torch.tensor([[[8, 8]]])
     with pytest.raises(deepwave.DeepwaveValueError, match="Give it once"):
@@ -670,7 +671,7 @@ def test_estimate_memory_wavefield_counts_match_spec(name: str) -> None:
     The four numbers the hand-maintained table used to hold must not move;
     the other seven are new coverage.
     """
-    from deepwave._common import _spec_n_wavefields
+    from deepwave._engine.memory import _spec_n_wavefields
 
     historical = {
         ("scalar", 2): 6,

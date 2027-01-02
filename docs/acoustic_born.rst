@@ -6,7 +6,7 @@ Born Modelling with the Variable-Density Acoustic Wave Equation
    Stability: **experimental** -- the label records that this propagator has
    never appeared in a release, so ``0.1.0`` is the first time real use meets
    its design. It is not a lesser promise: its interface is frozen exactly as
-   the other ten propagators' are, calling it emits no warning about its
+   the other nine propagators' are, calling it emits no warning about its
    maturity, and every other Deepwave promise applies to it unchanged. See
    :doc:`stability`.
 

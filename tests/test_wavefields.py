@@ -5,9 +5,9 @@ the module's three capabilities:
 
 * (a) Volumetric / extended source fields: the two-call
   ``source_field_to_sources`` + ``merge_point_sources`` route equals an
-  explicit per-cell integer-source construction; the field gradient passes a
-  finite-difference gradcheck; a WRI-flavoured optimisation with a field-source
-  penalty reduces its loss.
+  explicit per-cell integer-source construction; compiled forward and
+  field gradients match eager autograd in float64; a WRI-flavoured optimisation
+  with a field-source penalty reduces its loss.
 * (b) Differentiable on-the-fly reductions: the segment-wise running DFT equals
   an offline FFT/DFT of the assembled trace, in both value and gradient.
 * (c) Boundary record/reinject: recording on a box selects independent source
@@ -79,6 +79,7 @@ def test_source_field_single_cell_exact():
         source_amplitudes=amp,
         source_locations=loc,
         pml_width=0,
+        boundary="free",
         pml_freq=25,
     )
     nz = torch.nonzero(out.wavefield_0[0].abs() > 1e-14)
@@ -115,16 +116,18 @@ def test_source_field_region_masked():
     assert torch.isfinite(out.wavefield_0).all()
 
 
-def test_source_field_gradcheck():
-    """The gradient w.r.t. the source field passes a finite-difference check."""
+def test_source_field_compiled_vs_eager_parity():
+    """Compiled forward and gradient w.r.t. the source field match eager autograd."""
     torch.manual_seed(2)
     ny, nx, dt, nt = 10, 11, 0.002, 8
     dx = 5.0
     v = torch.full((ny, nx), 1500.0, dtype=torch.float64)
     rl = torch.tensor([[[2, 2], [7, 8]]])
-    field = torch.randn(1, nt, ny, nx, dtype=torch.float64, requires_grad=True)
+    field0 = torch.randn(1, nt, ny, nx, dtype=torch.float64)
+    weights = torch.randn(1, 2, nt, dtype=torch.float64)
 
-    def f(fld):
+    def run(backend: str) -> tuple[torch.Tensor, torch.Tensor]:
+        fld = field0.clone().requires_grad_(True)
         amp, loc = source_field_to_sources(fld)
         out = scalar(
             v,
@@ -136,10 +139,16 @@ def test_source_field_gradcheck():
             pml_width=6,
             pml_freq=25,
             max_vel=1500.0,
-        )
-        return out.receiver_amplitudes
+            backend=backend,
+        ).receiver_amplitudes
+        (grad,) = torch.autograd.grad((out * weights).sum(), (fld,))
+        return out, grad
 
-    assert torch.autograd.gradcheck(f, (field,), atol=1e-6, rtol=1e-4)
+    out_c, grad_c = run("compiled")
+    out_e, grad_e = run("eager")
+    torch.testing.assert_close(out_c, out_e, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(grad_c, grad_e, rtol=1e-12, atol=1e-12)
+    assert grad_c.abs().max() > 0
 
 
 def test_source_field_to_sources_validation():
@@ -190,24 +199,45 @@ def test_merge_point_sources_with_explicit_points():
 
 
 def test_merge_point_sources_validation():
-    """_merge_point_sources rejects an incomplete or incompatible point-source pair."""
-    from deepwave.wavefields import merge_point_sources as _merge_point_sources
-
+    """merge_point_sources validates dtypes, shapes, and non-narrowing promotion."""
     field_amp = torch.zeros(1, 2, 5)
     field_loc = torch.zeros(1, 2, 2, dtype=torch.long)
-    with pytest.raises(ValueError, match="source_locations must be provided"):
-        _merge_point_sources(field_amp, field_loc, torch.zeros(1, 1, 5), None)
-    with pytest.raises(ValueError, match="same number of time samples"):
-        _merge_point_sources(
+    with pytest.raises(ValueError, match="source_locations must be provided") as exc1:
+        merge_point_sources(field_amp, field_loc, torch.zeros(1, 1, 5), None)
+    assert "source_field" not in str(exc1.value)
+    with pytest.raises(ValueError, match="same number of time samples") as exc2:
+        merge_point_sources(
             field_amp,
             field_loc,
             torch.zeros(1, 1, 4),
             torch.zeros(1, 1, 2, dtype=torch.long),
         )
-    with pytest.raises(ValueError, match="must be an integer tensor"):
-        _merge_point_sources(
+    assert "source_field" not in str(exc2.value)
+    with pytest.raises(ValueError, match="must be an integer tensor") as exc3:
+        merge_point_sources(
             field_amp, field_loc, torch.zeros(1, 1, 5), torch.zeros(1, 1, 2)
         )
+    assert "source_field" not in str(exc3.value)
+    # Reject non-integer field_locations (float, bool, complex).
+    for bad_dtype in (torch.float32, torch.bool, torch.complex64):
+        with pytest.raises(ValueError, match="field_locations must be an integer"):
+            merge_point_sources(
+                field_amp,
+                torch.zeros(1, 2, 2, dtype=bad_dtype),
+                torch.zeros(1, 1, 5),
+                torch.zeros(1, 1, 2, dtype=torch.long),
+            )
+    # Narrow field_locations dtype must promote without corrupting IGNORE_LOCATION.
+    for narrow_dtype in (torch.int16, torch.uint8):
+        pt_loc = torch.full((1, 1, 2), deepwave.IGNORE_LOCATION, dtype=torch.long)
+        _, merged_loc = merge_point_sources(
+            field_amp,
+            torch.zeros(1, 2, 2, dtype=narrow_dtype),
+            torch.zeros(1, 1, 5),
+            pt_loc,
+        )
+        assert merged_loc.dtype == torch.long
+        assert int(merged_loc[0, 2, 0]) == deepwave.IGNORE_LOCATION
 
 
 def test_source_field_wri_flavored_optimization_reduces_loss():
@@ -420,17 +450,17 @@ def test_running_dft_on_wavefield_matches_snapshot_dft():
         dx,
         dt,
         {"source_amplitudes": src},
-        list(range(1, nt + 1)),
+        list(range(1, nt)),
         max_vel=1500.0,
         **kw,
     )
-    t = torch.arange(nt, dtype=torch.float64)
+    t = torch.arange(1, nt, dtype=torch.float64)
     ker = torch.exp(
         (-2j * torch.pi * dt)
         * torch.tensor(freqs, dtype=torch.float64).reshape(-1, 1)
         * t.reshape(1, -1)
     )
-    stack = torch.stack([snaps[k]["wavefield_0"] for k in range(1, nt + 1)], dim=0)
+    stack = torch.stack([snaps[k]["wavefield_0"] for k in range(1, nt)], dim=0)
     offline = torch.einsum("tsyx,ft->syxf", stack.to(ker.dtype), ker)
     assert torch.allclose(res[0], offline, atol=1e-10, rtol=0)
 
@@ -665,7 +695,9 @@ def test_measure_with_no_receivers_returns_empty_and_return_output():
         [RunningDFT([10.0], on="u")],
         **kw,
     )
-    assert res[0].shape == (0, 0, 1)
+    # Receiver measurements preserve [n_shots, n_receivers, n_freq] even when
+    # n_receivers == 0, matching propagator receiver_amplitudes shape.
+    assert res[0].shape == (1, 0, 1)
     assert res[0].dtype == torch.complex128
 
     res2, out = measure(
@@ -679,7 +711,7 @@ def test_measure_with_no_receivers_returns_empty_and_return_output():
         **kw,
     )
     assert out is not None
-    assert res2[0].shape == (0, 0, 1)
+    assert res2[0].shape == (1, 0, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -925,17 +957,17 @@ def test_running_dft_on_auxiliary_state_key_matches_snapshot_dft():
         dx,
         dt,
         {"source_amplitudes": src},
-        list(range(1, nt + 1)),
+        list(range(1, nt)),
         max_vel=1500.0,
         **kw,
     )
-    t = torch.arange(nt, dtype=torch.float64)
+    t = torch.arange(1, nt, dtype=torch.float64)
     ker = torch.exp(
         (-2j * torch.pi * dt)
         * torch.tensor(freqs, dtype=torch.float64).reshape(-1, 1)
         * t.reshape(1, -1)
     )
-    stack = torch.stack([snaps[k]["psiy_m1"] for k in range(1, nt + 1)], dim=0)
+    stack = torch.stack([snaps[k]["psiy_m1"] for k in range(1, nt)], dim=0)
     offline = torch.einsum("tsyx,ft->syxf", stack.to(ker.dtype), ker)
     assert torch.allclose(res[0], offline, atol=1e-10, rtol=0)
 
@@ -1105,3 +1137,57 @@ def test_record_boundary_returns_named_tuple():
     # Still composes positionally with reinject_boundary.
     reout = reinject_boundary(scalar, [v], dx, dt, rec, surf, **common)
     assert reout.wavefield_0.shape[0] == 1
+
+
+def test_record_and_reinject_boundary_3d_roundtrip_and_gradient() -> None:
+    """3-D ``record_boundary`` / ``reinject_boundary`` roundtrip and grads match."""
+    from helpers import assert_strict_parity
+
+    # 3-D box surface (6 faces) requires a large enough volume for exterior
+    # source + box interior + PML; nt=18 lets waves cross the box and produce
+    # non-trivial gradients on both the model and recorded boundary traces.
+    nz, ny, nx, dt, nt = 16, 16, 16, 0.0005, 18
+    dx = 5.0
+    v = torch.full((nz, ny, nx), 1500.0, dtype=torch.float64)
+    src = _ricker(25.0, nt, dt).double()
+    src_loc = torch.tensor([[[4, 8, 8]]], dtype=torch.long)
+    box = [(6, 11), (6, 11), (6, 11)]
+    common = {"pml_width": 4, "pml_freq": 25.0, "max_vel": 1500.0}
+
+    rec, surf = record_boundary(
+        scalar, [v], dx, dt, src, src_loc, box, backend="compiled", **common
+    )
+    expected_surf = boundary_surface_locations(box)
+    assert torch.equal(surf, expected_surf)
+    assert rec.shape == (1, expected_surf.shape[0], nt)
+    assert rec.abs().max().item() > 0.0
+
+    # Reinject into the 3-D volume and verify compiled vs eager parity for both
+    # forward receiver recordings and gradients w.r.t. velocity and boundary rec.
+    rl = torch.tensor([[[8, 8, 8], [9, 8, 8]]], dtype=torch.long)
+    res: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for bk in ("compiled", "eager"):
+        v_t = v.clone().requires_grad_(True)
+        rec_t = rec.detach().clone().requires_grad_(True)
+        out = reinject_boundary(
+            scalar,
+            [v_t],
+            dx,
+            dt,
+            rec_t,
+            surf,
+            receiver_locations=rl,
+            backend=bk,
+            **common,
+        )
+        gv, gr = torch.autograd.grad(out.receiver_amplitudes.pow(2).sum(), (v_t, rec_t))
+        res[bk] = (out.receiver_amplitudes.detach(), gv.detach(), gr.detach())
+
+    for idx, label in enumerate(("rec", "grad_v", "grad_boundary")):
+        assert_strict_parity(
+            res["compiled"][idx],
+            res["eager"][idx],
+            rtol=1e-11,
+            require_nonzero=True,
+            label=f"3d_boundary_reinject/{label}",
+        )

@@ -28,9 +28,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Same prose/docs scope as the codespell job (.github/workflows/lint.yml),
-# plus src/deepwave's .c/.cu/.h comments (codespell already covers those
-# via `src/`). `docs/_generated/` is excluded: it is gitignored and
+# Same prose/docs scope as the codespell job (.github/workflows/ci.yml),
+# plus src/deepwave/native's .c/.cpp/.cu/.h comments (codespell already covers
+# those via `src/`). `docs/_generated/` is excluded: it is gitignored and
 # regenerated from source at doc-build/test time (see docs/conf.py), so
 # it cannot carry a real regression -- only a stale local build artifact.
 SCOPE_ROOTS = ["src/deepwave", "docs", "tests", "scripts", "benchmarks"]
@@ -190,9 +190,9 @@ EXCLUDED_ON_PURPOSE = (
 # one-off cases -- if a word needs more than a couple of context
 # exceptions, it belongs in the excluded-word discussion above instead.
 EXCEPTION_CONTEXTS: dict[str, tuple[str, ...]] = {
-    "CMakeLists.txt": ('"loop not vectorized"',),  # Verbatim Clang warning.
     "benchmarks/v0027_parity.py": ("torch.cuda.synchronize",),
     "benchmarks/harness.py": ("torch.cuda.synchronize",),
+    "benchmarks/run.py": ("torch.cuda.synchronize",),
     "benchmarks/checkpoint_reentrancy.py": ("torch.cuda.synchronize",),
     # The regression fixture deliberately contains the American filenames
     # and a C++ comment that the gate must reject in its temporary repository.
@@ -204,7 +204,22 @@ EXCEPTION_CONTEXTS: dict[str, tuple[str, ...]] = {
         "solver.cpp:1: 'discretization'",
     ),
     # PyTorch API spelling, not prose.
-    "src/deepwave/_engine.py": ("torch.cuda.synchronize(",),
+    "tests/test_audit_regressions.py": ("torch.cuda.synchronize",),
+    "tests/test_callbacks.py": (".synchronize(",),
+    "tests/test_location_interpolation.py": ("torch.cuda.synchronize",),
+    "tests/test_multi_gpu.py": (".synchronize()", "torch.cuda.synchronize"),
+    "tests/test_native_abi.py": (
+        ".synchronize()",
+        "Synchronization debug mode",
+    ),
+    "tests/test_pml_slabs.py": ("torch.cuda.synchronize",),
+    "tests/test_python_backend.py": (".synchronize()",),
+    "tests/test_storage_bf16.py": (
+        "torch.cuda.synchronize",
+        "Skipping serialization of skipfiles_inline_module_allowlist",
+    ),
+    "tests/test_stress_edge_cases.py": (".synchronize()",),
+    "tests/test_wrapper_contracts.py": (".synchronize()",),
     # Quoted paper/section titles (must not be silently reworded):
     "docs/time_dispersion.rst": (
         # Koene et al. (2018) title
@@ -229,9 +244,6 @@ EXCEPTION_CONTEXTS: dict[str, tuple[str, ...]] = {
         "Modeling a water layer (Vs=0) above a solid",
     ),
     # Third-party API names/wording that must be reproduced verbatim:
-    "tests/test_callbacks_scalar.py": (
-        "torch.cuda.synchronize",  # PyTorch API name
-    ),
     "tests/test_ergonomics.py": (
         "torch.cuda.synchronize",  # PyTorch API name
     ),
@@ -241,22 +253,6 @@ EXCEPTION_CONTEXTS: dict[str, tuple[str, ...]] = {
     "tests/determinism_cases.py": (
         "torch.cuda.synchronize",  # PyTorch API name
     ),
-    "tests/test_location_interpolation.py": (
-        "torch.cuda.synchronize",  # PyTorch API name
-        # PyTorch's own sync-debug warning wording, matched verbatim
-        "called a synchronizing",
-    ),
-    "tests/test_cuda_concurrent_config.py": (
-        "torch.cuda.synchronize",  # PyTorch API name
-    ),
-    "tests/test_native_storage_boundaries.py": (
-        "torch.cuda.synchronize",  # PyTorch API name
-    ),
-    # The migration guide's renamed-symbol table: its
-    # whole job is to let a reader searching for the spelling they used find
-    # the row that tells them what it became, so the old spelling has to
-    # appear verbatim.
-    "docs/upgrading.rst": ("``transducers``: ``apodization=``, ``apodization_kind=``",),
 }
 
 _COMPILED = [re.compile(p, re.IGNORECASE) for p in AMERICAN_FORMS]

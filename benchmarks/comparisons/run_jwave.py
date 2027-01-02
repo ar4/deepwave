@@ -140,7 +140,7 @@ def main() -> int:
 
     text = json.dumps(result, indent=2)
     print(text)
-    OUT_PATH.write_text(text)
+    OUT_PATH.write_text(text, encoding="utf-8")
     return 0 if not result.get("error") else 1
 
 

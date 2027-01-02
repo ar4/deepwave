@@ -35,10 +35,12 @@ Stability: provisional (see :doc:`/stability`).
 
 import dataclasses
 import functools
+import importlib
 import inspect
 from collections import abc
+from collections.abc import Callable
 from types import MappingProxyType
-from typing import Any, Callable, Union
+from typing import Any
 
 from deepwave import _engine
 from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
@@ -46,27 +48,31 @@ from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
 
 __all__ = ["PropagatorSpec", "receiver_names", "spec", "wavefield_names"]
 
-
-#: A propagator, in any of the three spellings that name one: the functional,
-#: the ``torch.nn.Module`` subclass, or the plain name.
-_PropagatorLike = Union[Callable[..., Any], type, str]
+_PropagatorLike = Callable[..., Any] | type | str
 
 
 def _resolve_module_name(propagator: _PropagatorLike) -> str:
-    """The propagator name that ``propagator`` refers to."""
     if isinstance(propagator, str):
-        name = propagator
-        if name not in _engine.PROPAGATOR_NAMES:
+        if propagator not in _engine.PROPAGATOR_NAMES:
             raise _DeepwaveValueError(
-                f"{name!r} is not the name of a Deepwave propagator. The "
+                f"{propagator!r} is not the name of a Deepwave propagator. The "
                 f"propagators are: {', '.join(_engine.PROPAGATOR_NAMES)}."
             )
-        return name
+        return propagator
     module = getattr(propagator, "__module__", None)
     if isinstance(module, str) and module.startswith("deepwave."):
         candidate = module[len("deepwave.") :]
         if candidate in _engine.PROPAGATOR_NAMES:
-            return candidate
+            mod = importlib.import_module(f"deepwave.{candidate}")
+            if (
+                propagator is getattr(mod, candidate, None)
+                or (
+                    isinstance(propagator, type)
+                    and issubclass(propagator, _engine.PropagatorModule)
+                )
+                or isinstance(propagator, _engine.PropagatorModule)
+            ):
+                return candidate
     raise _DeepwaveTypeError(
         f"{propagator!r} does not look like a Deepwave propagator. Pass the "
         "functional (deepwave.elastic), the Module class (deepwave.Elastic) "
@@ -89,33 +95,21 @@ def _resolve_spec(propagator: _PropagatorLike) -> _engine.PropagatorSpec:
 def _call_names(
     fn: Callable[..., list[str]], ndim: int, options: abc.Mapping[str, Any]
 ) -> list[str]:
-    """Calls one of a spec's name functions, forwarding ``n_mechanisms``.
-
-    The viscous propagators' name functions take an ``n_mechanisms`` second
-    argument; every other propagator's takes only ``ndim``. The spec declares
-    them all as functions of ``ndim`` alone, so the extra argument is passed
-    only where the callable actually accepts it.
-    """
-    n_mechanisms = options.get("q_n_mechanisms")
-    if n_mechanisms is None:
+    if "q_n_mechanisms" not in options:
         return fn(ndim)
-    parameters = inspect.signature(fn).parameters
-    if "n_mechanisms" not in parameters:
+    n_mechanisms = _engine.check_q_n_mechanisms(options["q_n_mechanisms"])
+    if "n_mechanisms" not in inspect.signature(fn).parameters:
         return fn(ndim)
     return fn(ndim, n_mechanisms=n_mechanisms)
 
 
 def _accepted_options(private: _engine.PropagatorSpec) -> tuple[str, ...]:
-    """The ``**options`` keys that change this propagator's name lists."""
-    if "q_n_mechanisms" in private.supported_options:
-        return ("q_n_mechanisms",)
-    return ()
+    return ("q_n_mechanisms",) if "q_n_mechanisms" in private.supported_options else ()
 
 
 def _check_options(
     private: _engine.PropagatorSpec, options: abc.Mapping[str, Any]
 ) -> None:
-    """Raises on an option key that cannot change this propagator's names."""
     accepted = _accepted_options(private)
     unknown = [key for key in options if key not in accepted]
     if not unknown:
@@ -133,13 +127,11 @@ def _check_options(
 
 
 def _check_ndim(private: _engine.PropagatorSpec, ndim: int) -> None:
-    """Raises if ``ndim`` is not one this propagator supports."""
-    if ndim in private.ndims:
-        return
-    supported = ", ".join(str(n) for n in private.ndims)
-    raise _DeepwaveValueError(
-        f"{private.name} does not support ndim={ndim}; it supports {supported}."
-    )
+    if isinstance(ndim, bool) or not isinstance(ndim, int) or ndim not in private.ndims:
+        supported = ", ".join(str(n) for n in private.ndims)
+        raise _DeepwaveValueError(
+            f"{private.name} does not support ndim={ndim}; it supports {supported}."
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,11 +154,11 @@ class PropagatorSpec:
         status: Its stability tier, one of ``"stable"``,
             ``"provisional"``, ``"experimental"``, ``"deprecated"``.
         ndims: The numbers of spatial dimensions it supports.
-        supported_options: The shared options it implements
+        supported_options: The shared physics options it implements
             (``"mpml_fraction"``, ``"surface_method"``, ``"q_freq"``,
-            ``"q_n_mechanisms"``, ``"q_band"``). Every propagator *accepts*
-            every shared option at its default value; a non-default value of
-            one that is not listed here raises.
+            ``"q_n_mechanisms"``, ``"q_band"``). Each propagator's signature
+            exposes only the options in this set; passing an unlisted option
+            raises ``TypeError``, even at its default value.
         synthetic_source_channels: Source channels the propagator offers that
             have no backend slot of their own because they are expanded into
             other channels. ``{"pressure_rate"}`` on ``acoustic_vti``, empty
@@ -183,9 +175,8 @@ class PropagatorSpec:
             ``backward_callback_needs_forward_wavefield=True``, and so can
             serve :meth:`deepwave.CallbackState.get_wavefield`'s
             ``role="forward"`` inside a ``backward_callback``. ``True`` on
-            ``scalar`` alone today. All nine *accept* the argument at its
-            default of ``False``; passing ``True`` where this is ``False``
-            raises :exc:`deepwave.DeepwaveNotImplementedError`.
+            ``scalar`` alone today; propagators where this is ``False`` do not
+            expose that keyword parameter and raise ``TypeError`` if passed.
 
     """
 
@@ -200,14 +191,6 @@ class PropagatorSpec:
 
     @property
     def _private(self) -> _engine.PropagatorSpec:
-        """The internal spec this is a projection of.
-
-        Looked up by name rather than stored as a field, so that every field
-        of this class is plain data. The internal spec holds the
-        propagator's name functions, several of which are ``lambda``s, and a
-        stored reference to it would make this class unpicklable and give it
-        an unreadable ``repr``. Resolution is a :data:`sys.modules` lookup.
-        """
         return _engine.propagator_spec(self.name)
 
     def model_names(self, ndim: int) -> tuple[str, ...]:
@@ -237,23 +220,21 @@ class PropagatorSpec:
             deepwave.DeepwaveValueError: On an unsupported ``ndim``.
 
         """
-        from deepwave import _common
-
         _check_ndim(self._private, ndim)
-        return _common._propagator_user_model_names(self.name, ndim)  # noqa: SLF001
+        return _engine._propagator_user_model_names(self.name, ndim)  # noqa: SLF001
 
     def source_channels(self, ndim: int) -> tuple[str, ...]:
-        """The source channels, in canonical order."""
+        """Return canonical source channel names."""
         _check_ndim(self._private, ndim)
         return tuple(self._private.source_channels(ndim))
 
     def receiver_channels(self, ndim: int) -> tuple[str, ...]:
-        """The receiver channels, in the order of the returned tuple."""
+        """Return receiver channel names in tuple-output order."""
         _check_ndim(self._private, ndim)
         return tuple(self._private.receiver_channels(ndim))
 
     def bg_receiver_channels(self, ndim: int) -> tuple[str, ...]:
-        """The background-receiver channels; empty on a non-Born propagator."""
+        """Return background-receiver channel names (empty if non-Born)."""
         _check_ndim(self._private, ndim)
         return tuple(self._private.bg_receiver_channels(ndim))
 
@@ -261,7 +242,7 @@ class PropagatorSpec:
         """The permanent alternative spellings of this propagator's channels.
 
         Maps each accepted alias to the channel it names, on both the source
-        and the receiver side. Empty on all nine propagators: every channel
+        and the receiver side. Empty on all ten propagators: every channel
         has exactly one spelling. Read-only; any entry would be permanent. A
         spelling that is going away is in
         :meth:`deprecated_source_channels` instead.
@@ -271,10 +252,9 @@ class PropagatorSpec:
     def deprecated_source_channels(self) -> abc.Mapping[str, str]:
         """The deprecated *source* channel spellings, and what replaces each.
 
-        ``{"p": "volume_rate"}`` on the acoustic family and
-        ``{"p": "pressure_rate"}`` on the elastic family and
-        ``acoustic_vti``; empty on the two scalar propagators. The old
-        spelling keeps working, warning
+        ``{"p": "volume_rate"}`` on ``acoustic`` and ``{"p": "pressure_rate"}``
+        on ``elastic``; empty on the scalar and experimental propagators. The
+        old spelling keeps working, warning
         :class:`deepwave.DeepwaveFutureWarning`, until it is removed. It is a
         source-side deprecation only: ``"p"`` is the canonical *receiver*
         channel name on every propagator that records a pressure.
@@ -292,8 +272,9 @@ class PropagatorSpec:
         Args:
             ndim: The number of spatial dimensions.
             **options: Options that change the list.
-                ``q_n_mechanisms`` on viscoacoustic is the only
-                one today; any other key raises rather than being ignored.
+                ``q_n_mechanisms`` on ``viscoacoustic`` and ``viscoelastic`` is
+                the only one today; any other key raises rather than being
+                ignored.
 
         Returns:
             The state field names.
@@ -305,7 +286,7 @@ class PropagatorSpec:
         """
         receivers = set(self.receiver_names(ndim))
         return tuple(
-            name for name in self.output_names(ndim, **options) if name not in receivers
+            n for n in self.output_names(ndim, **options) if n not in receivers
         )
 
     def output_names(self, ndim: int, **options: Any) -> tuple[str, ...]:
@@ -327,20 +308,18 @@ class PropagatorSpec:
         """
         _check_ndim(self._private, ndim)
         receivers = _engine.receiver_output_names(self._private)
-        return tuple(
-            name for name in self._private.output_names(ndim) if name in receivers
-        )
+        return tuple(n for n in self._private.output_names(ndim) if n in receivers)
 
     def source_amplitudes_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's source amplitudes."""
+        """Return flat source-amplitudes keyword for ``channel``."""
         return self._kwarg("source", channel, 0)
 
     def source_locations_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's source locations."""
+        """Return flat source-locations keyword for ``channel``."""
         return self._kwarg("source", channel, 1)
 
     def source_mask_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's source mask."""
+        """Return flat source-mask keyword for ``channel``."""
         return self._kwarg("source", channel, 2)
 
     def receiver_locations_kwarg(self, channel: str) -> str:
@@ -350,20 +329,32 @@ class PropagatorSpec:
         spelled ``sc_receiver_locations*``; the background ones are
         :meth:`bg_receiver_locations_kwarg`.
         """
-        kind = "sc_receiver" if self.has_bg_receivers else "receiver"
-        return self._kwarg(kind, channel, 0)
+        return self._kwarg(
+            "sc_receiver" if self.has_bg_receivers else "receiver", channel, 0
+        )
 
     def receiver_mask_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's receiver mask."""
-        kind = "sc_receiver" if self.has_bg_receivers else "receiver"
-        return self._kwarg(kind, channel, 1)
+        """Return flat receiver-mask keyword for ``channel``."""
+        return self._kwarg(
+            "sc_receiver" if self.has_bg_receivers else "receiver", channel, 1
+        )
 
     def bg_receiver_locations_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's background locations."""
+        """Return flat background receiver-locations keyword for ``channel``."""
+        if not self.has_bg_receivers:
+            raise _DeepwaveValueError(
+                f"{self.name} has no background receivers; only the Born "
+                "propagators do."
+            )
         return self._kwarg("bg_receiver", channel, 0)
 
     def bg_receiver_mask_kwarg(self, channel: str) -> str:
-        """The flat keyword carrying this channel's background mask."""
+        """Return flat background receiver-mask keyword for ``channel``."""
+        if not self.has_bg_receivers:
+            raise _DeepwaveValueError(
+                f"{self.name} has no background receivers; only the Born "
+                "propagators do."
+            )
         return self._kwarg("bg_receiver", channel, 1)
 
     def receiver_output_name(self, channel: str) -> str:
@@ -375,33 +366,25 @@ class PropagatorSpec:
         """
         canonical = self._canonical(channel, "receiver")
         prefix = (
-            "sc_receiver_amplitudes"
-            if self.has_bg_receivers
-            else ("receiver_amplitudes")
+            "sc_receiver_amplitudes" if self.has_bg_receivers else "receiver_amplitudes"
         )
-        if not self._private.channel_suffixes:
-            return prefix
-        return f"{prefix}_{canonical}"
+        return f"{prefix}_{canonical}" if self._private.channel_suffixes else prefix
 
     def bg_receiver_output_name(self, channel: str) -> str:
-        """The output field holding this channel's background data."""
+        """Return output field name holding ``channel``'s background traces."""
         if not self.has_bg_receivers:
             raise _DeepwaveValueError(
                 f"{self.name} has no background receivers; only the Born "
                 "propagators do."
             )
         canonical = self._canonical(channel, "bg_receiver")
-        if not self._private.channel_suffixes:
-            return "bg_receiver_amplitudes"
-        return f"bg_receiver_amplitudes_{canonical}"
+        return (
+            f"bg_receiver_amplitudes_{canonical}"
+            if self._private.channel_suffixes
+            else "bg_receiver_amplitudes"
+        )
 
     def _canonical(self, channel: str, kind: str) -> str:
-        """Resolves a spelling and checks that the channel exists.
-
-        Resolution is silent even for a deprecated spelling: this is a query
-        about the interface, not a call that uses it, so it reports what the
-        propagator would do rather than warning about it.
-        """
         canonical = self._private.canonical_channel(channel, kind)
         if canonical not in self._private.all_channels(kind):
             raise _DeepwaveValueError(
@@ -412,14 +395,13 @@ class PropagatorSpec:
         return canonical
 
     def _kwarg(self, kind: str, channel: str, index: int) -> str:
-        """One flat keyword name of one channel of one kind."""
-        canonical = self._canonical(channel, kind)
-        return _engine.channel_kwargs(self._private, kind, canonical)[index]
+        return _engine.channel_kwargs(
+            self._private, kind, self._canonical(channel, kind)
+        )[index]
 
 
 @functools.cache
 def _spec_by_name(name: str) -> PropagatorSpec:
-    """The cached projection of one propagator's private spec."""
     private = _engine.propagator_spec(name)
     return PropagatorSpec(
         name=private.name,
@@ -437,7 +419,7 @@ def spec(propagator: _PropagatorLike) -> PropagatorSpec:
     """What a propagator offers, as data.
 
     The machine-readable description a generic wrapper needs in order to
-    drive any of the nine propagators without hard-coding one of them: the
+    drive any of the ten propagators without hard-coding one of them: the
     channels it has, the options it implements, and the names of everything
     it returns. See :class:`deepwave.PropagatorSpec`.
 
@@ -477,9 +459,9 @@ def wavefield_names(
     Args:
         propagator: The functional, the Module class or the name.
         ndim: The number of spatial dimensions.
-        **options: Options that change the list; ``q_n_mechanisms`` on the
-            viscoacoustic propagator is the only one today, and any other key
-            raises rather than being silently ignored.
+        **options: Options that change the list; ``q_n_mechanisms`` on
+            ``viscoacoustic`` and ``viscoelastic`` is the only one today, and
+            any other key raises rather than being silently ignored.
 
     Returns:
         The state field names.

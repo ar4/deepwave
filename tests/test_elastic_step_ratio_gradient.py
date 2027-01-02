@@ -43,6 +43,8 @@ instruction ``test_acoustic_vti.py``'s
 ``test_step_ratio_gt_1_model_gradient_is_the_documented_quadrature`` carries.
 """
 
+import functools
+
 import pytest
 import torch
 
@@ -69,7 +71,8 @@ def _models() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return vpvsrho_to_lambmubuoyancy(vp, vs, rho)
 
 
-def _gradients(dt: float, backend: str) -> tuple[list[torch.Tensor], int]:
+@functools.cache
+def _gradients(dt: float, backend: str) -> tuple[tuple[torch.Tensor, ...], int]:
     """``(grad_lamb, grad_mu, grad_buoyancy)`` and the resolved ``step_ratio``."""
     lamb, mu, buoyancy = (model.clone().requires_grad_() for model in _models())
     torch.manual_seed(0)
@@ -94,7 +97,7 @@ def _gradients(dt: float, backend: str) -> tuple[list[torch.Tensor], int]:
     for model in (lamb, mu, buoyancy):
         assert model.grad is not None
         gradients.append(model.grad.detach().clone())
-    return gradients, int(out.info.step_ratio)
+    return tuple(gradients), int(out.info.step_ratio)
 
 
 def test_step_ratio_1_gradients_agree_to_machine_precision() -> None:
@@ -102,7 +105,9 @@ def test_step_ratio_1_gradients_agree_to_machine_precision() -> None:
     compiled, step_ratio = _gradients(DT_BY_STEP_RATIO[1], "compiled")
     eager, _ = _gradients(DT_BY_STEP_RATIO[1], "eager")
     assert step_ratio == 1, f"expected step_ratio 1, got {step_ratio}"
-    for name, actual, expected in zip(("lamb", "mu", "buoyancy"), compiled, eager):
+    for name, actual, expected in zip(
+        ("lamb", "mu", "buoyancy"), compiled, eager, strict=True
+    ):
         assert expected.norm() > 0, f"{name}: eager gradient is zero; test is vacuous"
         relative = ((actual - expected).norm() / expected.norm()).item()
         assert relative < 1e-12, (

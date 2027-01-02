@@ -1,11 +1,12 @@
 # Public API conventions: the propagator keyword-order contract
 
-Deepwave's nine supported propagator functionals (`scalar`, `scalar_born`, `acoustic`,
-`acoustic_born`, `viscoacoustic`, `elastic`, `elastic_born`, `elastic_vti`,
-`acoustic_vti`) and their `nn.Module` wrappers
-share one ordering convention; each signature exposes only relevant options. This page is the canonical description of that
-convention; `tests/test_signature_consistency.py` enforces it automatically
-and fails if any propagator's signature drifts from it.
+Deepwave's ten supported propagator functionals (`scalar`, `scalar_born`,
+`acoustic`, `acoustic_born`, `viscoacoustic`, `elastic`, `elastic_born`,
+`elastic_vti`, `acoustic_vti`, `viscoelastic`) and their `nn.Module` wrappers
+share one ordering convention; each signature exposes only relevant options.
+This page is the canonical description of that convention;
+`tests/test_signature_consistency.py` enforces it automatically and fails if
+any propagator's signature drifts from it.
 
 ## Positional block, then keyword-only
 
@@ -42,17 +43,17 @@ receiver_mask[_<ch>] ...            # Born: sc_receiver_mask[_<ch>]
 initial_state
 accuracy, pml_width, boundary, pml_freq, mpml_fraction,
 surface_method,                      # only on elastic
-q_freq, q_n_mechanisms, q_band,      # only on viscoacoustic
+q_freq, q_n_mechanisms, q_band,      # on viscoacoustic and viscoelastic
 max_vel, courant_number, survey_pad, origin, nt,
 model_gradient_sampling_interval,
 checkpoint_segments,                  # run the time axis as this many
                                      # checkpointed segments
-freq_taper_frac, time_pad_frac, time_taper, check_output_finite,
+freq_taper_frac, time_pad_frac, time_taper, check_inputs,
+check_output_finite,
 forward_callback, backward_callback, callback_frequency,
 backward_callback_needs_forward_wavefield,   # scalar only
-backend,
-python_backend,                      # released alias on scalar, scalar_born,
-                                     # acoustic, and elastic only
+backend,                             # deprecated python_backend accepted on
+                                     # scalar, scalar_born, acoustic, elastic
 storage, storage_mode, storage_path,
 storage_compression,
 location_interpolation, location_interpolation_halfwidth,
@@ -82,18 +83,17 @@ Concretely: `scalar` exposes `wavefield_0`/`wavefield_m1`; `scalar_born` adds
 `pressure_0` plus the velocity `_0` fields (`acoustic_born` also exposes the
 `_sc` variants); `elastic`/`elastic_born`/`elastic_vti` expose
 the `v*_0` and `sigma*_0` fields (`elastic_born` also the `_sc` variants).
-`viscoacoustic`'s relaxation-mechanism variables
-(`r_mech0`, `r_mech1`, ...) are not public output fields: how
-many of them there are follows a run's `q_n_mechanisms`, which is an
-attenuation setting rather than a physical quantity the caller asked for,
-so they are
-carried opaquely in `auxiliary_state` alongside the absorbing boundary's
-own memory. Viscoacoustic does not expose them as initial-value **keyword
-arguments** either: there is no `r_0=` parameter. `initial_state` is the
-way to supply a starting value for a mechanism variable, from mechanism 0
-onward. Each propagator's authoritative list of physical field names is its
-`<prop>_wavefield_names(ndim)` function, and the subset of it that is
-folded away is `<prop>_auxiliary_state_names(ndim, n_mechanisms)`.
+`viscoacoustic` and `viscoelastic`'s relaxation-mechanism variables
+(`r_mech0`, `r_mech1`, ..., or elastic stress memory variables) are not public
+output fields: how many of them there are follows a run's `q_n_mechanisms`,
+which is an attenuation setting rather than a physical quantity the caller
+asked for, so they are carried opaquely in `auxiliary_state` alongside the
+absorbing boundary's own memory. Neither propagator exposes them as
+initial-value **keyword arguments** either: there is no `r_0=` parameter.
+`initial_state` is the way to supply a starting value for a mechanism variable,
+from mechanism 0 onward. Each propagator's authoritative list of physical field
+names is its `<prop>_wavefield_names(ndim)` function, and the subset of it that
+is folded away is `<prop>_auxiliary_state_names(ndim, n_mechanisms)`.
 
 ## `nn.Module` split
 
@@ -135,9 +135,11 @@ be read.
 
 If both the old and new names are supplied, raise
 `ValueError("Pass only <new>, not both <new> and the deprecated <old>.")`.
-Every deprecated name is a row of `tests/test_deprecation_removal_versions.py`'s
-table, which asserts the category, the wording, the value mapping and -- for a
-name that shipped in `v0.0.27` -- that it really did.
+Pass `removal_version=` to `warn_deprecated_name` whenever a deprecation
+targets a release other than `DEPRECATION_REMOVAL_VERSION` (`"0.4.0"`).
+Every deprecated name is covered in `tests/test_v010_compat.py` (and
+`tests/test_warning_attribution.py`), which verify the category, wording,
+stacklevel attribution, and value mapping.
 
 New deprecations require a reviewed migration path and a documented removal
 release. Development-only names can be removed before their first release.

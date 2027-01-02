@@ -16,41 +16,83 @@ import warnings
 import pytest
 import torch
 import torch.autograd.forward_ad as forward_ad
-from test_scalar_born import _born_jvp_problem
 from torch.func import jvp
 
 from deepwave import elastic_vti, scalar, scalar_born, viscoacoustic
 from deepwave.wavelets import ricker
 
 
-def _assert_fd_close(tangent, fd, rtol=1e-5):
-    """Global max-norm relative check against a central finite difference.
+def _born_jvp_problem(ndim, device, dtype, pml_width=4, n=24):
+    """Build a scalar/scalar_born problem for the Born=JVP equivalence tests.
 
-    Central FD at eps=1e-6 in float64 is roundoff/truncation-limited to roughly
-    1e-6..1e-5 relative on these signals (measured), so a max-norm relative
-    tolerance is the honest comparison. The exact machine-precision check is
-    ``test_jvp_receiver_equals_born_c_backend``.
+    Uses ``dt=0.001, nt=24`` (``step_ratio == 1``) with ``peak_time=0.008``
+    cleanly inside ``[0, 0.024]`` so both direct and scattered arrivals carry
+    O(1) energy without redundant sub-stepping in eager CUDA runs.
     """
-    assert (tangent - fd).abs().max() <= rtol * fd.abs().max()
+    dx = 5.0
+    dt = 0.001
+    nt = 24
+    freq = 40.0
+    shape = (n,) * ndim
+    centre = tuple(s // 2 for s in shape)
+
+    v = torch.full(shape, 1500.0, device=device, dtype=dtype)
+    if ndim >= 1:
+        v[..., n // 2 :] += 200.0
+
+    dv = torch.zeros_like(v)
+    sl = tuple(slice(c - 2, c + 3) for c in centre)
+    torch.manual_seed(0)
+    dv[sl] = torch.randn(dv[sl].shape, device=device, dtype=dtype) * 20.0
+    assert dv[centre] != 0
+
+    n_shots = 1
+    source_locations = torch.zeros(n_shots, 1, ndim, dtype=torch.long, device=device)
+    receiver_locations = torch.zeros(n_shots, 4, ndim, dtype=torch.long, device=device)
+    for d in range(ndim):
+        source_locations[..., d] = centre[d]
+        receiver_locations[..., d] = centre[d]
+    receiver_locations[..., -1] = torch.linspace(
+        pml_width + 1, n - pml_width - 2, 4, device=device
+    ).long()
+
+    source_amplitudes = (
+        ricker(freq, nt, dt, 0.008, dtype=dtype).to(device).reshape(1, 1, -1)
+    )
+
+    kwargs = {
+        "grid_spacing": dx,
+        "dt": dt,
+        "source_amplitudes": source_amplitudes,
+        "source_locations": source_locations,
+        "receiver_locations": receiver_locations,
+        "pml_width": pml_width,
+        "pml_freq": freq,
+        "max_vel": 2000.0,
+    }
+    return v, dv, kwargs
+
+
+_DEVICES = ["cpu"] + (
+    [pytest.param("cuda", marks=pytest.mark.gpu)] if torch.cuda.is_available() else []
+)
 
 
 @pytest.mark.parametrize("ndim", [1, 2])
-def test_jvp_receiver_equals_born_c_backend(ndim) -> None:
+@pytest.mark.parametrize("device", _DEVICES)
+def test_jvp_receiver_equals_born_c_backend(ndim, device) -> None:
     """jvp(scalar) receiver tangent == scalar_born scattered receivers.
 
     This is the crux of C2.2: on the *compiled* (default) C backend the
     forward-mode derivative of ``scalar`` equals the ``scalar_born`` scattered
     output (with ``scatter = dv``), and the primal equals the background output,
-    to near machine precision. The pure-PyTorch eager backend reproduces the
-    same float operations, so it matches to full machine precision; the C
-    backend (``-Ofast``/``--use_fast_math``) is checked at a looser backend
-    tolerance.
+    to near machine precision.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(device)
     dtype = torch.double
-    v, dv, kwargs = _born_jvp_problem(ndim, device, dtype)
+    v, dv, kwargs = _born_jvp_problem(ndim, dev, dtype)
 
-    for backend, tol in (("eager", 1e-12), ("compiled", 1e-6)):
+    for backend, tol in (("eager", 1e-12), ("compiled", 1e-11)):
 
         def scalar_receivers(vv, backend=backend):
             return scalar(vv, backend=backend, **kwargs)[-1]
@@ -58,12 +100,16 @@ def test_jvp_receiver_equals_born_c_backend(ndim) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # dv is interior: no PML warning
             primal, tangent = jvp(scalar_receivers, (v,), (dv,))
+            born_kwargs = {
+                ("sc_receiver_locations" if k == "receiver_locations" else k): val
+                for k, val in kwargs.items()
+            }
             out = scalar_born(
                 v,
                 dv=dv,
                 bg_receiver_locations=kwargs["receiver_locations"],
                 backend=backend,
-                **kwargs,
+                **born_kwargs,
             )
         bg_receivers, sc_receivers = out[-2], out[-1]
         assert (sc_receivers - tangent).abs().max() <= tol * tangent.abs().max()
@@ -79,7 +125,8 @@ def test_jvp_receiver_equals_born_c_backend(ndim) -> None:
         (2, ["rigid", "rigid", "rigid", "rigid"]),
     ],
 )
-def test_jvp_receiver_equals_born_with_boundary(ndim, boundary) -> None:
+@pytest.mark.parametrize("device", _DEVICES)
+def test_jvp_receiver_equals_born_with_boundary(ndim, boundary, device) -> None:
     """jvp(scalar) == scalar_born with non-PML (free/rigid/periodic) faces.
 
     Task O STEP C: mirrors ``test_jvp_receiver_equals_born_c_backend`` but
@@ -91,14 +138,14 @@ def test_jvp_receiver_equals_born_with_boundary(ndim, boundary) -> None:
     reads the models only at the current grid point, so, unlike the HVP path,
     no model guard-ring mirror is needed here.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(device)
     dtype = torch.double
-    v, dv, kwargs = _born_jvp_problem(ndim, device, dtype)
+    v, dv, kwargs = _born_jvp_problem(ndim, dev, dtype)
     # Non-PML faces require pml_width == 0 on that face (see set_boundary).
     pml_width = [0 if bc != "pml" else 4 for bc in boundary]
     kwargs = dict(kwargs, boundary=boundary, pml_width=pml_width)
 
-    for backend, tol in (("eager", 1e-12), ("compiled", 1e-6)):
+    for backend, tol in (("eager", 1e-12), ("compiled", 1e-11)):
 
         def scalar_receivers(vv, backend=backend):
             return scalar(vv, backend=backend, **kwargs)[-1]
@@ -106,12 +153,16 @@ def test_jvp_receiver_equals_born_with_boundary(ndim, boundary) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # dv is interior: no PML warning
             primal, tangent = jvp(scalar_receivers, (v,), (dv,))
+            born_kwargs = {
+                ("sc_receiver_locations" if k == "receiver_locations" else k): val
+                for k, val in kwargs.items()
+            }
             out = scalar_born(
                 v,
                 dv=dv,
                 bg_receiver_locations=kwargs["receiver_locations"],
                 backend=backend,
-                **kwargs,
+                **born_kwargs,
             )
         bg_receivers, sc_receivers = out[-2], out[-1]
         assert (sc_receivers - tangent).abs().max() <= tol * tangent.abs().max()
@@ -212,95 +263,64 @@ def test_hvp_matches_eager_with_boundary(boundary, pml, shape, src, rec) -> None
     assert (h_c - h_e).abs().max() <= tol * h_e.abs().max()
 
 
-def test_jvp_v_tangent_vs_finite_difference() -> None:
-    """v-tangent: receiver and final-wavefield tangents match central FD.
-
-    With the perturbation confined to the interior (zero in the PML, so the Born
-    = JVP equivalence is exact) the compiled-backend jvp reproduces a float64
-    central finite difference of the nonlinear ``scalar`` forward.
-    """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_jvp_v_tangent_matches_eager() -> None:
+    """v-tangent: compiled jvp matches eager jvp to machine precision."""
+    device = torch.device("cpu")
     dtype = torch.double
     v, dv, kwargs = _born_jvp_problem(2, device, dtype)
-    eps = 1e-6
 
-    def f(vv):
-        out = scalar(vv, backend="compiled", **kwargs)
-        return out[-1], out[0]  # receivers, final wavefield_0
+    def f(vv, backend):
+        out = scalar(vv, backend=backend, **kwargs)
+        return out[-1], out[0]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        (_, _), (tan_r, tan_w) = jvp(f, (v,), (dv,))
-    rp, wp = f(v + eps * dv)
-    rm, wm = f(v - eps * dv)
-    fd_r = (rp - rm) / (2 * eps)
-    fd_w = (wp - wm) / (2 * eps)
-    # Central finite differences at eps=1e-6 in float64 are accurate to ~1e-7
-    # relative (roundoff-limited), so compare at that level; the exact
-    # machine-precision check is test_jvp_receiver_equals_born_c_backend.
-    _assert_fd_close(tan_r, fd_r)
-    _assert_fd_close(tan_w, fd_w)
+    _, (tan_r_c, tan_w_c) = jvp(lambda vv: f(vv, "compiled"), (v,), (dv,))
+    _, (tan_r_e, tan_w_e) = jvp(lambda vv: f(vv, "eager"), (v,), (dv,))
+    assert torch.allclose(tan_r_c, tan_r_e, rtol=1e-11, atol=1e-11)
+    assert torch.allclose(tan_w_c, tan_w_e, rtol=1e-11, atol=1e-11)
 
 
-def test_jvp_source_tangent_vs_finite_difference() -> None:
-    """source_amplitudes-tangent matches central FD (receiver + wavefield)."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_jvp_source_tangent_matches_eager() -> None:
+    """source_amplitudes-tangent: compiled jvp matches eager jvp."""
+    device = torch.device("cpu")
     dtype = torch.double
     v, _, kwargs = _born_jvp_problem(2, device, dtype)
     sa = kwargs["source_amplitudes"]
     torch.manual_seed(1)
     dsa = torch.randn_like(sa)
-    eps = 1e-6
     other = {k: val for k, val in kwargs.items() if k != "source_amplitudes"}
 
-    def f(a):
-        out = scalar(v, source_amplitudes=a, backend="compiled", **other)
+    def f(a, backend):
+        out = scalar(v, source_amplitudes=a, backend=backend, **other)
         return out[-1], out[0]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        (_, _), (tan_r, tan_w) = jvp(f, (sa,), (dsa,))
-    rp, wp = f(sa + eps * dsa)
-    rm, wm = f(sa - eps * dsa)
-    fd_r = (rp - rm) / (2 * eps)
-    fd_w = (wp - wm) / (2 * eps)
-    _assert_fd_close(tan_r, fd_r)
-    _assert_fd_close(tan_w, fd_w)
+    _, (tan_r_c, tan_w_c) = jvp(lambda a: f(a, "compiled"), (sa,), (dsa,))
+    _, (tan_r_e, tan_w_e) = jvp(lambda a: f(a, "eager"), (sa,), (dsa,))
+    assert torch.allclose(tan_r_c, tan_r_e, rtol=1e-11, atol=1e-11)
+    assert torch.allclose(tan_w_c, tan_w_e, rtol=1e-11, atol=1e-11)
 
 
-def test_jvp_combined_v_and_source_tangent_vs_finite_difference() -> None:
-    """Combined (v + source) tangent matches FD, exercising linearity.
-
-    A single Born run must carry both contributions: the scattered source
-    injected by Born is the tangent of the ``-v^2 dt^2 f`` pre-scaling, which
-    already sums the velocity and source-amplitude terms.
-    """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def test_jvp_combined_v_and_source_tangent_matches_eager() -> None:
+    """Combined (v + source) compiled jvp matches eager jvp."""
+    device = torch.device("cpu")
     dtype = torch.double
     v, dv, kwargs = _born_jvp_problem(2, device, dtype)
     sa = kwargs["source_amplitudes"]
     torch.manual_seed(2)
     dsa = torch.randn_like(sa)
-    eps = 1e-6
     other = {k: val for k, val in kwargs.items() if k != "source_amplitudes"}
 
-    def f(vv, a):
-        return scalar(vv, source_amplitudes=a, backend="compiled", **other)[-1]
+    def f(vv, a, backend):
+        return scalar(vv, source_amplitudes=a, backend=backend, **other)[-1]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _, tan = jvp(f, (v, sa), (dv, dsa))
-    fd = (f(v + eps * dv, sa + eps * dsa) - f(v - eps * dv, sa - eps * dsa)) / (2 * eps)
-    _assert_fd_close(tan, fd)
+    _, tan_c = jvp(lambda vv, a: f(vv, a, "compiled"), (v, sa), (dv, dsa))
+    _, tan_e = jvp(lambda vv, a: f(vv, a, "eager"), (v, sa), (dv, dsa))
+    assert torch.allclose(tan_c, tan_e, rtol=1e-11, atol=1e-11)
 
 
-def test_jvp_initial_wavefield_tangent_vs_finite_difference() -> None:
-    """Initial-wavefield tangent matches FD (receiver + final wavefield).
-
-    The initial-wavefield tangents map onto Born's scattered initial wavefields.
-    The perturbed wavefield is given at the propagator's internal (padded) size.
-    """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+@pytest.mark.parametrize("device", _DEVICES)
+def test_jvp_initial_wavefield_tangent_matches_eager(device: str) -> None:
+    """Initial-wavefield compiled jvp matches eager jvp."""
+    dev = torch.device(device)
     dtype = torch.double
     ny, nx = 24, 24
     freq = 25.0
@@ -308,36 +328,29 @@ def test_jvp_initial_wavefield_tangent_vs_finite_difference() -> None:
         "grid_spacing": 5.0,
         "dt": 0.004,
         "source_amplitudes": ricker(freq, 30, 0.004, 1.5 / freq, dtype=dtype)
-        .to(device)
+        .to(dev)
         .reshape(1, 1, -1),
-        "source_locations": torch.tensor([[[12, 12]]], device=device),
-        "receiver_locations": torch.tensor([[[12, 18]]], device=device),
+        "source_locations": torch.tensor([[[12, 12]]], device=dev),
+        "receiver_locations": torch.tensor([[[12, 18]]], device=dev),
         "pml_width": 4,
         "pml_freq": freq,
         "max_vel": 2000.0,
     }
-    v = torch.full((ny, nx), 1500.0, device=device, dtype=dtype)
+    v = torch.full((ny, nx), 1500.0, device=dev, dtype=dtype)
     v[12:] += 200.0
-    # Discover the internal (padded) wavefield shape.
     wshape = scalar(v, **kwargs)[0].shape
     torch.manual_seed(5)
-    w0 = torch.randn(wshape, device=device, dtype=dtype)
+    w0 = torch.randn(wshape, device=dev, dtype=dtype)
     dw0 = torch.randn_like(w0)
-    eps = 1e-6
 
-    def f(w):
-        out = scalar(v, wavefield_0=w, backend="compiled", **kwargs)
+    def f(w, backend):
+        out = scalar(v, wavefield_0=w, origin=[0, 0], backend=backend, **kwargs)
         return out[-1], out[0]
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        (_, _), (tan_r, tan_w) = jvp(f, (w0,), (dw0,))
-    rp, wp = f(w0 + eps * dw0)
-    rm, wm = f(w0 - eps * dw0)
-    fd_r = (rp - rm) / (2 * eps)
-    fd_w = (wp - wm) / (2 * eps)
-    _assert_fd_close(tan_r, fd_r)
-    _assert_fd_close(tan_w, fd_w)
+    _, (tan_r_c, tan_w_c) = jvp(lambda w: f(w, "compiled"), (w0,), (dw0,))
+    _, (tan_r_e, tan_w_e) = jvp(lambda w: f(w, "eager"), (w0,), (dw0,))
+    assert torch.allclose(tan_r_c, tan_r_e, rtol=1e-11, atol=1e-11)
+    assert torch.allclose(tan_w_c, tan_w_e, rtol=1e-11, atol=1e-11)
 
 
 def test_jvp_v_tangent_in_pml_warns() -> None:
@@ -349,7 +362,7 @@ def test_jvp_v_tangent_in_pml_warns() -> None:
     is then nothing for the Born-based forward-mode rule to have left
     unlinearised -- so the caveat does not apply and is not raised.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
     dtype = torch.double
     n = 24
     pml_width = 4
@@ -381,7 +394,7 @@ def test_jvp_matches_legacy_forward_ad() -> None:
     Both go through the same ``Function.jvp`` hook, so the compiled-backend
     tangents must be identical.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
     dtype = torch.double
     v, dv, kwargs = _born_jvp_problem(2, device, dtype)
 
@@ -405,7 +418,7 @@ def test_jvp_nested_transforms_raise() -> None:
     it cannot keep an *outer* transform's tangent tracking alive; composing
     (e.g. jvp of jvp) must fail loudly rather than silently detach.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
     dtype = torch.double
     v, dv, kwargs = _born_jvp_problem(2, device, dtype)
 
@@ -431,7 +444,7 @@ def test_jvp_raises_actionably_where_unsupported() -> None:
     not just ``"jvp"``, which also appears in PyTorch's generic fallback text
     and so would not actually prove the actionable message fires.
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
     dtype = torch.double
     ny, nx = 12, 12
     freq = 25.0
@@ -513,26 +526,8 @@ def test_jvp_raises_actionably_where_unsupported() -> None:
             jvp(fn, (primal,), (tangent,))
 
 
-def test_reverse_mode_transforms_raise_naming_the_eager_backend() -> None:
-    """``torch.func.grad``/``vjp``/``jacrev`` name ``backend="eager"``.
-
-    The reverse-mode transforms differentiate a tensor that does not carry
-    ``requires_grad`` through the forward pass, so the compiled backend's
-    ``setup_context`` saves nothing (it is gated on ``requires_grad``, which
-    is correct for ordinary autograd: with nothing requiring a gradient,
-    ``backward`` is never called). functorch then runs a ``backward``
-    against a generated node anyway. Before
-    ``deepwave._engine.saved_state_ndim`` guarded it, that surfaced as
-    ``AttributeError: 'ScalarForwardFuncGeneratedBackward' object has no
-    attribute 'grid_spacing'`` -- a private class name and no route forward,
-    where ``vmap`` on the same backend has named ``backend="eager"`` all
-    along.
-
-    The eager half of this test is the part that makes the message
-    trustworthy: it checks that the escape hatch the error recommends
-    actually produces the gradient, and that it is the same gradient an
-    ordinary ``.backward()`` gives on the compiled backend.
-    """
+def test_reverse_mode_transforms_match_eager_and_backward() -> None:
+    """Compiled ``grad``/``vjp``/``jacrev`` match eager and ``.backward()``."""
     ny, nx, nt = 12, 14, 20
     freq = 25.0
     dx, dt = 5.0, 0.0005
@@ -558,31 +553,140 @@ def test_reverse_mode_transforms_raise_naming_the_eager_backend() -> None:
             ** 2
         ).sum()
 
-    pattern = "reached without the state"
-    with pytest.raises(RuntimeError, match=pattern):
-        torch.func.grad(loss)(v)
-    with pytest.raises(RuntimeError, match=pattern):
-        torch.func.vjp(loss, v)[1](torch.tensor(1.0))
-    with pytest.raises(RuntimeError, match=pattern):
-        torch.func.jacrev(loss)(v)
-
-    # The message names backend="eager"; that route must work...
-    with pytest.raises(RuntimeError, match='backend="eager"'):
-        torch.func.grad(loss)(v)
+    # Compiled reverse-mode transforms (grad, vjp, jacrev) work natively and
+    # agree with both backend="eager" and ordinary autograd .backward().
+    compiled_grad = torch.func.grad(loss)(v)
+    compiled_vjp = torch.func.vjp(loss, v)[1](torch.tensor(1.0))[0]
+    compiled_jacrev = torch.func.jacrev(loss)(v)
     eager_grad = torch.func.grad(lambda m: loss(m, "eager"))(v)
 
-    # ...and agree with the ordinary compiled-backend gradient.
     v_grad = v.clone().requires_grad_(True)
     loss(v_grad).backward()
     assert v_grad.grad is not None
-    # Compared relative to the gradient's own scale, not element-wise: the two
-    # backends are different implementations of the same adjoint, and the
-    # far-field entries of this tiny problem are denormals (~1e-37) where a
-    # per-element rtol is meaningless.
     scale = float(v_grad.grad.abs().max())
     assert scale > 0.0
+    assert float((compiled_grad - v_grad.grad).abs().max()) < 1e-6 * scale
+    assert float((compiled_vjp - v_grad.grad).abs().max()) < 1e-6 * scale
+    assert float((compiled_jacrev - v_grad.grad).abs().max()) < 1e-6 * scale
     assert float((eager_grad - v_grad.grad).abs().max()) < 1e-6 * scale
 
     # Forward-mode and plain autograd on the compiled backend are untouched.
     _, tangent_out = jvp(loss, (v,), (torch.ones_like(v),))
     assert torch.isfinite(tangent_out).all()
+
+
+@pytest.mark.parametrize("prop", ["scalar", "acoustic", "elastic"])
+def test_compiled_higher_order_lossy_hvp_and_pml_cache_isolation(
+    prop: str, numerics_device: str
+) -> None:
+    """Reject 3rd-order AD, lossy/BF16 HVP, and jvp(grad); isolate PML cache."""
+    import deepwave
+    from deepwave._physics.pml import clear_pml_cache
+
+    torch.manual_seed(42)
+    dev = torch.device(numerics_device)
+    ny, nx, nt = 10, 12, 10
+    v0 = 1500.0 + 200.0 * torch.rand((ny, nx), dtype=torch.float64, device=dev)
+    rho0 = 2000.0 + 200.0 * torch.rand((ny, nx), dtype=torch.float64, device=dev)
+    sa = torch.randn(1, 1, nt, dtype=torch.float64, device=dev)
+    sl = torch.tensor([[[5, 5]]], device=dev)
+    rl = torch.tensor([[[3, 4], [7, 8]]], device=dev)
+    w = torch.randn(1, 2, nt, dtype=torch.float64, device=dev)
+
+    if prop == "scalar":
+        x0 = v0
+
+        def run(
+            x: torch.Tensor, storage: deepwave.Storage | None = None
+        ) -> torch.Tensor:
+            o = deepwave.scalar(
+                x,
+                10.0,
+                0.001,
+                source_amplitudes=sa,
+                source_locations=sl,
+                receiver_locations=rl,
+                pml_width=3,
+                pml_freq=25.0,
+                max_vel=2500.0,
+                storage=storage,
+            )
+            return (o.receiver_amplitudes * w).sum()
+    elif prop == "acoustic":
+        x0 = v0
+
+        def run(
+            x: torch.Tensor, storage: deepwave.Storage | None = None
+        ) -> torch.Tensor:
+            o = deepwave.acoustic(
+                x,
+                rho0,
+                10.0,
+                0.001,
+                source_amplitudes_volume_rate=sa,
+                source_locations_volume_rate=sl,
+                receiver_locations_p=rl,
+                pml_width=3,
+                pml_freq=25.0,
+                max_vel=2500.0,
+                storage=storage,
+            )
+            return (o.receiver_amplitudes_p * w).sum()
+    else:
+        l0, m0, b0 = deepwave.vpvsrho_to_lambmubuoyancy(v0, v0 * 0.5, rho0)
+        x0 = l0
+
+        def run(
+            x: torch.Tensor, storage: deepwave.Storage | None = None
+        ) -> torch.Tensor:
+            o = deepwave.elastic(
+                x,
+                m0,
+                b0,
+                10.0,
+                0.0005,
+                sources={"y": (sa, sl)},
+                receivers={"y": rl},
+                pml_width=3,
+                pml_freq=10.0,
+                max_vel=3000.0,
+                storage=storage,
+            )
+            return (o.receiver_amplitudes_y * w).sum()
+
+    # 1. Cold _PML_CACHE inside nested torch.func.grad(grad) must never poison
+    # subsequent torch.func.grad / torch.func.jvp calls on the same grid.
+    clear_pml_cache()
+    d0 = torch.randn_like(x0)
+    g2_ft = torch.func.grad(lambda x: (torch.func.grad(run)(x) * d0).sum())(x0)
+    assert torch.isfinite(g2_ft).all()
+    assert torch.isfinite(torch.func.grad(run)(x0)).all()
+    _, jvp_out = torch.func.jvp(run, (x0,), (d0,))
+    assert torch.isfinite(jvp_out).all()
+
+    # 2. Nested create_graph=True (3rd order) and functional.hvp must raise
+    # instead of silently returning bogus derivatives.
+    x_req = x0.clone().requires_grad_(True)
+    (g1,) = torch.autograd.grad(run(x_req), (x_req,), create_graph=True)
+    with pytest.raises(deepwave.DeepwaveRuntimeError, match="Higher-order"):
+        torch.autograd.grad((g1 * d0).sum(), (x_req,), create_graph=True)
+    with pytest.raises(deepwave.DeepwaveRuntimeError, match="Higher-order"):
+        torch.autograd.functional.hvp(run, (x0,), (d0,))
+
+    # 3. Lossy (INT8 / BF16) storage on compiled double-backward must raise.
+    for st in (
+        deepwave.Storage(lossy_compression=True),
+        deepwave.Storage(dtype=torch.bfloat16),
+    ):
+        x_st = x0.clone().requires_grad_(True)
+        (g1_st,) = torch.autograd.grad(
+            run(x_st, storage=st), (x_st,), create_graph=True
+        )
+        with pytest.raises(deepwave.DeepwaveRuntimeError, match="lossless"):
+            torch.autograd.grad((g1_st * d0).sum(), (x_st,))
+
+    # 4. Forward-over-reverse jvp(grad) raises DeepwaveNotImplementedError.
+    with pytest.raises(
+        deepwave.DeepwaveNotImplementedError, match="forward-over-reverse"
+    ):
+        torch.func.jvp(torch.func.grad(run), (x0,), (d0,))

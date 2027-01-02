@@ -51,75 +51,83 @@ semantics*, not of magnitudes: expect to retune the step length (or
 normalise the misfit) after changing one for another.
 """
 
-from typing import get_args
+from typing import Any, cast, get_args
 
 import torch
 
+from deepwave._engine.validation import (
+    apply_autograd as _apply_autograd,
+)
+from deepwave._engine.validation import (
+    in_functorch_or_fwd_ad as _in_functorch_or_fwd_ad,
+)
+from deepwave._exceptions import DeepwaveRuntimeError as _DeepwaveRuntimeError
 from deepwave._exceptions import DeepwaveTypeError as _DeepwaveTypeError
 from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
 from deepwave.types import Reduction as _Reduction
 
-__all__ = [
-    "envelope",
-    "l2",
-    "normalised_cross_correlation",
-]
+__all__ = ["envelope", "l2", "normalised_cross_correlation"]
 
-# Single-sourced from the ``Reduction`` Literal so the runtime check and the
-# static type can never disagree.
 _REDUCTIONS: tuple[str, ...] = get_args(_Reduction)
 
 
 def _validate_pred_target(
     pred: torch.Tensor, target: torch.Tensor, reduction: _Reduction
 ) -> None:
-    """Shared, loud validation for every misfit function."""
     if reduction not in _REDUCTIONS:
         raise _DeepwaveValueError(
             f"reduction must be one of {_REDUCTIONS}, got {reduction!r}."
         )
-    if not torch.is_floating_point(pred):
+    if not isinstance(pred, torch.Tensor) or not torch.is_floating_point(pred):
+        got = type(pred).__name__ if not isinstance(pred, torch.Tensor) else pred.dtype
         raise _DeepwaveTypeError(
-            f"pred must be a floating-point tensor, got dtype {pred.dtype}."
+            f"pred must be a floating-point tensor, got dtype {got}."
         )
-    if not torch.is_floating_point(target):
+    if not isinstance(target, torch.Tensor) or not torch.is_floating_point(target):
+        got = (
+            type(target).__name__
+            if not isinstance(target, torch.Tensor)
+            else target.dtype
+        )
         raise _DeepwaveTypeError(
-            f"target must be a floating-point tensor, got dtype {target.dtype}."
+            f"target must be a floating-point tensor, got dtype {got}."
         )
     if pred.dtype != target.dtype:
         raise _DeepwaveTypeError(
             "pred and target must have the same dtype, got "
-            f"{pred.dtype} and {target.dtype}.",
+            f"{pred.dtype} and {target.dtype}."
+        )
+    if pred.device != target.device:
+        raise _DeepwaveRuntimeError(
+            "pred and target must be on the same device, got "
+            f"{pred.device} and {target.device}."
         )
     if pred.shape != target.shape:
         raise _DeepwaveValueError(
             "pred and target must have the same shape, got "
-            f"{list(pred.shape)} and {list(target.shape)}.",
+            f"{list(pred.shape)} and {list(target.shape)}."
         )
     if pred.dim() == 0:
         raise _DeepwaveValueError(
             "pred and target must have at least one dimension (the time "
-            "axis, nt), got a 0-dimensional tensor.",
+            "axis, nt), got a 0-dimensional tensor."
         )
     if pred.shape[-1] == 0:
         raise _DeepwaveValueError(
             "pred and target must contain at least one time sample; got an "
-            "empty time axis (nt=0).",
+            "empty time axis (nt=0)."
         )
     if any(size == 0 for size in pred.shape[:-1]):
         raise _DeepwaveValueError(
             "pred and target must contain at least one trace; got an empty "
-            "leading trace dimension.",
+            "leading trace dimension."
         )
 
 
 def _reduce_per_trace(per_trace: torch.Tensor, reduction: _Reduction) -> torch.Tensor:
-    """Apply ``reduction`` to an already time-reduced, per-trace tensor."""
     if reduction == "none":
         return per_trace
-    if reduction == "sum":
-        return per_trace.sum()
-    return per_trace.mean()
+    return per_trace.sum() if reduction == "sum" else per_trace.mean()
 
 
 def l2(
@@ -181,8 +189,98 @@ def l2(
 
     """
     _validate_pred_target(pred, target, reduction)
-    per_trace = (pred - target).square().sum(dim=-1)
-    return _reduce_per_trace(per_trace, reduction)
+    return _reduce_per_trace((pred - target).square().sum(dim=-1), reduction)
+
+
+def _hilbert_envelope_eager(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Scale-normalised Hilbert envelope for pure-PyTorch transforms/2nd-order AD."""
+    xc = x.contiguous()
+    scale = xc.detach().abs().amax(dim=-1, keepdim=True)
+    has_nonfinite = (~torch.isfinite(xc)).any(dim=-1, keepdim=True)
+    scale_ok = (scale > 0) & torch.isfinite(scale)
+    safe_scale = torch.where(scale_ok, scale, torch.ones_like(scale))
+    xs = xc / safe_scale
+    spec = torch.fft.fft(xs, dim=-1)
+    z = torch.fft.ifft(spec * weight.to(spec.dtype), dim=-1)
+    # Mask exact 0+0j BEFORE calling .abs() so backward/jvp/create_graph
+    # differentiates through 1+0j instead of 0+0j (avoiding 0/0 NaN), while
+    # preserving bit-for-bit parity with _HilbertEnvelopeFunc.forward and
+    # letting NaN/Inf propagate instead of silently masking to 0.
+    is_zero = (z.real == 0) & (z.imag == 0)
+    safe_z = torch.where(is_zero, torch.ones_like(z), z)
+    abs_s = torch.where(is_zero, torch.zeros_like(z.real), safe_z.abs())
+    env = abs_s * safe_scale
+    return torch.where(has_nonfinite, torch.full_like(env, float("nan")), env)
+
+
+class _HilbertEnvelopeFunc(torch.autograd.Function):
+    """Scale-free Hilbert envelope avoiding CPU MKL stride-0, subnormal & overflow."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        xc = x.contiguous()
+        scale = xc.abs().amax(dim=-1, keepdim=True)
+        has_nonfinite = (~torch.isfinite(xc)).any(dim=-1, keepdim=True)
+        scale_ok = (scale > 0) & torch.isfinite(scale)
+        safe_scale = torch.where(scale_ok, scale, torch.ones_like(scale))
+        xs = xc / safe_scale
+        spec = torch.fft.fft(xs, dim=-1)
+        z = torch.fft.ifft(spec * weight.to(spec.dtype), dim=-1)
+        abs_s = z.abs()
+        is_zero = abs_s == 0
+        safe_abs = torch.where(is_zero, torch.ones_like(abs_s), abs_s)
+        unit_z = torch.where(is_zero, torch.zeros_like(z), z / safe_abs)
+        env = abs_s * safe_scale
+        out = torch.where(has_nonfinite, torch.full_like(env, float("nan")), env)
+        ctx.save_for_backward(x, unit_z, weight, has_nonfinite)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+        x, unit_z, weight, has_nonfinite = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            # Second-order differentiation (create_graph=True): rebuild unit_z
+            # differentiably from saved x so d(unit_z)/dx curvature is retained
+            # while remaining scale-free and avoiding 0/0 at z == 0.
+            xc = x.contiguous()
+            scale = xc.detach().abs().amax(dim=-1, keepdim=True)
+            scale_ok = (scale > 0) & torch.isfinite(scale)
+            safe_scale = torch.where(scale_ok, scale, torch.ones_like(scale))
+            xs = xc / safe_scale
+            spec = torch.fft.fft(xs, dim=-1)
+            z = torch.fft.ifft(spec * weight.to(spec.dtype), dim=-1)
+            is_zero = (z.real == 0) & (z.imag == 0)
+            safe_z = torch.where(is_zero, torch.ones_like(z), z)
+            unit_z = torch.where(is_zero, torch.zeros_like(z), safe_z / safe_z.abs())
+        gc = grad_out.contiguous()
+        g_scale = gc.detach().abs().amax(dim=-1, keepdim=True)
+        g_scale_ok = (g_scale > 0) & torch.isfinite(g_scale)
+        safe_gs = torch.where(g_scale_ok, g_scale, torch.ones_like(g_scale))
+        # Exploit 0-homogeneity of the envelope Jacobian (s * (1/s) == 1) so
+        # neither large (1e25) nor small/subnormal (1e-40) scales overflow or
+        # underflow intermediate gradient products in float32.
+        weighted = (gc / safe_gs) * unit_z
+        grad_x = (
+            torch.fft.ifft(
+                torch.fft.fft(weighted, dim=-1) * weight.to(weighted.dtype), dim=-1
+            ).real
+            * safe_gs
+        )
+        grad_x = torch.where(
+            has_nonfinite, torch.full_like(grad_x, float("nan")), grad_x
+        )
+        return grad_x, None
+
+
+def _envelope_of(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if (
+        not torch.is_grad_enabled()
+        or not x.requires_grad
+        or torch.compiler.is_compiling()
+        or _in_functorch_or_fwd_ad()
+    ):
+        return _hilbert_envelope_eager(x, weight)
+    return cast("torch.Tensor", _apply_autograd(_HilbertEnvelopeFunc, x, weight))
 
 
 def envelope(
@@ -263,23 +361,23 @@ def envelope(
 
     """
     _validate_pred_target(pred, target, reduction)
+    if pred.dtype not in (torch.float32, torch.float64):
+        raise _DeepwaveTypeError(
+            f"envelope requires float32 or float64 tensors, got {pred.dtype}."
+        )
     nt = pred.shape[-1]
-
     weight = torch.zeros(nt, dtype=pred.dtype, device=pred.device)
-    half = (nt + 1) // 2
     weight[0] = 1
-    weight[1:half] = 2
+    weight[1 : (nt + 1) // 2] = 2
     if nt % 2 == 0:
         weight[nt // 2] = 1
 
-    def envelope_of(x: torch.Tensor) -> torch.Tensor:
-        spectrum = torch.fft.fft(x, dim=-1)
-        analytic = torch.fft.ifft(spectrum * weight.to(spectrum.dtype), dim=-1)
-        result: torch.Tensor = analytic.abs()
-        return result
-
-    per_trace = (envelope_of(pred) - envelope_of(target)).square().mean(dim=-1)
-    return _reduce_per_trace(per_trace, reduction)
+    return _reduce_per_trace(
+        (_envelope_of(pred, weight) - _envelope_of(target, weight))
+        .square()
+        .mean(dim=-1),
+        reduction,
+    )
 
 
 def normalised_cross_correlation(
@@ -320,6 +418,12 @@ def normalised_cross_correlation(
     small-but-nonzero amplitudes: traces many orders of magnitude below unit
     scale are compared exactly like unit-scale data (see
     :doc:`/design/misfits` for the internal rescaling that makes that so).
+    Note that while the forward loss remains well-conditioned down to the
+    subnormal floor, the exact mathematical gradient scales as
+    :math:`1 / \lVert p \rVert_2` and therefore overflows ``finfo.max`` once
+    :math:`\lVert p \rVert_2 < 1 / \mathrm{finfo.max}` (subnormal amplitudes,
+    roughly ``< 3e-39`` in ``float32``); use ``float64`` or rescale traces
+    when differentiating at subnormal amplitudes.
 
     :math:`L` is exactly 0 whenever ``pred`` equals ``target`` scaled by any
     positive constant on that trace (a pure amplitude error), and otherwise
@@ -360,40 +464,45 @@ def normalised_cross_correlation(
 
     """
     _validate_pred_target(pred, target, reduction)
-
-    # Rescale each trace, independently, by its own max absolute value before
-    # computing the dot product and norms. NCC(pred, target) is exactly
-    # scale-invariant in each argument separately (NCC(a*p, b*t) = NCC(p, t)
-    # for any a, b > 0), so this changes nothing mathematically -- but it
-    # keeps every intermediate value O(1) regardless of the traces' raw
-    # amplitude, avoiding the squared-magnitude underflow that computing the
-    # L2 norm directly from raw samples would suffer at small-but-nonzero
-    # amplitudes (ordinary seismic data, e.g. particle-velocity or
-    # strain-rate traces, is routinely far below unit scale). The scale
-    # factors are detached: they are purely a numerical-conditioning device,
-    # not part of the mathematical NCC/L formula, so no gradient should flow
-    # through them.
     pred_scale = pred.detach().abs().amax(dim=-1, keepdim=True)
     target_scale = target.detach().abs().amax(dim=-1, keepdim=True)
-    safe = (pred_scale.squeeze(-1) > 0) & (target_scale.squeeze(-1) > 0)
-    pred_n = pred / torch.where(pred_scale > 0, pred_scale, torch.ones_like(pred_scale))
+    # Distinguish genuinely zero finite traces (defined as NCC = 0, loss = 1)
+    # from non-finite traces containing NaN or Inf so NaN/Inf inputs are never
+    # silently masked into a finite loss of 1.0.
+    pred_nonfinite = (~torch.isfinite(pred)).any(dim=-1)
+    target_nonfinite = (~torch.isfinite(target)).any(dim=-1)
+    has_nonfinite = pred_nonfinite | target_nonfinite
+    is_zero_trace = (
+        (pred_scale.squeeze(-1) == 0) | (target_scale.squeeze(-1) == 0)
+    ) & ~has_nonfinite
+    safe = ~is_zero_trace & ~has_nonfinite
+    pred_scale_ok = (pred_scale > 0) & torch.isfinite(pred_scale)
+    target_scale_ok = (target_scale > 0) & torch.isfinite(target_scale)
+    pred_n = pred / torch.where(pred_scale_ok, pred_scale, torch.ones_like(pred_scale))
     target_n = target / torch.where(
-        target_scale > 0, target_scale, torch.ones_like(target_scale)
+        target_scale_ok, target_scale, torch.ones_like(target_scale)
     )
-
-    dot = (pred_n * target_n).sum(dim=-1)
-    denom = pred_n.norm(p=2, dim=-1) * target_n.norm(p=2, dim=-1)
-    # A genuine 0.0/nonzero branch, not a small-denominator epsilon floor: it
-    # only fires when a trace's max absolute value (equivalently, its L2
-    # norm) is *exactly* zero, so it does not bias the result at
-    # small-but-nonzero amplitudes (see the docstring). ``torch.where``
-    # evaluates both branches, so ``safe_denom`` substitutes a placeholder 1
-    # wherever ``denom`` is 0 purely to avoid a 0/0 division; that branch's
-    # result is then discarded by the outer ``torch.where``, and its
-    # gradient contribution vanishes because ``dot`` is also 0 wherever
-    # ``denom`` is 0 (a zero-scale trace is exactly the zero vector, so its
-    # dot product with anything is 0).
-    safe_denom = torch.where(safe, denom, torch.ones_like(denom))
-    ncc = torch.where(safe, dot / safe_denom, torch.zeros_like(denom))
-    per_trace = 1 - ncc
-    return _reduce_per_trace(per_trace, reduction)
+    # Accumulate dot products and squared norms in float32 for reduced-precision
+    # inputs so long float16/bfloat16 traces do not overflow sum() to NaN.
+    acc_dtype = (
+        torch.float32 if pred.dtype in (torch.float16, torch.bfloat16) else pred.dtype
+    )
+    pred_a = pred_n.to(acc_dtype)
+    target_a = target_n.to(acc_dtype)
+    dot = (pred_a * target_a).sum(dim=-1)
+    # Guard squared norms BEFORE sqrt so 2nd-order backward (create_graph=True)
+    # never differentiates sqrt(x) at x == 0 on muted/zero traces.
+    pred_sq = pred_a.square().sum(dim=-1)
+    target_sq = target_a.square().sum(dim=-1)
+    ones = torch.ones_like(pred_sq)
+    denom = (
+        torch.where(safe, pred_sq, ones).sqrt()
+        * torch.where(safe, target_sq, ones).sqrt()
+    )
+    nan_out = torch.full_like(denom, float("nan"))
+    ncc = torch.where(
+        is_zero_trace,
+        torch.zeros_like(denom),
+        torch.where(safe, dot / denom, nan_out),
+    )
+    return _reduce_per_trace((1 - ncc).to(pred.dtype), reduction)

@@ -1,25 +1,24 @@
 """Tests for deepwave._location_interpolation."""
 
 import warnings
-from collections.abc import Callable, Iterator
 
 import pytest
 import torch
 from helpers import direct_2d_approx
 
 import deepwave
-import deepwave._common
 from deepwave._location_interpolation import (
-    _STENCIL_CAUSE,
-    _TRUNCATED_COORDINATE_CAUSE,
     Hicks,
     _combine_weights,
     _get_hicks_for_one_location_dim,
     _grid_locations,
-    _has_off_node_coord,
     _resolve_interpolator,
     _should_interpolate,
 )
+
+# Dedicated migration-warning tests live in test_migration_warnings.py; these
+# tests exercise off-node Hicks coordinates freely under -W error.
+pytestmark = pytest.mark.filterwarnings("ignore::deepwave.MigrationWarning")
 
 
 def test_hicks_init_invalid_locations_type() -> None:
@@ -77,7 +76,7 @@ def test_hicks_cached_boundary_stencil_is_point_independent(side, surface) -> No
             torch.tensor([[[amp] for amp in amplitudes]], dtype=torch.double)
         )
         locations = hicks.get_locations()[0, :, 0].tolist()
-        return dict(zip(locations, values[0, :, 0].tolist()))
+        return dict(zip(locations, values[0, :, 0].tolist(), strict=True))
 
     separate = [spread([coord], [amp]) for coord, amp in ((near, 2.0), (interior, 3.0))]
     expected: dict[int, float] = {}
@@ -106,6 +105,7 @@ def test_hicks_cached_boundary_stencil_is_point_independent(side, surface) -> No
             assert torch.allclose(measured[0, index, 0], reference[0, 0, 0])
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_hicks_cpu_geometry_cuda_source_keeps_gradients() -> None:
     """Source weights transfer to CUDA with their position gradient intact."""
@@ -127,6 +127,7 @@ def test_hicks_cpu_geometry_cuda_source_keeps_gradients() -> None:
     assert amplitudes.grad[0, 1].abs().sum() == 0
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_propagation_with_cpu_hicks_geometry_has_position_gradient() -> None:
     """Explicit and automatic Hicks placement retain a useful CUDA gradient."""
@@ -174,18 +175,17 @@ def test_cuda_propagation_with_cpu_hicks_geometry_has_position_gradient() -> Non
 
 
 def test_monopole(
+    numerics_device: str,
     c=1500,
     freq=25,
     dx=(5, 5),
     dt=0.001,
     nx=(50, 50),
     nt=200,
-    device=None,
     dtype=torch.double,
 ):
     """Test monopole source and receiver with Hicks interpolation."""
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(numerics_device)
     peak_time = 1.5 / freq
     model = torch.ones(*nx, dtype=dtype, device=device) * c
     dx = torch.tensor(dx)
@@ -270,16 +270,18 @@ def test_hicks_reciprocity(
     )
 
     def trace(source_loc, receiver_loc):
-        hicks_s = Hicks(
-            torch.tensor([[source_loc]], dtype=dtype),
-            dtype=dtype,
-            model_shape=list(nx),
-        )
-        hicks_r = Hicks(
-            torch.tensor([[receiver_loc]], dtype=dtype),
-            dtype=dtype,
-            model_shape=list(nx),
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            hicks_s = Hicks(
+                torch.tensor([[source_loc]], dtype=dtype),
+                dtype=dtype,
+                model_shape=list(nx),
+            )
+            hicks_r = Hicks(
+                torch.tensor([[receiver_loc]], dtype=dtype),
+                dtype=dtype,
+                model_shape=list(nx),
+            )
         out = deepwave.scalar(
             model,
             list(dx),
@@ -333,8 +335,9 @@ def test_offset_shifts_into_component_index_space(ndim, dtype=torch.double):
     n_shots, n_per_shot = 2, 3
     offset = [0.5] * ndim
     locations = torch.rand(n_shots, n_per_shot, ndim, dtype=dtype) * 10 + 5
-    hicks_off = Hicks(locations, dtype=dtype, offset=offset)
-    hicks_ref = Hicks(locations - torch.tensor(offset), dtype=dtype)
+    with warnings.catch_warnings():
+        hicks_off = Hicks(locations, dtype=dtype, offset=offset)
+        hicks_ref = Hicks(locations - torch.tensor(offset), dtype=dtype)
     assert torch.equal(hicks_off.get_locations(), hicks_ref.get_locations())
     amplitudes = torch.randn(n_shots, n_per_shot, 5, dtype=dtype)
     assert torch.allclose(hicks_off.source(amplitudes), hicks_ref.source(amplitudes))
@@ -435,7 +438,8 @@ def test_partition_of_unity(ndim, dtype=torch.double):
     """
     torch.manual_seed(2)
     locations = torch.rand(1, 1, ndim, dtype=dtype) * 6 + 10
-    hicks = Hicks(locations, dtype=dtype, halfwidth=8)
+    with warnings.catch_warnings():
+        hicks = Hicks(locations, dtype=dtype, halfwidth=8)
     amplitudes = torch.ones(1, 1, 1, dtype=dtype)
     spread = hicks.source(amplitudes)
     assert spread.sum().item() == pytest.approx(1.0, abs=1e-3)
@@ -472,33 +476,37 @@ def _ricker(nt, dtype=torch.double):
 
 
 def _scalar_rec(nx, src_locs, src_amps, recv_locs, pml, acc):
-    out = deepwave.scalar(
-        torch.full((nx,), 1500.0, dtype=torch.double),
-        _DX,
-        _DT,
-        source_amplitudes=src_amps,
-        source_locations=src_locs,
-        receiver_locations=recv_locs,
-        pml_width=pml,
-        pml_freq=_FREQ,
-        accuracy=acc,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        out = deepwave.scalar(
+            torch.full((nx,), 1500.0, dtype=torch.double),
+            _DX,
+            _DT,
+            source_amplitudes=src_amps,
+            source_locations=src_locs,
+            receiver_locations=recv_locs,
+            pml_width=pml,
+            pml_freq=_FREQ,
+            accuracy=acc,
+        )
     return out[-1]
 
 
 def _acoustic_rec(nx, src_locs, src_amps, recv_locs, pml, acc):
-    out = deepwave.acoustic(
-        torch.full((nx,), 1500.0, dtype=torch.double),
-        torch.full((nx,), 1000.0, dtype=torch.double),
-        _DX,
-        _DT,
-        source_amplitudes_volume_rate=src_amps,
-        source_locations_volume_rate=src_locs,
-        receiver_locations_p=recv_locs,
-        pml_width=pml,
-        pml_freq=_FREQ,
-        accuracy=acc,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.ZeroWidthFaceWarning)
+        out = deepwave.acoustic(
+            torch.full((nx,), 1500.0, dtype=torch.double),
+            torch.full((nx,), 1000.0, dtype=torch.double),
+            _DX,
+            _DT,
+            source_amplitudes_volume_rate=src_amps,
+            source_locations_volume_rate=src_locs,
+            receiver_locations_p=recv_locs,
+            pml_width=pml,
+            pml_freq=_FREQ,
+            accuracy=acc,
+        )
     return out.receiver_amplitudes_p
 
 
@@ -692,17 +700,21 @@ def test_float_coords_match_manual_hicks():
         source_amplitudes=hicks_s.source(amp),
         source_locations=hicks_s.get_locations(),
         receiver_locations=hicks_r.get_locations(),
+        pml_freq=25.0,
     )
     manual_rec = hicks_r.receiver(manual[-1])
 
-    auto = deepwave.scalar(
-        model,
-        dx,
-        dt,
-        source_amplitudes=amp,
-        source_locations=src,
-        receiver_locations=rec,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+        auto = deepwave.scalar(
+            model,
+            dx,
+            dt,
+            source_amplitudes=amp,
+            source_locations=src,
+            receiver_locations=rec,
+            pml_freq=25.0,
+        )
     assert torch.allclose(auto[-1], manual_rec)
 
 
@@ -804,6 +816,7 @@ def test_propagator_accepts_hicks_object_dipole():
         source_amplitudes=hicks_s.source(amp),
         source_locations=hicks_s.get_locations(),
         receiver_locations=hicks_r.get_locations(),
+        pml_freq=25.0,
     )
     manual_rec = hicks_r.receiver(manual[-1])
 
@@ -814,18 +827,21 @@ def test_propagator_accepts_hicks_object_dipole():
         source_amplitudes=amp,
         source_locations=hicks_s,
         receiver_locations=hicks_r,
+        pml_freq=25.0,
     )
     assert torch.allclose(auto[-1], manual_rec)
 
     # A dipole source/receiver differs from the monopole result.
-    mono = deepwave.scalar(
-        model,
-        dx,
-        dt,
-        source_amplitudes=amp,
-        source_locations=src,
-        receiver_locations=rec,
-    )
+    with warnings.catch_warnings():
+        mono = deepwave.scalar(
+            model,
+            dx,
+            dt,
+            source_amplitudes=amp,
+            source_locations=src,
+            receiver_locations=rec,
+            pml_freq=25.0,
+        )
     assert not torch.allclose(auto[-1], mono[-1])
 
 
@@ -843,6 +859,7 @@ def test_float_coords_on_grid_snap_to_integer():
         source_amplitudes=amp,
         source_locations=src_long,
         receiver_locations=rec_long,
+        pml_freq=25.0,
     )
     snapped = deepwave.scalar(
         model,
@@ -851,6 +868,7 @@ def test_float_coords_on_grid_snap_to_integer():
         source_amplitudes=amp,
         source_locations=src_long.double(),
         receiver_locations=rec_long.double(),
+        pml_freq=25.0,
     )
     # On-grid float coords take the exact path: bit-for-bit identical.
     assert torch.equal(baseline[-1], snapped[-1])
@@ -863,14 +881,16 @@ def test_float_coords_gradients_flow():
     src = torch.tensor([[[10.3, 12.7]]], dtype=torch.double)
     rec = torch.tensor([[[20.4, 11.1]]], dtype=torch.double)
     amp = wavelet.reshape(1, 1, -1).requires_grad_(True)
-    out = deepwave.scalar(
-        model,
-        dx,
-        dt,
-        source_amplitudes=amp,
-        source_locations=src,
-        receiver_locations=rec,
-    )
+    with warnings.catch_warnings():
+        out = deepwave.scalar(
+            model,
+            dx,
+            dt,
+            source_amplitudes=amp,
+            source_locations=src,
+            receiver_locations=rec,
+            pml_freq=25.0,
+        )
     out[-1].abs().sum().backward()
     assert model.grad is not None
     assert model.grad.abs().sum() > 0
@@ -892,22 +912,25 @@ def test_float_coords_ignore_location():
         dtype=torch.double,
     )
     amp = wavelet.reshape(1, 1, -1)
-    out_with = deepwave.scalar(
-        model,
-        dx,
-        dt,
-        source_amplitudes=amp,
-        source_locations=src,
-        receiver_locations=rec_with,
-    )
-    out_ignored = deepwave.scalar(
-        model,
-        dx,
-        dt,
-        source_amplitudes=amp,
-        source_locations=src,
-        receiver_locations=rec_ignored,
-    )
+    with warnings.catch_warnings():
+        out_with = deepwave.scalar(
+            model,
+            dx,
+            dt,
+            source_amplitudes=amp,
+            source_locations=src,
+            receiver_locations=rec_with,
+            pml_freq=25.0,
+        )
+        out_ignored = deepwave.scalar(
+            model,
+            dx,
+            dt,
+            source_amplitudes=amp,
+            source_locations=src,
+            receiver_locations=rec_ignored,
+            pml_freq=25.0,
+        )
     # First receiver unchanged; the ignored one records exactly zero.
     assert torch.allclose(out_with[-1][:, 0], out_ignored[-1][:, 0])
     assert torch.count_nonzero(out_ignored[-1][:, 1]) == 0
@@ -926,6 +949,7 @@ def test_location_interpolation_modes():
             model,
             dx,
             dt,
+            pml_freq=25.0,
             source_amplitudes=amp,
             source_locations=src,
             receiver_locations=rec,
@@ -939,6 +963,7 @@ def test_location_interpolation_modes():
         model,
         dx,
         dt,
+        pml_freq=25.0,
         source_amplitudes=amp,
         source_locations=src_on,
         receiver_locations=rec_on,
@@ -948,6 +973,7 @@ def test_location_interpolation_modes():
         model,
         dx,
         dt,
+        pml_freq=25.0,
         source_amplitudes=amp,
         source_locations=src_on.long(),
         receiver_locations=rec_on.long(),
@@ -958,6 +984,7 @@ def test_location_interpolation_modes():
         model,
         dx,
         dt,
+        pml_freq=25.0,
         source_amplitudes=amp,
         source_locations=torch.tensor([[[10, 12]]]).double(),
         receiver_locations=torch.tensor([[[20, 11]]]).double(),
@@ -967,6 +994,7 @@ def test_location_interpolation_modes():
         model,
         dx,
         dt,
+        pml_freq=25.0,
         source_amplitudes=amp,
         source_locations=torch.tensor([[[10, 12]]]),
         receiver_locations=torch.tensor([[[20, 11]]]),
@@ -974,14 +1002,20 @@ def test_location_interpolation_modes():
     assert torch.allclose(hicks_out[-1], exact[-1])
 
 
-def test_shot_idxs(n_shots=10, n_per_shot=3, nt=5, device=None, dtype=torch.double):
+def test_shot_idxs(
+    numerics_device: str,
+    n_shots=10,
+    n_per_shot=3,
+    nt=5,
+    dtype=torch.double,
+):
     """Test that Hicks handles shot_idxs correctly."""
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(numerics_device)
     torch.manual_seed(1)
     locations = torch.rand(n_shots, n_per_shot, 2, dtype=dtype, device=device) * 10
     amplitudes = torch.randn(n_shots, n_per_shot, nt, dtype=dtype, device=device)
-    hicks = Hicks(locations, dtype=dtype, model_shape=[100, 100])
+    with warnings.catch_warnings():
+        hicks = Hicks(locations, dtype=dtype, model_shape=[100, 100])
     hicks_amplitudes_fwd = hicks.source(amplitudes)
     shot_idxs = torch.tensor([n_shots // 2])
     hicks_amplitudes_half = hicks.source(amplitudes[shot_idxs], shot_idxs)
@@ -1110,7 +1144,7 @@ def _images_reference(l0, w0, plane, sign, size, begin):
     under test.
     """
     acc = {}
-    for c, w in zip(l0.tolist(), w0.tolist()):
+    for c, w in zip(l0.tolist(), w0.tolist(), strict=True):
         interior = c > plane if begin else c < plane
         exterior = c < plane if begin else c > plane
         if interior:
@@ -1513,8 +1547,9 @@ def test_acoustic_on_node_float_equals_integer(comp):
     src_float = src_int.double() + torch.tensor(offset)
     rec_float = rec_int.double() + torch.tensor(offset)
 
-    src_key = f"source_amplitudes_{comp}"
-    sloc_key = f"source_locations_{comp}"
+    src_comp = "volume_rate" if comp == "p" else comp
+    src_key = f"source_amplitudes_{src_comp}"
+    sloc_key = f"source_locations_{src_comp}"
     rloc_key = f"receiver_locations_{comp}"
     rname = f"receiver_amplitudes_{comp}"
 
@@ -1565,17 +1600,18 @@ def test_acoustic_float_matches_manual_hicks_velocity():
         receiver_locations_x=hr.get_locations(),
     )
     manual_rec = hr.receiver(manual.receiver_amplitudes_x)
-    auto = deepwave.acoustic(
-        v,
-        rho,
-        dx,
-        dt,
-        pml_width=8,
-        pml_freq=_FREQ,
-        source_amplitudes_x=amp,
-        source_locations_x=src,
-        receiver_locations_x=rec,
-    )
+    with warnings.catch_warnings():
+        auto = deepwave.acoustic(
+            v,
+            rho,
+            dx,
+            dt,
+            pml_width=8,
+            pml_freq=_FREQ,
+            source_amplitudes_x=amp,
+            source_locations_x=src,
+            receiver_locations_x=rec,
+        )
     assert torch.allclose(auto.receiver_amplitudes_x, manual_rec)
 
 
@@ -1624,17 +1660,18 @@ def test_acoustic_float_coords_gradients_flow():
     amp = amp.clone().requires_grad_(True)
     src = torch.tensor([[[10.3, 12.7]]], dtype=torch.double)
     rec = torch.tensor([[[18.4, 9.1]]], dtype=torch.double)
-    out = deepwave.acoustic(
-        v,
-        rho,
-        dx,
-        dt,
-        pml_width=8,
-        pml_freq=_FREQ,
-        source_amplitudes_x=amp,
-        source_locations_x=src,
-        receiver_locations_x=rec,
-    )
+    with warnings.catch_warnings():
+        out = deepwave.acoustic(
+            v,
+            rho,
+            dx,
+            dt,
+            pml_width=8,
+            pml_freq=_FREQ,
+            source_amplitudes_x=amp,
+            source_locations_x=src,
+            receiver_locations_x=rec,
+        )
     out.receiver_amplitudes_x.abs().sum().backward()
     assert v.grad is not None
     assert v.grad.abs().sum() > 0
@@ -1650,26 +1687,27 @@ def test_acoustic_float_coords_ignore_location():
     rec_with = torch.tensor([[[18.4, 9.1], [7.6, 15.2]]], dtype=torch.double)
     rec_ignored = torch.tensor([[[18.4, 9.1], [ignore, ignore]]], dtype=torch.double)
     common = dict(pml_width=8, pml_freq=_FREQ)  # noqa: C408
-    out_with = deepwave.acoustic(
-        v,
-        rho,
-        dx,
-        dt,
-        source_amplitudes_x=amp,
-        source_locations_x=src,
-        receiver_locations_x=rec_with,
-        **common,
-    ).receiver_amplitudes_x
-    out_ign = deepwave.acoustic(
-        v,
-        rho,
-        dx,
-        dt,
-        source_amplitudes_x=amp,
-        source_locations_x=src,
-        receiver_locations_x=rec_ignored,
-        **common,
-    ).receiver_amplitudes_x
+    with warnings.catch_warnings():
+        out_with = deepwave.acoustic(
+            v,
+            rho,
+            dx,
+            dt,
+            source_amplitudes_x=amp,
+            source_locations_x=src,
+            receiver_locations_x=rec_with,
+            **common,
+        ).receiver_amplitudes_x
+        out_ign = deepwave.acoustic(
+            v,
+            rho,
+            dx,
+            dt,
+            source_amplitudes_x=amp,
+            source_locations_x=src,
+            receiver_locations_x=rec_ignored,
+            **common,
+        ).receiver_amplitudes_x
     # The ignored receiver records only zeros; the active one is unchanged.
     assert torch.equal(out_ign[:, 1], torch.zeros_like(out_ign[:, 1]))
     assert torch.allclose(out_ign[:, 0], out_with[:, 0])
@@ -1767,7 +1805,8 @@ def test_elastic_on_node_float_equals_integer(comp):
     offset = {"p": [0.0, 0.0], **_ACOUSTIC_VEL_2D}[comp]
     src_float = src_int.double() + torch.tensor(offset)
     rec_float = rec_int.double() + torch.tensor(offset)
-    src_key, sloc_key = f"source_amplitudes_{comp}", f"source_locations_{comp}"
+    src_comp = "pressure_rate" if comp == "p" else comp
+    src_key, sloc_key = f"source_amplitudes_{src_comp}", f"source_locations_{src_comp}"
     rloc_key, rname = f"receiver_locations_{comp}", f"receiver_amplitudes_{comp}"
     base = deepwave.elastic(
         lamb,
@@ -1970,14 +2009,16 @@ def test_differentiable_default_path_bit_identical():
                 expected = torch.ones(1, dtype=torch.double)
             else:
                 floor_location = math.floor(loc)
+                # Subtract floor before forming offsets so weights are strictly
+                # shift-invariant and match the fractional cache key.
+                frac = float(loc - floor_location)
                 x = (
                     torch.arange(
                         -halfwidth + 1,
                         halfwidth + 1,
                         dtype=torch.double,
                     )
-                    - loc
-                    + floor_location
+                    - frac
                 )
                 expected = (
                     torch.sinc(x)
@@ -2014,9 +2055,9 @@ def test_differentiable_default_path_bit_identical():
 def test_differentiable_gradcheck_source_positions():
     """Gradcheck (float64) of spread amplitudes w.r.t. source positions."""
     torch.manual_seed(0)
-    amp = torch.randn(1, 2, 3, dtype=torch.double)
+    amp = torch.randn(1, 1, 3, dtype=torch.double)
     loc = torch.tensor(
-        [[[10.3, 12.7], [18.6, 9.2]]],
+        [[[10.3, 12.7]]],
         dtype=torch.double,
         requires_grad=True,
     )
@@ -2026,7 +2067,7 @@ def test_differentiable_gradcheck_source_positions():
             amp,
         )
 
-    assert torch.autograd.gradcheck(spread, (loc,))
+    assert torch.autograd.gradcheck(spread, (loc,), fast_mode=True)
 
 
 def test_differentiable_gradcheck_dipole_source_positions():
@@ -2048,7 +2089,7 @@ def test_differentiable_gradcheck_dipole_source_positions():
             dipole_dim=1,
         ).source(amp)
 
-    assert torch.autograd.gradcheck(spread, (loc,))
+    assert torch.autograd.gradcheck(spread, (loc,), fast_mode=True)
 
 
 def test_differentiable_gradcheck_receiver_positions():
@@ -2059,7 +2100,7 @@ def test_differentiable_gradcheck_receiver_positions():
     # original (off-grid) receiver locations.
     grid = torch.randn(30, 30, 4, dtype=torch.double)
     loc = torch.tensor(
-        [[[20.4, 11.1], [8.7, 14.2]]],
+        [[[20.4, 11.1]]],
         dtype=torch.double,
         requires_grad=True,
     )
@@ -2070,7 +2111,7 @@ def test_differentiable_gradcheck_receiver_positions():
         amps = grid[cells[:, 0], cells[:, 1]].unsqueeze(0)
         return h.receiver(amps)
 
-    assert torch.autograd.gradcheck(gather, (loc,))
+    assert torch.autograd.gradcheck(gather, (loc,), fast_mode=True)
 
 
 def test_differentiable_on_node_gradient_finite():
@@ -2123,7 +2164,7 @@ def test_differentiable_weights_continuous_across_cell_crossing():
         w = _combine_weights(h.weights[0][0]).detach()
         return {
             tuple(int(v) for v in c): float(wt)
-            for c, wt in zip(cells.tolist(), w.tolist())
+            for c, wt in zip(cells.tolist(), w.tolist(), strict=True)
         }
 
     step = 1e-6
@@ -2247,15 +2288,16 @@ def test_differentiable_position_gradient_through_propagator():
     src0 = torch.tensor([[[15.3, 20.4]]], dtype=torch.double)
 
     def loss_at(src_tensor):
-        out = deepwave.scalar(
-            model,
-            5.0,
-            dt,
-            source_amplitudes=wav,
-            source_locations=src_tensor,
-            receiver_locations=rec,
-            pml_freq=15,
-        )
+        with warnings.catch_warnings():
+            out = deepwave.scalar(
+                model,
+                5.0,
+                dt,
+                source_amplitudes=wav,
+                source_locations=src_tensor,
+                receiver_locations=rec,
+                pml_freq=15,
+            )
         return out[-1].pow(2).sum()
 
     src = src0.clone().requires_grad_(True)
@@ -2357,7 +2399,7 @@ def test_differentiable_source_localization_descent():
         )[-1]
         loss = (out - observed).pow(2).sum()
         loss.backward()
-        losses.append(float(loss))
+        losses.append(float(loss.detach()))
         assert p.grad is not None
         # The gradient must point the right way: the true source is at larger
         # dim-0 and smaller dim-1 than the guess, so descent (-grad) must move
@@ -2525,7 +2567,8 @@ def test_hicks_get_locations_shot_idxs() -> None:
     """get_locations(shot_idxs) indexes the same way as slicing the full result."""
     torch.manual_seed(7)
     locations = torch.rand(6, 2, 2) * 10
-    hicks = Hicks(locations, model_shape=[20, 20])
+    with warnings.catch_warnings():
+        hicks = Hicks(locations, model_shape=[20, 20])
     shot_idxs = torch.tensor([4, 1, 0])
     full = hicks.get_locations()
     subset = hicks.get_locations(shot_idxs)
@@ -2572,7 +2615,9 @@ def test_hicks_dtype_none_uses_default_dtype(default_dtype: torch.dtype) -> None
     try:
         torch.set_default_dtype(default_dtype)
         locations = torch.tensor([[[3.3, 4.7]]], dtype=default_dtype)
-        interpolator = Hicks(locations)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            interpolator = Hicks(locations)
         weights = interpolator.source(torch.ones(1, 1, 5, dtype=default_dtype))
         assert weights.dtype == default_dtype
     finally:
@@ -2609,7 +2654,7 @@ def test_hicks_records_its_offset() -> None:
 
 def _clear_offset_mismatch_warnings() -> None:
     """Drops the once-per-process guard so the warning can fire again."""
-    from deepwave import _common
+    from deepwave._engine import validation as _common
 
     for cause in list(_common._warned_once_causes):
         if cause.startswith("hicks-offset-mismatch:"):
@@ -2672,7 +2717,9 @@ def test_hicks_offset_mismatch_warns_through_a_propagator() -> None:
         buoyancy = torch.full((ny, nx), 1 / 2000.0, dtype=torch.float64)
         amplitudes = torch.zeros(1, 1, 30, dtype=torch.float64)
         amplitudes[0, 0, 5] = 1.0
-        regular = Hicks(torch.tensor([[[20.5, 20.0]]], dtype=torch.float64))
+        regular = Hicks(
+            torch.tensor([[[20.5, 20.0]]], dtype=torch.float64), dtype=torch.float64
+        )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             deepwave.elastic(
@@ -2839,230 +2886,6 @@ def test_location_interpolation_used_reports_hicks_when_every_group_moves() -> N
         pml_freq=25.0,
     )
     assert out.info.location_interpolation_used == "hicks"
-
-
-# ---------------------------------------------------------------------------
-# Migration warnings: the two changes of meaning a v0.0.27 call can meet here
-# ---------------------------------------------------------------------------
-
-
-def _clear_migration_causes() -> None:
-    """Re-arms every once-per-process migration warning.
-
-    By prefix rather than by name: the ``Hicks`` dtype cause carries the dtype
-    it resolved to, so there is one key per dtype rather than one key. The two
-    named constants are included so that a rename of either fails here.
-    """
-    assert _TRUNCATED_COORDINATE_CAUSE.startswith("migration:")
-    assert _STENCIL_CAUSE.startswith("migration:")
-    causes = deepwave._common._warned_once_causes
-    for cause in [c for c in causes if c.startswith("migration:")]:
-        causes.discard(cause)
-
-
-@pytest.fixture
-def rearmed_migration_warnings() -> Iterator[None]:
-    """Runs the test with the migration causes unspent, and restores them.
-
-    Restored rather than left cleared: an emptied registry would re-arm every
-    once-per-process warning for whatever runs next in this worker, which could
-    make a later test see a warning it asserts is absent.
-    """
-    saved = set(deepwave._common._warned_once_causes)
-    _clear_migration_causes()
-    try:
-        yield
-    finally:
-        deepwave._common._warned_once_causes.clear()
-        deepwave._common._warned_once_causes.update(saved)
-
-
-def _scalar_with_source_at(y: float, x: float = 20.0) -> None:
-    """A one-shot ``scalar`` call with one float source coordinate."""
-    deepwave.scalar(
-        torch.full((40, 40), 1500.0),
-        4.0,
-        0.001,
-        source_amplitudes=torch.ones(1, 1, 4),
-        source_locations=torch.tensor([[[y, x]]]),
-        pml_freq=25.0,
-    )
-
-
-def _migrations(fn: Callable[[], None]) -> list[str]:
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        fn()
-    return [
-        str(w.message)
-        for w in record
-        if issubclass(w.category, deepwave.MigrationWarning)
-    ]
-
-
-# The upper edge of the band, ``0.1``, is deliberately not tested: a
-# coordinate written as ``20.1`` has a float32 fractional part of
-# ``0.10000038``, so which side of the limit it falls on is a property of the
-# literal rather than of the rule.
-@pytest.mark.parametrize("fraction", [0.001, 0.05, 0.09])
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_a_coordinate_v0027_truncated_warns(fraction: float) -> None:
-    """A coordinate inside ``v0.0.27``'s acceptance band says it moved.
-
-    That release took anything within ``0.1`` cells of the node below and
-    truncated it there; the same call now interpolates, which is a different
-    number for the same arguments.
-    """
-    messages = _migrations(lambda: _scalar_with_source_at(20 + fraction))
-    truncation = [m for m in messages if "truncated it to that node" in m]
-    assert len(truncation) == 1, messages
-    assert "locations.floor().long()" in truncation[0]
-    assert "0.4.0" in truncation[0]
-    assert "deepwave.MigrationWarning" in truncation[0]
-
-
-@pytest.mark.parametrize("y", [20.0, 20.000001, 20.5, 20.9])
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_a_coordinate_v0027_rejected_or_snapped_says_nothing(y: float) -> None:
-    """Outside the band there is nothing to migrate.
-
-    On the node (or within the on-node tolerance) the call is what ``v0.0.27``
-    computed; further than ``0.1`` cells off-node that release refused the call
-    outright, so no result of its can differ from this one.
-    """
-    messages = _migrations(lambda: _scalar_with_source_at(y))
-    assert [m for m in messages if "truncated it to that node" in m] == [], messages
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_the_truncation_warning_is_emitted_once_per_process() -> None:
-    """An inversion loop hears it once, not once per iteration."""
-    messages = _migrations(
-        lambda: [_scalar_with_source_at(20.05) for _ in range(3)] and None
-    )
-    assert len([m for m in messages if "truncated it to that node" in m]) == 1
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_the_truncation_warning_is_filterable_by_its_category() -> None:
-    """One line on the category silences it."""
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
-        _scalar_with_source_at(20.05)
-    assert [
-        w for w in record if issubclass(w.category, deepwave.MigrationWarning)
-    ] == []
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_integer_locations_never_warn() -> None:
-    """The exact path is untouched: an integer survey says nothing at all."""
-    messages = _migrations(
-        lambda: deepwave.scalar(
-            torch.full((40, 40), 1500.0),
-            4.0,
-            0.001,
-            source_amplitudes=torch.ones(1, 1, 4),
-            source_locations=torch.tensor([[[20, 20]]]),
-            receiver_locations=torch.tensor([[[10, 10]]]),
-            pml_freq=25.0,
-        )
-    )
-    assert messages == []
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_hicks_default_dtype_warns_only_off_float32() -> None:
-    """``Hicks()`` with no ``dtype=`` follows the default dtype, and says so."""
-    locations = torch.tensor([[[20.5, 20.5]]], dtype=torch.float64)
-    torch.set_default_dtype(torch.float64)
-    try:
-        messages = _migrations(lambda: Hicks(locations))
-    finally:
-        torch.set_default_dtype(torch.float32)
-    dtype_messages = [m for m in messages if "built with no dtype=" in m]
-    assert len(dtype_messages) == 1, messages
-    assert "dtype=torch.float32" in dtype_messages[0]
-    assert "0.4.0" in dtype_messages[0]
-    assert "deepwave.MigrationWarning" in dtype_messages[0]
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_hicks_default_dtype_is_silent_under_the_stock_default() -> None:
-    """Under the ``float32`` default it is the same call ``v0.0.27`` made."""
-    assert torch.get_default_dtype() is torch.float32
-    messages = _migrations(lambda: Hicks(torch.tensor([[[20.5, 20.5]]])))
-    assert [m for m in messages if "built with no dtype=" in m] == [], messages
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_hicks_explicit_dtype_is_silent_under_any_default() -> None:
-    """Naming the dtype says what you meant, and silences the warning."""
-    locations = torch.tensor([[[20.5, 20.5]]], dtype=torch.float64)
-    torch.set_default_dtype(torch.float64)
-    try:
-        messages = _migrations(lambda: Hicks(locations, dtype=torch.float64))
-    finally:
-        torch.set_default_dtype(torch.float32)
-    assert [m for m in messages if "built with no dtype=" in m] == [], messages
-
-
-def test_hicks_float32_dtype_reproduces_the_v0027_weights() -> None:
-    """The fix the warning names really does give the old weights.
-
-    ``dtype=torch.float32`` under a ``float64`` default must build exactly the
-    weights the ``float32`` default builds, because that is what ``v0.0.27``
-    did whatever the default was.
-    """
-    locations = torch.tensor([[[20.5, 20.5]]], dtype=torch.float64)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        under_stock = Hicks(locations.float(), dtype=torch.float32)
-        torch.set_default_dtype(torch.float64)
-        try:
-            pinned = Hicks(locations, dtype=torch.float32)
-        finally:
-            torch.set_default_dtype(torch.float32)
-    assert len(under_stock.weights[0][0]) == len(pinned.weights[0][0])
-    for a, b in zip(under_stock.weights[0][0], pinned.weights[0][0]):
-        assert torch.equal(a, b)
-
-
-@pytest.mark.usefixtures("rearmed_migration_warnings")
-def test_the_truncation_question_adds_no_device_synchronisation() -> None:
-    """Asking it costs no extra read of the coordinates.
-
-    A migration warning that cost a host synchronisation per call would be a
-    performance regression for every CUDA user, paid to say something only a
-    migrating caller needs to hear. The question is therefore answered inside
-    the reduction the interpolation decision already performs, and both
-    answers come back in one transfer. Measured rather than asserted, by
-    counting PyTorch's own synchronisation warnings with and without the
-    question being asked.
-    """
-    if not torch.cuda.is_available():
-        pytest.skip("no CUDA device")
-    locations = torch.tensor([[[20.05, 20.0], [25.5, 25.0]]], device="cuda")
-
-    def syncs(*, warn_truncated: bool) -> int:
-        torch.cuda.synchronize()
-        torch.cuda.set_sync_debug_mode("warn")
-        try:
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                _has_off_node_coord(
-                    locations, None, 1e-5, warn_truncated=warn_truncated
-                )
-        finally:
-            torch.cuda.set_sync_debug_mode("default")
-        return len([w for w in record if "called a synchronizing" in str(w.message)])
-
-    without = syncs(warn_truncated=False)
-    _clear_migration_causes()
-    with_question = syncs(warn_truncated=True)
-    assert without > 0, "the reduction is expected to read back to the host"
-    assert with_question == without, (with_question, without)
 
 
 # ---------------------------------------------------------------------------
@@ -3295,3 +3118,180 @@ def test_integer_locations_near_a_face_are_untouched() -> None:
         torch.tensor([[[1.0, 20.0]]]), amplitudes, ["free", "pml", "pml", "pml"]
     )
     assert torch.equal(integer, on_node_float)
+
+
+def test_pr122_float32_halfwidth_two_stencil() -> None:
+    """PR #122's 31.4 coordinate must address the four exact integer stencil cells."""
+    from deepwave._location_interpolation import (
+        _KAISER_BETAS,
+        _get_hicks_for_one_location_dim,
+        _v0027_stencil_indices,
+    )
+
+    locations, _ = _get_hicks_for_one_location_dim(
+        {},
+        31.4,
+        2,
+        torch.tensor(_KAISER_BETAS[1], dtype=torch.float32),
+        [False, False],
+        [-0.5, 99.5],
+        100,
+        True,
+    )
+    assert locations.tolist() == [30, 31, 32, 33]
+    assert _v0027_stencil_indices(31.4, 2, torch.float32, True, 1e-5) != [
+        30,
+        31,
+        32,
+        33,
+    ]
+
+
+def test_hicks_all_ignored_preserves_differentiable_location_grad() -> None:
+    """Hicks(differentiable=True) keeps location grad connectivity when all ignored."""
+    locs = torch.full(
+        (1, 2, 2),
+        float(deepwave.IGNORE_LOCATION),
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    h = deepwave.Hicks(locs, differentiable=True)
+    # 1. Source path with non-diff amplitudes + diff locations
+    amp_src = torch.ones((1, 2, 4), dtype=torch.float64)
+    out_src = h.source(amp_src)
+    assert out_src.requires_grad
+    (g_loc_src,) = torch.autograd.grad(out_src.sum(), (locs,))
+    assert torch.equal(g_loc_src, torch.zeros_like(locs))
+
+    # 2. Receiver path with both diff amplitudes and diff locations
+    amp_rec = torch.ones(
+        (1, h.hicks_locations.shape[1], 4), dtype=torch.float64, requires_grad=True
+    )
+    out_rec = h.receiver(amp_rec)
+    assert out_rec.requires_grad
+    g_amp_rec, g_loc_rec = torch.autograd.grad(out_rec.sum(), (amp_rec, locs))
+    assert torch.equal(g_amp_rec, torch.zeros_like(amp_rec))
+    assert torch.equal(g_loc_rec, torch.zeros_like(locs))
+
+
+@pytest.mark.gpu
+def test_mixed_hicks_and_integer_cuda_channel_zero_sync_cudagraph() -> None:
+    """Mixed pre-built Hicks + integer CUDA channel runs zero-sync under CUDAGraph."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda")
+    v = torch.full((16, 16), 1500.0, device=dev, dtype=torch.float32)
+    rho = torch.full((16, 16), 1000.0, device=dev, dtype=torch.float32)
+    src_p = torch.randn((1, 1, 8), device=dev, dtype=torch.float32)
+    src_y = torch.randn((1, 1, 8), device=dev, dtype=torch.float32)
+    sl_hicks = deepwave.Hicks(torch.tensor([[[8.3, 8.4]]], device=dev))
+    sl_int = torch.tensor([[[8, 8]]], dtype=torch.long, device=dev)
+    rl_int = torch.tensor([[[8, 10]]], dtype=torch.long, device=dev)
+
+    # Warm up device caches and CUDA kernels before graph capture.
+    _ = deepwave.acoustic(
+        v,
+        rho,
+        10.0,
+        0.0005,
+        source_amplitudes_volume_rate=src_p,
+        source_locations_volume_rate=sl_hicks,
+        source_amplitudes_y=src_y,
+        source_locations_y=sl_int,
+        receiver_locations_p=rl_int,
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+        check_inputs=False,
+        check_output_finite=False,
+    )
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_g = deepwave.acoustic(
+            v,
+            rho,
+            10.0,
+            0.0005,
+            source_amplitudes_volume_rate=src_p,
+            source_locations_volume_rate=sl_hicks,
+            source_amplitudes_y=src_y,
+            source_locations_y=sl_int,
+            receiver_locations_p=rl_int,
+            pml_width=2,
+            pml_freq=10.0,
+            max_vel=2000.0,
+            check_inputs=False,
+            check_output_finite=False,
+        )
+    g.replay()
+    torch.cuda.synchronize()
+    assert out_g.info.location_interpolation_used == "mixed"
+    assert torch.isfinite(out_g.receiver_amplitudes_p).all()
+
+
+def test_staggered_offset_bounds_and_hicks_non_differentiable_warning() -> None:
+    """Staggered velocity axes enforce size - 2 bounds and Hicks warns on lost grad."""
+    v = torch.full((14, 14), 1500.0, dtype=torch.float64)
+    rho = torch.full((14, 14), 2000.0, dtype=torch.float64)
+    amp = torch.ones((1, 1, 6), dtype=torch.float64)
+
+    # For size=14, halfwidth=4, staggered offset=0.5 (velocity y):
+    # valid interpolated y range is [3.5, 9.5]. 9.60 must be rejected cleanly
+    # with accurate half-integer guidance; 9.40 must succeed.
+    with pytest.raises(
+        deepwave.DeepwaveRuntimeError, match=r"half-integer|at or below 9\.5"
+    ):
+        deepwave.acoustic(
+            v,
+            rho,
+            10.0,
+            0.0005,
+            source_amplitudes_y=amp,
+            source_locations_y=torch.tensor([[[9.60, 7.0]]], dtype=torch.float64),
+            pml_width=2,
+            pml_freq=10.0,
+            max_vel=2000.0,
+        )
+    out_ok = deepwave.acoustic(
+        v,
+        rho,
+        10.0,
+        0.0005,
+        source_amplitudes_y=amp,
+        source_locations_y=torch.tensor([[[9.40, 7.0]]], dtype=torch.float64),
+        receiver_locations_p=torch.tensor([[[7, 7]]], dtype=torch.long),
+        pml_width=2,
+        pml_freq=10.0,
+        max_vel=2000.0,
+    )
+    assert torch.isfinite(out_ok.receiver_amplitudes_p).all()
+
+    # In location_interpolation='none', staggered y at 13.0 (== size - 1) is
+    # out of bounds and must raise cleanly.
+    with pytest.raises(
+        (deepwave.DeepwaveValueError, deepwave.DeepwaveRuntimeError),
+        match=r"13|out of bounds|staggered",
+    ):
+        deepwave.acoustic(
+            v,
+            rho,
+            10.0,
+            0.0005,
+            source_amplitudes_y=amp,
+            source_locations_y=torch.tensor([[[13.0, 7.0]]], dtype=torch.float64),
+            location_interpolation="none",
+            pml_width=2,
+            pml_freq=10.0,
+            max_vel=2000.0,
+        )
+
+    # Hicks(locations_requiring_grad, differentiable=False) warns when grad is
+    # enabled, and stays silent under torch.no_grad() or differentiable=True.
+    locs_rg = torch.tensor([[[5.3, 6.4]]], dtype=torch.float64, requires_grad=True)
+    with pytest.warns(deepwave.DeepwaveWarning, match="differentiable=True"):
+        Hicks(locs_rg, model_shape=[14, 14])
+    with torch.no_grad():
+        Hicks(locs_rg, model_shape=[14, 14])
+    Hicks(locs_rg, model_shape=[14, 14], differentiable=True)

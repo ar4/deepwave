@@ -8,6 +8,114 @@ locations, wavelets, transducer arrays, misfit functions,
 wavefield-space tools, and the parameter converters. :doc:`usage`
 explains when to reach for each of them.
 
+Import-path directory
+---------------------
+
+Not every utility lives at the ``deepwave`` package root; wavelets,
+discretisation helpers, anisotropy/attenuation converters, misfit functions,
+checkpointing drivers, and wavefield tools live in their own submodules.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 44 30
+
+   * - Module / namespace
+     - Public symbols
+     - Purpose
+   * - ``deepwave`` (package root)
+     - :func:`~deepwave.plan`, :class:`~deepwave.Plan`,
+       :func:`~deepwave.estimate_memory`, :class:`~deepwave.MemoryEstimate`,
+       :func:`~deepwave.survey`, :class:`~deepwave.Storage`,
+       :class:`~deepwave.Hicks`, :func:`~deepwave.to_cells`,
+       :func:`~deepwave.boundaries`, :func:`~deepwave.suggest_discretisation`,
+       :class:`~deepwave.Discretisation`, :data:`~deepwave.DEFAULT_COURANT_NUMBER`,
+       :func:`~deepwave.check_finite`, :data:`~deepwave.IGNORE_LOCATION`,
+       :data:`~deepwave.ON_NODE_TOLERANCE`, :func:`~deepwave.spec`,
+       :class:`~deepwave.PropagatorSpec`, :func:`~deepwave.wavefield_names`,
+       :func:`~deepwave.receiver_names`,
+       :func:`~deepwave.vpvsrho_to_lambmubuoyancy`,
+       :func:`~deepwave.lambmubuoyancy_to_vpvsrho`,
+       :class:`~deepwave.PropagatorOutput`, :class:`~deepwave.AuxiliaryState`,
+       :class:`~deepwave.RunInfo`, :class:`~deepwave.CallbackState`,
+       :class:`~deepwave.Callback`
+     - Planning, memory sizing, multi-GPU shot batching, storage, off-grid
+       interpolation, isotropic parameter conversion, introspection, output
+       and callback types
+   * - :mod:`deepwave.anisotropy`
+     - :func:`~deepwave.anisotropy.thomsen_to_cij`,
+       :func:`~deepwave.anisotropy.cij_to_thomsen`,
+       :func:`~deepwave.anisotropy.alkhalifah_to_thomsen`,
+       :func:`~deepwave.anisotropy.thomsen_to_alkhalifah`,
+       :func:`~deepwave.anisotropy.isotropic_source_taper`,
+       :func:`~deepwave.anisotropy.elliptical_source_taper`
+       (and deprecated :func:`~deepwave.anisotropy.source_taper`)
+     - Exact VTI parameter conversions and near-source tapers
+   * - :mod:`deepwave.attenuation`
+     - :func:`~deepwave.attenuation.response`,
+       :func:`~deepwave.attenuation.qpqs_to_qkqs`,
+       :func:`~deepwave.attenuation.qkqs_to_qpqs`
+     - GSLS complex modulus response and :math:`(Q_P, Q_S) \leftrightarrow (Q_K, Q_S)` conversion
+   * - :mod:`deepwave.checkpointing`
+     - :func:`~deepwave.checkpointing.revolve`,
+       :func:`~deepwave.checkpointing.run_segments`,
+       :func:`~deepwave.checkpointing.snapshots`,
+       :class:`~deepwave.checkpointing.SnapshotResult`
+     - Binomial checkpointing, custom segmentation, differentiable snapshots
+   * - :mod:`deepwave.das`
+     - See :doc:`das`
+     - Fibre-optic DAS gauge endpoints, strain rate, helical cable response
+   * - ``deepwave.diagnostics``
+     - :func:`~deepwave.diagnostics.report`, :class:`~deepwave.diagnostics.Report`
+     - Build, CPU SIMD, and CUDA runtime environment report
+   * - ``deepwave.discretisation``
+     - :func:`~deepwave.discretisation.cfl_condition`,
+       :func:`~deepwave.discretisation.cfl_condition_n`,
+       :func:`~deepwave.discretisation.critical_courant_number`,
+       :func:`~deepwave.discretisation.upsample`,
+       :func:`~deepwave.discretisation.downsample`,
+       :func:`~deepwave.discretisation.cosine_taper_end`
+       (plus :func:`~deepwave.suggest_discretisation`,
+       :class:`~deepwave.Discretisation`, :data:`~deepwave.DEFAULT_COURANT_NUMBER`)
+     - CFL time-step checks, critical Courant numbers, Fourier resampling
+   * - :mod:`deepwave.misfits`
+     - :func:`~deepwave.misfits.l2`, :func:`~deepwave.misfits.envelope`,
+       :func:`~deepwave.misfits.normalised_cross_correlation`
+     - Differentiable FWI data-misfit losses
+   * - :mod:`deepwave.ops`
+     - See :doc:`ops`
+     - Composable C-PML stencils, boundary fills, scatter/gather, custom Revolve
+   * - :mod:`deepwave.time_dispersion`
+     - See :doc:`time_dispersion`
+     - Koene–Robertsson leapfrog time-dispersion source/receiver corrections
+   * - :mod:`deepwave.transducers`
+     - :func:`~deepwave.transducers.line_element`,
+       :func:`~deepwave.transducers.arc_element`,
+       :func:`~deepwave.transducers.disc_element`,
+       :func:`~deepwave.transducers.bowl_element`,
+       :func:`~deepwave.transducers.window_weights`,
+       :func:`~deepwave.transducers.delays_to_focus`,
+       :func:`~deepwave.transducers.apply_delays`,
+       :func:`~deepwave.transducers.element_source`,
+       :func:`~deepwave.transducers.element_receiver_trace`
+     - Extended ultrasound/NDT transducer arrays and focusing delay laws
+   * - :mod:`deepwave.wavefields`
+     - :func:`~deepwave.wavefields.source_field_to_sources`,
+       :func:`~deepwave.wavefields.merge_point_sources`,
+       :class:`~deepwave.wavefields.RunningDFT`,
+       :func:`~deepwave.wavefields.measure`,
+       :class:`~deepwave.wavefields.MeasureResult`,
+       :func:`~deepwave.wavefields.boundary_surface_locations`,
+       :func:`~deepwave.wavefields.record_boundary`,
+       :class:`~deepwave.wavefields.BoundaryRecording`,
+       :func:`~deepwave.wavefields.reinject_boundary`
+     - Volumetric sources, streaming running DFT, boundary record/replay (see :doc:`wavefields`)
+   * - :mod:`deepwave.wavelets`
+     - :func:`~deepwave.wavelets.ricker`,
+       :func:`~deepwave.wavelets.tone_burst`,
+       :func:`~deepwave.wavelets.gaussian_pulse`,
+       :func:`~deepwave.wavelets.ormsby`
+     - Source wavelets (created on CPU; call ``.to(device)`` for GPU)
+
 .. contents:: :local:
 
 Anisotropy parameter converters
@@ -63,11 +171,17 @@ expect, rather than the infinity a plain ``1 / rho`` would give.
      - ``vp``, ``epsilon``, ``delta``
      - ``vnmo``, ``eta`` -- the inverse, for comparing with or initialising
        from a conventional NMO-velocity model
-   * - :func:`deepwave.anisotropy.source_taper`
+   * - :func:`deepwave.anisotropy.isotropic_source_taper`
      - ``c11``, ``c13``, ``c33``, ``source_locations``, ``radius``
-     - a modified ``c13`` -- not a parameterisation change, but the
-       near-source ellipticity taper that suppresses ``acoustic_vti``'s
-       pseudo-shear artefact
+     - modified ``(c11, c13, c33)`` -- near-source isotropy taper
+       (:math:`c_{11}, c_{13} \to c_{33}`) that suppresses ``acoustic_vti``'s
+       pseudo-shear artefact for standard ``pressure_rate`` sources
+   * - :func:`deepwave.anisotropy.elliptical_source_taper`
+     - ``c11``, ``c13``, ``c33``, ``source_locations``, ``radius``
+     - a modified ``c13`` -- near-source ellipticity taper
+       (:math:`c_{13} \to \sqrt{c_{11} c_{33}}`); pair with eigenvector stress
+       injection ``[1, sqrt(c11 / c33)]`` rather than equal ``pressure_rate``
+       (deprecated alias: :func:`~deepwave.anisotropy.source_taper`)
 
 The isotropic pair :func:`deepwave.vpvsrho_to_lambmubuoyancy` /
 :func:`deepwave.lambmubuoyancy_to_vpvsrho` stays at the package root: it is
@@ -81,6 +195,10 @@ not anisotropic, and it shipped at that spelling.
 
 .. autofunction:: deepwave.anisotropy.thomsen_to_alkhalifah
 
+.. autofunction:: deepwave.anisotropy.isotropic_source_taper
+
+.. autofunction:: deepwave.anisotropy.elliptical_source_taper
+
 .. autofunction:: deepwave.anisotropy.source_taper
 
 PropagatorOutput, AuxiliaryState and RunInfo
@@ -88,6 +206,7 @@ PropagatorOutput, AuxiliaryState and RunInfo
 
 .. autoclass:: deepwave.PropagatorOutput
     :members:
+    :inherited-members: tuple
 
 .. autoclass:: deepwave.AuxiliaryState
     :members:
@@ -119,10 +238,23 @@ Attenuation response
 
 .. autofunction:: deepwave.attenuation.response
 
+.. autofunction:: deepwave.attenuation.qpqs_to_qkqs
+
+.. autofunction:: deepwave.attenuation.qkqs_to_qpqs
+
+Composable operators (``deepwave.ops``)
+---------------------------------------
+
+See :doc:`ops` for the full list of differentiable spatial, boundary, survey,
+and checkpointing primitives in :mod:`deepwave.ops`, and
+:doc:`example_custom_pde` for a worked example.
+
 deepwave.checkpointing
 ----------------------
 
 .. py:module:: deepwave.checkpointing
+
+.. autofunction:: deepwave.checkpointing.revolve
 
 .. autofunction:: deepwave.checkpointing.run_segments
 
@@ -306,6 +438,15 @@ not capture or suppress warnings from PyTorch or other dependencies.
 .. autoclass:: deepwave.Plan
    :members: summary
 
+survey Function
+---------------
+
+:func:`deepwave.survey` runs a multi-shot propagation across one or more
+devices (all visible CUDA GPUs by default) with bounded forward memory and
+exact parallel gradient reduction.
+
+.. autofunction:: deepwave.survey
+
 deepwave.diagnostics
 --------------------
 
@@ -336,7 +477,7 @@ Introspection
 -------------
 
 The machine-readable description of what a propagator offers, for code that
-must drive any of the nine without hard-coding one of them. Each function
+must drive any of the ten without hard-coding one of them. Each function
 accepts the functional (``deepwave.elastic``), the Module class
 (``deepwave.Elastic``) or the name (``"elastic"``).
 

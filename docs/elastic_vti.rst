@@ -6,7 +6,7 @@ Elastic VTI (anisotropic) wave equation
    Stability: **experimental** -- the label records that this propagator has
    never appeared in a release, so ``0.1.0`` is the first time real use meets
    its design. It is not a lesser promise: its interface is frozen exactly as
-   the other eight propagators' are, calling it emits no warning about its
+   the other nine propagators' are, calling it emits no warning about its
    maturity, and every other Deepwave promise applies to it unchanged. See
    :doc:`stability`.
 
@@ -181,8 +181,12 @@ symmetry axis*, :math:`\epsilon` and :math:`\gamma` measure the fractional
 difference between horizontal and vertical P and SH velocities, and
 :math:`\delta` controls the near-vertical curvature of the qP wavefront (and
 hence the short-spread NMO velocity). The helper
-:func:`deepwave.anisotropy.thomsen_to_cij` converts these to stiffnesses using the
-**exact** (not the weak-anisotropy linearised) relations
+:func:`deepwave.anisotropy.thomsen_to_cij` (signature
+``thomsen_to_cij(vp, vs, rho, epsilon, delta, gamma=None)``) converts these to
+stiffnesses using the **exact** (not the weak-anisotropy linearised) relations.
+``gamma`` is optional: omit it (or pass ``gamma=None``) in 2-D, where ``c66``
+is returned as ``None`` and omitted from :func:`deepwave.elastic_vti`; supply
+``gamma`` in 3-D and pass the returned ``c66`` via ``elastic_vti(..., c66=c66)``.
 
 .. math::
     :label: thomsen
@@ -204,10 +208,12 @@ differentiable, so inversion may be performed directly in Thomsen-parameter
 space by chaining autograd through it (verified by finite-difference
 gradient checks in the test suite).
 
-Alongside the five stiffnesses, the helper returns the buoyancy
-:math:`b = 1/\rho`, because that -- not :math:`\rho` -- is what the
-propagators take, so its whole return value can be unpacked straight into
-:func:`deepwave.elastic_vti`. A vacuum cell (:math:`\rho = 0`) is mapped to
+Alongside the five stiffnesses ``(c11, c13, c33, c55, c66)``, the helper
+returns the buoyancy :math:`b = 1/\rho`, because that -- not :math:`\rho` --
+is what the propagators take. Unpack ``c11, c13, c33, c55, c66, buoyancy = thomsen_to_cij(...)``
+and pass ``c11, c13, c33, c55, buoyancy`` positionally into
+:func:`deepwave.elastic_vti` (adding ``c66=c66`` in 3-D, and omitting ``c66``
+in 2-D where it is ``None``). A vacuum cell (:math:`\rho = 0`) is mapped to
 :math:`b = 0` exactly, which is the vacuum sentinel the propagators expect,
 rather than to the infinity a plain ``1 / rho`` would produce.
 :func:`deepwave.anisotropy.cij_to_thomsen` inverts the whole conversion,

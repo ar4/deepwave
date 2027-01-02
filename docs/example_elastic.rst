@@ -172,7 +172,7 @@ computation::
 
 .. image:: example_elastic_groundroll.jpg
 
-The same principle can be used to create a free surface of any shape. The following example demonstrates this by creating a model with a complex free surface (including voids) and recording the wavefield over time. The resulting animation shows the wave interacting with the complex free surface.
+The same principle can be used to create a free surface of any shape. The following example demonstrates this by creating a model with a complex free surface (including voids) and recording the wavefield over time. The resulting animation shows the wave interacting with the complex free surface. For higher accuracy on rugged solid-only topography (where :math:`\mu > 0` everywhere below the surface), :func:`deepwave.elastic` also provides ``surface_method="pm"`` (see :doc:`example_topography`); marine fluid-over-solid models (with a :math:`v_s = 0` water layer) must stay on the default ``surface_method="ivm"``.
 
 .. image:: example_elastic_complex_freesurface.gif
 

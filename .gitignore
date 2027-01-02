@@ -6,6 +6,7 @@ __pycache__/
 *.dylib
 *.dll
 *.lib
+*.dwfb
 
 # Lint/type/test caches
 .mypy_cache/

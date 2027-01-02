@@ -1,45 +1,33 @@
-Using torch.func features
-=========================
+Using ``torch.func`` and ``torch.compile``
+==========================================
 
-Deepwave supports using `torch.func` features, such as `vmap` (vectorising map) and forward-mode automatic differentiation (AD), to perform batch processing and sensitivity analysis. This allows for functional transformations of the wave propagation.
+Deepwave composes directly with PyTorch's functional transforms
+(:mod:`torch.func`) and compiler (:func:`torch.compile`) on the fast C/CUDA
+backend:
 
-However, there are significant constraints and performance considerations when using these features with Deepwave:
-
-*   **Property models under vmap:** `vmap` can currently only be applied to property models (e.g., velocity, scattering potential), not to source amplitudes or source/receiver locations. Forward-mode AD is less restricted: the fast-backend `jvp` of `scalar`, `acoustic` and `elastic` additionally accepts tangents on the source amplitudes and the initial wavefields. Floating-point locations can be differentiated through Hicks interpolation in supported configurations; this is separate from support for batching locations under `vmap`. See :doc:`usage` for off-grid locations.
-*   **Backend support:** `vmap` requires the pure-Python `backend="eager"` backend (**substantially slower** than the default C/CUDA backend). **Forward-mode AD (`torch.func.jvp` / `torch.autograd.forward_ad`) on the `scalar`, `acoustic` and `elastic` propagators, however, now runs on the fast default C/CUDA backend**: internally it routes the tangents through the Born machinery (the Born scattered field *is* the JVP of the corresponding nonlinear propagator; see :ref:`born-is-jvp` below), so you do **not** need `backend="eager"` for `jvp` of those three. The propagators with no hand-derived Born-based `jvp` rule on the compiled backend -- `scalar_born`, `acoustic_born`, `acoustic_vti`, `viscoacoustic`, `elastic_born` and `elastic_vti` -- do still require `backend="eager"` for `jvp`, and raise an error naming it if you ask for `jvp` on the default backend. The per-propagator jvp column is in :doc:`capabilities`, which is declared in code and checked by conformance probes. With fixed numerical setup, the scalar velocity tangent is linearised through the extension into the PML too; the omitted derivative is the dependence of an inferred ``max_vel`` on the model, as explained below.
-*   **max_vel under `vmap`:** `max_vel` has to be given when a model that the maximum wavespeed is computed from is batched by `vmap`, which hides the concrete values it would otherwise be read from (it fixes the CFL time step and the PML profiles, which are one set of numbers for the whole call in any case). The models the maximum *is* read from are listed per propagator in :doc:`capabilities`; batching any other model does not require it. Under every other transform -- `grad`, `jacrev`, `jvp` -- the model's values are readable, so `max_vel` is inferred exactly as it is outside the transform. One combination needs it whatever is batched: under `torch.compile` of a `vmap`\ ped function you must pass `max_vel=` explicitly, because the readability check is skipped while compiling, so omitting it surfaces PyTorch's own "`.item()` on a Tensor ... with vmap" error instead of Deepwave's. Passing it explicitly is still worth doing whenever you want the internal time step pinned across an inversion, transform or no transform.
-*   **Native Batching Preferred:** Deepwave already has native support for batched property models. If your goal is simply to propagate a batch of models, the native C/CUDA backend (which handles batch dimensions automatically) will be much faster than using `vmap` with the eager backend. `torch.func` is primarily useful for more advanced use cases.
-
-Forward-Mode AD for Scattering (Jacobian-Vector Product)
---------------------------------------------------------
-
-We can use `torch.func.jvp` to compute the scattered wavefield (the linearised response) due to a perturbation in the velocity model. This is mathematically equivalent to the Born approximation. In this example, we verify that the output of `jvp` applied to the nonlinear `scalar` propagator matches the output of the explicit `scalar_born` propagator.
-
-First, we define a wrapper for the simulation that fixes the arguments we are not differentiating with respect to. We keep `backend="eager"` here because this same wrapper is reused for the `vmap` composition later (`vmap` requires the eager backend). For a *standalone* `jvp` of `scalar` you can drop `backend="eager"` and run on the fast default backend — see :ref:`born-is-jvp` below::
-
-    def forward_sim(v):
-        # eager backend so this wrapper can also be used with vmap below,
-        # which is also why max_vel is given: vmap hides the velocity values
-        # it would otherwise be inferred from.
-        return deepwave.scalar(
-            v,
-            dx,
-            dt,
-            source_amplitudes=source_amplitudes,
-            source_locations=source_locations,
-            receiver_locations=receiver_locations,
-            pml_freq=freq,
-            max_vel=2000,
-            backend="eager",
-        ).receiver_amplitudes
-
-Then we can calculate the Jacobian-Vector Product. Here `v_bg` is the background velocity model (the point at which we linearise) and `scatter` is the perturbation (the direction in which we differentiate)::
-
-    # Calculate the Jacobian-Vector Product
-    # primals = (v_bg,), tangents = (scatter,)
-    _, out_jvp = torch.func.jvp(forward_sim, (v_bg,), (scatter,))
-
-.. image:: example_torch_func_jvp.jpg
+* **Compiled ``vmap``, ``grad``, ``vjp``, ``jacrev``, and ``vmap(grad)``:**
+  All ten compiled propagators natively lower ``torch.func.vmap`` (and composed
+  ``vmap(grad(...))``) into their multi-shot C/CUDA kernel with no Python loop.
+  You can ``vmap`` over property models, source amplitudes, and initial
+  wavefields in any combination. Vmapping integer source or receiver locations
+  is not supported and raises :exc:`deepwave.DeepwaveNotImplementedError`
+  (vary geometries along the native shot dimension instead).
+* **Compiled ``torch.compile(fullgraph=True)``:** All ten compiled propagators
+  and all eight differentiable :mod:`deepwave.ops` primitives register
+  ``torch.library.custom_op`` bindings so neural networks, parameterisations,
+  and misfit functions fuse around native C/CUDA propagation with zero graph
+  breaks (pass an explicit ``max_vel=``).
+* **Forward-mode AD (``torch.func.jvp`` / ``torch.autograd.forward_ad``):**
+  Runs natively on the compiled C/CUDA backend for ``scalar``, ``acoustic``,
+  and ``elastic`` (accepting tangents on models, source amplitudes, and initial
+  wavefields, routing through the Born machinery). The other seven propagators
+  and composed ``vmap(jvp)`` run with ``backend="eager"``.
+* **``max_vel`` under ``vmap`` and ``torch.compile``:** Pass ``max_vel=``
+  whenever a model that sets the maximum wave speed is batched by ``vmap``
+  (listed per propagator in :doc:`capabilities`) or whenever wrapping a call in
+  ``torch.compile(fullgraph=True)``. Under standalone ``grad``, ``jacrev``, or
+  ``jvp``, ``max_vel`` remains optional (though pinning it is still good
+  practice in inversions).
 
 .. _born-is-jvp:
 
@@ -47,14 +35,8 @@ Forward-mode AD on the fast backend: ``scalar_born`` *is* the JVP
 -----------------------------------------------------------------
 
 ``scalar_born`` *is* the exact discrete forward-mode derivative (JVP) of
-``scalar`` with respect to the velocity model, and it runs on the fast C/CUDA
-backend. This is exactly the relationship that ``torch.func.jvp(scalar, ...)``
-now exploits internally: a standalone ``jvp`` of ``scalar`` (without ``vmap``)
-runs on the fast default backend, so ``backend="eager"`` is *not*
-required. Nor is ``max_vel``: a forward-mode-wrapped model's values are
-readable, so the maximum wavespeed is inferred from them exactly as it is
-without the transform. It is passed below all the same, to pin the internal
-time step. Define a fast-backend wrapper::
+``scalar`` with respect to the velocity model, and both run on the compiled
+C/CUDA backend. Define a fast-backend wrapper::
 
     def forward_fast(v):
         return deepwave.scalar(
@@ -62,19 +44,18 @@ time step. Define a fast-backend wrapper::
             source_amplitudes=source_amplitudes,
             source_locations=source_locations,
             receiver_locations=receiver_locations,
-            pml_freq=freq, max_vel=2000,   # no backend="eager"
+            pml_freq=freq, max_vel=2000,
         ).receiver_amplitudes
 
-Then, for a background model ``v`` and a perturbation direction ``dv``::
+For a background model ``v`` and perturbation ``dv``::
 
-    primal, tangent = torch.func.jvp(forward_fast, (v,), (dv,))   # fast backend
+    primal, tangent = torch.func.jvp(forward_fast, (v,), (dv,))
 
-agrees, up to floating-point error, with the following call using the same
-numerical setup::
+agrees, to floating-point rounding, with the explicit Born call::
 
     out = deepwave.scalar_born(
         v, dx, dt,
-        dv=dv,                       # dv is the tangent direction
+        dv=dv,
         source_amplitudes=source_amplitudes,
         source_locations=source_locations,
         sc_receiver_locations=receiver_locations,
@@ -82,151 +63,113 @@ numerical setup::
         pml_freq=freq,
         max_vel=2000,
     )
-    bg_receivers = out.bg_receiver_amplitudes
-    sc_receivers = out.sc_receiver_amplitudes
-    # sc_receivers == tangent   (the forward-mode/Born scattered field)
-    # bg_receivers == primal    (the unperturbed scalar field)
+    bg_receivers = out.bg_receiver_amplitudes   # == primal
+    sc_receivers = out.sc_receiver_amplitudes   # == tangent
 
-on the default (fast) backend. This equivalence holds *including* when the
-perturbation overlaps the source cell: ``scalar`` pre-scales each source by
-``-v^2 dt^2``, so its derivative contributes an extra scattered point source
-``-2 v dv dt^2 f``, and ``scalar_born`` already injects exactly this term via
-its second (scattered) source. No separate source argument is needed.
+This equivalence holds even when ``dv`` overlaps the source cell or sits on the
+outermost model border (extended into the PML identically to ``v``). Pin
+``max_vel`` and ``pml_freq`` so the CFL time step and PML profile stay fixed
+under the perturbation.
 
-An important qualification is the maximum wave speed. Both the PML
-profile's amplitude and the internal time step are built from it, and neither
-``scalar_born`` nor ``torch.func.jvp`` linearises that dependence: the maximum
-arrives as a Python number, a constant of the call. The Born and JVP paths
-agree for matching resolved settings even when both omit this dependence;
-their agreement alone does not check it. To interpret either as the
-derivative of a call with respect to its model, pin ``max_vel`` and the
-other numerical settings. ``torch.func.jvp`` on ``scalar`` warns
-when the velocity tangent is non-zero inside the PML *and* ``max_vel`` was
-left to be inferred. That warning is conservative: an interior maximum can
-also move, so absence of the warning does not establish that the inferred
-bound is constant under the perturbation. The
-perturbation itself may live anywhere, the outermost cells of the model
-included: they are extended outwards to fill the absorbing layer and the
-finite-difference halo, on the scattering model as on the background
-velocity, so the linearisation is exact there too. This is verified in
-``tests/test_scalar_born.py`` (``test_born_is_jvp_of_scalar``,
-``test_born_jvp_model_edge``), ``tests/test_born_edge_linearisation.py`` and
-``tests/test_scalar_jvp.py``.
+Because ``scalar``, ``acoustic``, and ``elastic`` all support compiled
+``jvp`` and ``vjp`` (excluding ``elastic(surface_method="pm")`` and nested
+forward-mode transforms, which require ``backend="eager"``), a Gauss-Newton
+Hessian-vector product :math:`J^\top J\,\delta v` (for an
+:math:`\tfrac{1}{2}\|F(v) - d_{\text{obs}}\|_2^2` least-squares misfit) takes
+three lines on the compiled backend (with ``max_vel`` pinned)::
 
-So: ``scalar_born`` and ``torch.func.jvp(scalar, ...)`` are two entry points to
-the *same* fast-backend linearisation. Use ``scalar_born`` directly for the
-explicit, ergonomic RTM/LSRTM tool, and ``torch.func.jvp`` when you want the
-``torch.func`` transform API itself -- for example to differentiate with
-respect to the source amplitudes or initial wavefields as well as ``v``, or to
-compose with ``vmap`` (below; ``vmap`` still requires ``backend="eager"``).
+    _, jvp_out = torch.func.jvp(forward_fast, (v,), (dv,))
+    _, vjp_fn = torch.func.vjp(forward_fast, v)
+    (gn_hvp,) = vjp_fn(jvp_out)
 
-Batched Sensitivity Analysis with vmap
---------------------------------------
+.. image:: example_torch_func_jvp.jpg
 
-If we want to evaluate the scattering response for a batch of different perturbations (e.g., anomalies at different locations), we can combine `vmap` with `jvp`.
+Compiled ``vmap`` and ``vmap(grad)``
+------------------------------------
 
-We define a function that computes the JVP for a single tangent vector (perturbation), and then use `vmap` to vectorise it over a batch of perturbations::
+``torch.func.vmap`` lowers any leading batch dimension directly into Deepwave's
+multi-shot C/CUDA kernel::
 
-    # Define a function that takes a single perturbation and returns
-    # its JVP
+    def loss_fn(v):
+        out = deepwave.scalar(
+            v, dx, dt,
+            source_amplitudes=source_amplitudes,
+            source_locations=source_locations,
+            receiver_locations=receiver_locations,
+            pml_freq=freq, max_vel=2000,
+        )
+        return (out.receiver_amplitudes ** 2).sum()
+
+    # Per-model gradients for a batch of velocity models on the compiled backend:
+    grads = torch.func.vmap(torch.func.grad(loss_fn))(v_batch)
+
+Because :class:`deepwave.PropagatorOutput` and :class:`deepwave.AuxiliaryState`
+are registered PyTorch pytrees, transformed functions can return either a
+tensor (such as ``forward_fast`` above) or the whole output (retaining named
+fields, ``info``, and continuation state)::
+
+    batched_rec = torch.func.vmap(forward_fast)(v_batch)
+    # batched_rec.shape == (len(v_batch), n_shots, n_receivers, nt)
+
+    batched_out = torch.func.vmap(
+        lambda v: deepwave.scalar(
+            v, dx, dt,
+            source_amplitudes=source_amplitudes,
+            source_locations=source_locations,
+            receiver_locations=receiver_locations,
+            pml_freq=freq, max_vel=2000,
+        )
+    )(v_batch)
+    # batched_out.receiver_amplitudes.shape == (len(v_batch), n_shots, n_receivers, nt)
+
+For batched sensitivity analysis (``vmap(jvp)`` over a batch of perturbations),
+use ``backend="eager"`` on the inner wrapper (or call ``scalar_born`` directly
+with a batched ``dv`` on the compiled backend)::
+
+    def forward_sim(v):
+        return deepwave.scalar(
+            v, dx, dt,
+            source_amplitudes=source_amplitudes,
+            source_locations=source_locations,
+            receiver_locations=receiver_locations,
+            pml_freq=freq, max_vel=2000, backend="eager",
+        ).receiver_amplitudes
+
     def get_jvp(tangent):
-        # We fix the primal (v_bg) and vary the tangent
         return torch.func.jvp(forward_sim, (v_bg,), (tangent,))[1]
 
-    # Vectorise `get_jvp` over the perturbation input
     out_vmap = torch.func.vmap(get_jvp)(scatter_batch)
 
 .. image:: example_torch_func_vmap_jvp.jpg
 
 .. _reverse-mode-torch-func:
 
-Reverse-mode transforms (``grad``, ``vjp``, ``jacrev``, ``hessian``)
----------------------------------------------------------------------
+Reverse-mode transforms and ``torch.compile``
+---------------------------------------------
 
-``torch.func``'s reverse-mode transforms -- :func:`torch.func.grad`,
-:func:`torch.func.vjp`, :func:`torch.func.jacrev`, and
-:func:`torch.func.hessian`, which is built from them -- require
-``backend="eager"`` on every propagator that has a compiled backend.
-There is no fast-backend
-equivalent of the Born trick that makes ``jvp`` work on the compiled backend:
-these transforms differentiate a tensor that does not carry ``requires_grad``
-through the forward pass, so the compiled backend's forward saves nothing for
-its hand-derived adjoint, and the transform then asks for that adjoint anyway.
-Deepwave detects this and raises, naming ``backend="eager"``::
+:func:`torch.func.grad`, :func:`torch.func.vjp`, and :func:`torch.func.jacrev`
+run natively on the compiled C/CUDA backend for all ten propagators. For
+:func:`torch.func.hessian` (double-backward through ``jacrev``), ``scalar``,
+``acoustic``, and ``elastic`` support compiled second-order gradients via
+``torch.autograd.grad(..., create_graph=True)`` (see :doc:`example_hessian`),
+while the other seven propagators require ``backend="eager"``.
 
-    RuntimeError: deepwave.scalar's backward pass was reached without the
-    state that its forward pass saves. On Deepwave's compiled (C/CUDA)
-    backend that happens under the reverse-mode torch.func transforms ...
-    Re-run the propagator with the pure-PyTorch eager backend,
-    backend="eager" ...
+To fuse a neural-network parameterisation or custom loss with native C/CUDA
+propagation, decorate the combined step with ``torch.compile(fullgraph=True)``
+and pin ``max_vel``::
 
-On a propagator whose compiled backend has no hand-derived second-order rule
-(``scalar_born`` and ``viscoacoustic`` among them) the *second-order* guard is
-reached first and reports the same situation in its own words: a reverse-mode
-transform runs its backward with grad enabled, which is exactly what that
-guard watches for, so the message names double-backward rather than
-``torch.func``. The remedy is the same: ``backend="eager"``.
-
-So, with ``backend="eager"``::
-
-    def loss(v):
-        return (
-            deepwave.scalar(
-                v, dx, dt,
-                source_amplitudes=source_amplitudes,
-                source_locations=source_locations,
-                receiver_locations=receiver_locations,
-                pml_freq=freq,
-                max_vel=2000,
-                backend="eager",
-            ).receiver_amplitudes ** 2
-        ).sum()
-
-    g = torch.func.grad(loss)(v_bg)
-
-None of this affects an ordinary ``.backward()`` or
-:func:`torch.autograd.grad`, which are the usual way to get a gradient out of
-Deepwave and run on the fast backend: reach for the reverse-mode
-``torch.func`` transforms only when you want the functional API itself (to
-compose with ``vmap``, say). For Hessian-vector products on the fast backend,
-use ``torch.autograd.grad(..., create_graph=True)`` on ``scalar``,
-``acoustic`` or ``elastic`` -- see :doc:`example_hessian` and the
-"Second-order (create_graph)" column of :doc:`capabilities`.
-
-Returning a whole ``PropagatorOutput`` from a transformed function
-------------------------------------------------------------------
-
-The transformed function does not have to reduce to a single tensor.
-:class:`deepwave.PropagatorOutput` and :class:`deepwave.AuxiliaryState` are
-registered as PyTorch *pytree* nodes, so a transform sees the tensors inside
-them: the children of an output are its tuple elements in return order, with
-the auxiliary state expanding into the tensors it holds, so the leaves are
-exactly the output's tensors. That means the whole output can be mapped,
-carried as an auxiliary value, or compiled::
-
-    batched = torch.func.vmap(
-        lambda v: deepwave.scalar(
+    @torch.compile(fullgraph=True)
+    def step(latent):
+        v = 1500.0 + 500.0 * torch.sigmoid(net(latent))
+        out = deepwave.scalar(
             v, dx, dt,
             source_amplitudes=source_amplitudes,
             source_locations=source_locations,
             receiver_locations=receiver_locations,
-            pml_freq=freq, max_vel=2000, backend="eager",
+            pml_freq=freq, max_vel=2000.0,
         )
-    )(torch.stack([v1, v2]))
+        return torch.nn.functional.mse_loss(out.receiver_amplitudes, observed)
 
-    batched.receiver_amplitudes.shape     # (2, n_shots, n_receivers, nt)
-
-    def loss_and_output(v):
-        out = deepwave.scalar(v, dx, dt, ..., backend="eager")
-        return (out.receiver_amplitudes ** 2).sum(), out
-
-    jacobian, out = torch.func.jacrev(loss_and_output, has_aux=True)(v)
-
-The field names and the ``info`` of a rebuilt output are the ones of the run
-that produced it, and its ``auxiliary_state`` keeps the recorded run
-parameters that let a later call check it, so an output that has been through
-a transform is still usable as ``initial_state=``. ``vmap`` still maps
-property models only, so mapping the source amplitudes is refused with its own
-message.
+See :doc:`capabilities` for the exact per-propagator transform matrix.
 
 `Full example code <https://github.com/ar4/deepwave/blob/master/docs/example_torch_func.py>`_

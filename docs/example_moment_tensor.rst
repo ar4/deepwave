@@ -176,7 +176,20 @@ offsets they are::
 
 The first two positions are separated along ``y`` and carry the
 :math:`M_{yy}` and :math:`M_{xy}` couples; the second two are separated
-along ``x`` and carry :math:`M_{yx}` and :math:`M_{xx}`. The same four
+along ``x`` and carry the :math:`M_{yx}` and :math:`M_{xx}`. Notice the sign:
+``+M[i, j]`` sits on the ``+j`` side and ``-M[i, j]`` sits on the ``-j`` side
+(pushing *outwards* on both sides of the source for a positive isotropic
+explosion :math:`M_{ij} = M_0\delta_{ij}`). This matches the minus sign in
+:math:`f_i = -\partial_j(M_{ij}\delta(\mathbf{x}-\mathbf{s}))` because
+integrating against any test function :math:`g` gives
+:math:`\int g\,[-\partial_j(M_{ij}\delta)]\,d\mathbf{x} = +M_{ij}\partial_j g
+\approx M_{ij}\,[g(\mathbf{s}+\tfrac{h}{2}\hat{\mathbf{e}}_j) -
+g(\mathbf{s}-\tfrac{h}{2}\hat{\mathbf{e}}_j)]/h`. The same construction
+extends directly to 3-D: use six offset locations ``±0.5`` along ``z``,
+``y``, and ``x``, divide by the 3-D cell volume ``dz * dy * dx`` (and the
+respective axis lever arm ``dz``, ``dy``, or ``dx``), and pass the three
+force channels ``source_amplitudes_z``, ``source_amplitudes_y``, and
+``source_amplitudes_x``. The same four
 positions serve both force directions, with different weights, and both
 are passed to :func:`deepwave.elastic` as ordinary sources::
 

@@ -1,6 +1,7 @@
 """Tests for deepwave.propagator."""
 
 import re
+import warnings
 from typing import Any
 
 import pytest
@@ -26,16 +27,19 @@ def prop() -> deepwave.Scalar:
 
 def test_passes(prop: deepwave.Scalar) -> None:
     """Check that the test passes when everything is correct."""
-    source_amplitudes = torch.zeros(1, 1, 2)
+    source_amplitudes = torch.ones(1, 1, 2)
     source_locations = torch.zeros(1, 1, 2, dtype=torch.long)
     receiver_locations = torch.zeros(1, 1, 2, dtype=torch.long)
     dt = 0.004
-    prop(
+    out = prop(
         dt,
         source_amplitudes=source_amplitudes,
         source_locations=source_locations,
         receiver_locations=receiver_locations,
     )
+    assert out.receiver_amplitudes.shape == (1, 1, 2)
+    assert torch.isfinite(out.receiver_amplitudes).all()
+    assert out.receiver_amplitudes.abs().max().item() > 0.0
 
 
 @pytest.mark.parametrize(
@@ -50,7 +54,7 @@ def test_passes(prop: deepwave.Scalar) -> None:
             "Expected pml_width to be of length 1 or 4, got 3.",
             RuntimeError,
         ),
-        ("pml_freq", -1.0, "pml_freq must be non-negative.", ValueError),
+        ("pml_freq", -1.0, "pml_freq must be finite and non-negative", ValueError),
         (
             "model_gradient_sampling_interval",
             -1,
@@ -243,6 +247,7 @@ def test_wavefield_shape_mismatch(
             source_locations=source_locations,
             receiver_locations=receiver_locations,
             wavefield_0=wavefield_0,
+            origin=[0, 0],
         )
 
 
@@ -284,7 +289,8 @@ def _named_return_propagators(ndim: int) -> dict:
     lamb = 2200 * 1500.0**2 * torch.ones(*shape)
     mu = 2200 * 900.0**2 * torch.ones(*shape)
     buoyancy = (1 / 2200) * torch.ones(*shape)
-    scatter = torch.randn(*shape)
+    scatter = torch.zeros(*shape)
+    scatter[(slice(1, -1),) * ndim] = torch.randn(*(s - 2 for s in shape))
     return {
         "scalar": deepwave.scalar(
             v,
@@ -293,6 +299,7 @@ def _named_return_propagators(ndim: int) -> dict:
             source_amplitudes=src_amp,
             source_locations=src_loc,
             receiver_locations=rec_loc,
+            pml_freq=25.0,
         ),
         "scalar_born": deepwave.scalar_born(
             v,
@@ -303,6 +310,7 @@ def _named_return_propagators(ndim: int) -> dict:
             source_locations=src_loc,
             sc_receiver_locations=rec_loc,
             bg_receiver_locations=rec_loc,
+            pml_freq=25.0,
         ),
         "acoustic": deepwave.acoustic(
             v,
@@ -312,6 +320,7 @@ def _named_return_propagators(ndim: int) -> dict:
             source_amplitudes_volume_rate=src_amp,
             source_locations_volume_rate=src_loc,
             receiver_locations_p=rec_loc,
+            pml_freq=25.0,
         ),
         "elastic": deepwave.elastic(
             lamb,
@@ -322,6 +331,7 @@ def _named_return_propagators(ndim: int) -> dict:
             source_amplitudes_y=src_amp,
             source_locations_y=src_loc,
             receiver_locations_p=rec_loc,
+            pml_freq=25.0,
         ),
     }
 
@@ -359,11 +369,13 @@ def test_named_return_matches_positional(name: str, ndim: int) -> None:
     assert isinstance(positional, tuple)
     assert not isinstance(positional, deepwave.PropagatorOutput)
     assert len(positional) == len(out)
-    for got, want in zip(positional, out):
+    for got, want in zip(positional, out, strict=True):
         assert elements_equal(got, want)
     # Indexing, slicing and unpacking all continue to work.
     assert torch.equal(out[-1], positional[-1])
-    assert all(elements_equal(a, b) for a, b in zip(out[:2], positional[:2]))
+    assert all(
+        elements_equal(a, b) for a, b in zip(out[:2], positional[:2], strict=True)
+    )
     *head, tail = out
     assert torch.equal(tail, positional[-1])
     assert len(head) == len(positional) - 1
@@ -473,6 +485,7 @@ def test_named_return_preserves_gradients() -> None:
         source_amplitudes=src_amp,
         source_locations=src_loc,
         receiver_locations=rec_loc,
+        pml_freq=25.0,
     )
     named.receiver_amplitudes.sum().backward()
     assert v.grad is not None
@@ -534,17 +547,19 @@ def _initial_state_case(name: str, ndim: int) -> dict:
         )
 
     def run_born(amp: torch.Tensor, **extra: Any) -> Any:
-        return deepwave.scalar_born(
-            v,
-            dx,
-            source_amplitudes=amp,
-            source_locations=src_loc,
-            sc_receiver_locations=rec_loc,
-            bg_receiver_locations=rec_loc,
-            dv=scatter,
-            **common,
-            **extra,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=deepwave.MigrationWarning)
+            return deepwave.scalar_born(
+                v,
+                dx,
+                source_amplitudes=amp,
+                source_locations=src_loc,
+                sc_receiver_locations=rec_loc,
+                bg_receiver_locations=rec_loc,
+                dv=scatter,
+                **common,
+                **extra,
+            )
 
     def run_acoustic(amp: torch.Tensor, **extra: Any) -> Any:
         return deepwave.acoustic(
@@ -793,7 +808,9 @@ def test_initial_state_module_forms_pass_through(name: str) -> None:
         src_kw = {"source_locations": src_loc, "receiver_locations": rec_loc}
         rec = "receiver_amplitudes"
     elif name == "scalar_born":
-        module = deepwave.ScalarBorn(v, dx, dv=torch.randn(*shape, dtype=torch.float64))
+        dv = torch.zeros(*shape, dtype=torch.float64)
+        dv[1:-1, 1:-1] = torch.randn(shape[0] - 2, shape[1] - 2, dtype=torch.float64)
+        module = deepwave.ScalarBorn(v, dx, dv=dv)
         src_kw = {"source_locations": src_loc, "sc_receiver_locations": rec_loc}
         rec = "sc_receiver_amplitudes"
     elif name == "acoustic":

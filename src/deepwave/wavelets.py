@@ -8,15 +8,24 @@ frequency in hertz; if you work in another consistent unit system (for example
 microseconds and megahertz), simply keep ``dt`` and ``freq`` in those units --
 only their product matters. :func:`ormsby` is a fourth, four-corner-frequency
 wavelet, also standard in seismic processing.
+
+All wavelet functions return tensors on CPU (they do not take a ``device=``
+argument; call ``.to(device)`` to move them to a GPU).
 """
 
 import math
 from collections.abc import Sequence
-from typing import Any, Optional, Union
+from typing import Any
 
 import torch
 
 from deepwave import _windows
+from deepwave._engine.validation import (
+    check_strict_float as _check_strict_float,
+)
+from deepwave._engine.validation import (
+    check_strict_int as _check_strict_int,
+)
 from deepwave._exceptions import (
     DeepwaveTypeError as _DeepwaveTypeError,
 )
@@ -30,12 +39,7 @@ from deepwave._exceptions import (
     warn_deprecated_name as _warn_deprecated_name,
 )
 
-__all__ = [
-    "gaussian_pulse",
-    "ormsby",
-    "ricker",
-    "tone_burst",
-]
+__all__ = ["gaussian_pulse", "ormsby", "ricker", "tone_burst"]
 
 
 class _Required:
@@ -51,31 +55,23 @@ class _Required:
     __slots__ = ()
 
     def __repr__(self) -> str:
-        """Renders as ``<required>`` wherever the default is introspected."""
         return "<required>"
 
 
-#: Sentinel default for :func:`ricker`'s ``nt`` and ``dt``. They are required
-#: arguments, so omitting one is a ``TypeError``; they cannot simply be
-#: declared without a default, because ``length`` (a deprecated keyword-only
-#: alias for ``nt``) may supply ``nt`` instead. Typed ``Any`` so that ``nt``
-#: and ``dt`` still annotate as ``int``/``float`` rather than as optional.
 _REQUIRED: Any = _Required()
-
-#: The type of every wavelet builder's keyword-only ``shape`` argument.
-_Shape = Optional[Union[int, Sequence[int]]]
+_Shape = int | Sequence[int] | None
+_TRUNCATION_TOLERANCE = 0.01
 
 
 def _square_out_of_dtype_range(value: float, dtype: torch.dtype) -> bool:
-    """Whether squaring ``value`` is an unsafe intermediate in ``dtype``."""
     try:
         info = torch.finfo(dtype)
     except TypeError:
         return False
     magnitude = abs(value)
-    if magnitude == 0:
-        return False
-    return magnitude > math.sqrt(info.max) or magnitude < math.sqrt(info.tiny)
+    return magnitude != 0 and (
+        magnitude > math.sqrt(info.max) or magnitude < math.sqrt(info.tiny)
+    )
 
 
 def _dimensionless_fallback_needed(
@@ -84,34 +80,46 @@ def _dimensionless_fallback_needed(
     peak_time: float,
     peak_was_defaulted: bool,
     nt: int,
-    dtype: Optional[torch.dtype],
+    dtype: torch.dtype | None,
     *,
     extra_squared_scale: float = 1.0,
     phase_factor: float = 1.0,
 ) -> bool:
-    """Select a scaled calculation when physical-unit intermediates are unsafe.
-
-    Very large finite dimensionless phases still inherit float64 phase-reduction
-    limits; this fallback does not promise arbitrary-precision oscillations.
-    """
     work_dtype = dtype if dtype is not None else torch.get_default_dtype()
     try:
         info = torch.finfo(work_dtype)
     except TypeError:
         return False
-
-    if peak_was_defaulted:
-        time_extent = abs(dt) * max(nt / 2, 0.5)
-    else:
-        time_extent = abs(dt) * max(nt - 1, 0) + abs(peak_time)
-    unsafe = _square_out_of_dtype_range(time_extent, work_dtype)
-    unsafe |= any(_square_out_of_dtype_range(f, work_dtype) for f in freqs)
-    unsafe |= _square_out_of_dtype_range(extra_squared_scale, work_dtype)
-    if phase_factor and any(abs(f) > info.max / phase_factor for f in freqs):
-        unsafe = True
+    time_extent = (
+        abs(dt) * max(nt / 2, 0.5)
+        if peak_was_defaulted
+        else abs(dt) * max(nt - 1, 0) + abs(peak_time)
+    )
+    # Check both individual factors and their product against sqrt(info.max) /
+    # info.max: e.g. freq=10, peak_time=1e18 in float32 each fit below
+    # sqrt(finfo.max) (~1.8e19) individually, yet (sqrt(2)*pi*freq*t)^2
+    # overflows float32 to inf and produces inf * 0 = NaN.
+    sq_limit = math.sqrt(info.max)
+    max_scale = max(abs(extra_squared_scale), *(abs(f) for f in freqs))
+    max_freq = max(abs(f) for f in freqs)
+    unsafe = (
+        _square_out_of_dtype_range(time_extent, work_dtype)
+        or any(_square_out_of_dtype_range(f, work_dtype) for f in freqs)
+        or _square_out_of_dtype_range(extra_squared_scale, work_dtype)
+        or (time_extent > 0 and max_scale > sq_limit / time_extent)
+        or bool(
+            phase_factor
+            and (
+                any(abs(f) > info.max / phase_factor for f in freqs)
+                or (
+                    time_extent > 0
+                    and max_freq > (info.max / phase_factor) / time_extent
+                )
+            )
+        )
+    )
     if not unsafe:
         return False
-
     for freq in freqs:
         q = freq * dt
         if not math.isfinite(q):
@@ -129,13 +137,8 @@ def _dimensionless_fallback_needed(
 
 
 def _dimensionless_time(
-    freq: float,
-    nt: int,
-    dt: float,
-    peak_time: float,
-    peak_was_defaulted: bool,
+    freq: float, nt: int, dt: float, peak_time: float, peak_was_defaulted: bool
 ) -> torch.Tensor:
-    """Return ``freq * (sample_time - peak_time)`` in float64 sample units."""
     samples = torch.arange(float(nt), dtype=torch.float64)
     q = freq * dt
     if peak_was_defaulted:
@@ -153,28 +156,11 @@ def _dimensionless_time(
     return samples * q - freq * peak_time
 
 
-def _cast_wavelet_dtype(y: torch.Tensor, dtype: Optional[torch.dtype]) -> torch.Tensor:
+def _cast_wavelet_dtype(y: torch.Tensor, dtype: torch.dtype | None) -> torch.Tensor:
     return y.to(dtype if dtype is not None else torch.get_default_dtype())
 
 
 def _expand_to_shape(y: torch.Tensor, shape: _Shape) -> torch.Tensor:
-    """Add leading dimensions to a ``[nt]`` wavelet, without copying.
-
-    Args:
-        y: The one-dimensional wavelet, of length ``nt``.
-        shape: The leading dimensions to add, as described in the wavelet
-            builders' ``shape`` argument. ``None`` returns ``y`` unchanged.
-
-    Returns:
-        ``y`` itself if ``shape`` is ``None``, otherwise a
-        :meth:`torch.Tensor.expand` view of shape ``[*shape, nt]``.
-
-    Raises:
-        DeepwaveTypeError: If ``shape`` is not ``None``, an int, or a
-            sequence of ints.
-        DeepwaveValueError: If any entry of ``shape`` is not positive.
-
-    """
     if shape is None:
         return y
     if isinstance(shape, bool):
@@ -204,14 +190,43 @@ def _expand_to_shape(y: torch.Tensor, shape: _Shape) -> torch.Tensor:
     return y.expand(*dims, y.shape[-1])
 
 
+def _validate_wavelet_dtype(dtype: torch.dtype | None) -> torch.dtype | None:
+    if dtype is None:
+        return None
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise _DeepwaveTypeError(
+            f"dtype must be a floating-point torch.dtype or None, got {dtype!r}."
+        )
+    return dtype
+
+
+def _resolve_time_params(
+    nt: int, dt: float, peak_time: float | None, dtype: torch.dtype | None = None
+) -> tuple[int, float, float, bool]:
+    _validate_wavelet_dtype(dtype)
+    nt_i = _check_strict_int(nt, "nt", min_value=0)
+    dt_f = _check_strict_float(dt, "dt")
+    if dt_f == 0.0:
+        raise _DeepwaveValueError("dt cannot be zero or nonfinite.")
+    peak_was_defaulted = peak_time is None
+    resolved_peak = (
+        nt_i * dt_f / 2
+        if peak_time is None
+        else _check_strict_float(peak_time, "peak_time")
+    )
+    if not math.isfinite(resolved_peak):
+        raise _DeepwaveValueError("peak_time must be finite.")
+    return nt_i, dt_f, resolved_peak, peak_was_defaulted
+
+
 def ricker(
     freq: float,
     nt: int = _REQUIRED,
     dt: float = _REQUIRED,
-    peak_time: Optional[float] = None,
-    dtype: Optional[torch.dtype] = None,
+    peak_time: float | None = None,
+    dtype: torch.dtype | None = None,
     *,
-    length: Optional[int] = None,
+    length: int | None = None,
     shape: _Shape = None,
 ) -> torch.Tensor:
     """Return a Ricker wavelet with the specified central frequency.
@@ -253,8 +268,9 @@ def ricker(
             passing the view to one directly is safe.
 
     Returns:
-        A PyTorch tensor representing the Ricker wavelet, of shape ``[nt]``,
-        or ``[*shape, nt]`` if ``shape`` was given.
+        A CPU PyTorch tensor representing the Ricker wavelet, of shape ``[nt]``,
+        or ``[*shape, nt]`` if ``shape`` was given. There is no ``device=``
+        argument; call ``.to(device)`` when running on a GPU.
 
     Raises:
         TypeError: If ``nt`` (or its deprecated ``length`` alias) or ``dt``
@@ -265,9 +281,7 @@ def ricker(
             ``shape`` is not positive.
 
     """
-    if not math.isfinite(freq) or freq <= 0:
-        raise _DeepwaveValueError("freq must be positive and finite.")
-
+    freq = _check_strict_float(freq, "freq", positive=True)
     if length is not None:
         _warn_deprecated_name("length", "nt", stacklevel=2)
         if nt is not _REQUIRED and nt is not None:
@@ -275,24 +289,17 @@ def ricker(
                 "Pass only nt, not both nt and the deprecated length."
             )
         nt = length
-    del length
-    # ``None`` counts as "not given" as well as the sentinel: ``nt`` and
-    # ``dt`` were declared ``Optional`` before they became required, so
-    # threading an unset config or argparse default straight through is a
-    # real call shape, and it must get the clear missing-argument error
-    # rather than a raw ``TypeError`` from the arithmetic below.
     if nt is _REQUIRED or nt is None:
         raise _DeepwaveTypeError("ricker() missing required argument: 'nt'")
     if dt is _REQUIRED or dt is None:
         raise _DeepwaveTypeError("ricker() missing required argument: 'dt'")
-    if not math.isfinite(dt) or dt == 0:
-        raise _DeepwaveValueError("dt cannot be zero or nonfinite.")
-
-    peak_was_defaulted = peak_time is None
-    if peak_time is None:
-        peak_time = nt * dt / 2
-    if not math.isfinite(peak_time):
-        raise _DeepwaveValueError("peak_time must be finite.")
+    nt, dt, peak_time, peak_was_defaulted = _resolve_time_params(
+        nt, dt, peak_time, dtype
+    )
+    if nt == 0:
+        return _expand_to_shape(
+            torch.empty(0, dtype=dtype or torch.get_default_dtype()), shape
+        )
 
     if _dimensionless_fallback_needed(
         (freq,),
@@ -306,56 +313,24 @@ def ricker(
         u = _dimensionless_time(freq, nt, dt, peak_time, peak_was_defaulted)
         exponent = (math.pi * u) ** 2
         decay = torch.exp(-exponent)
-        ordinary_value = (1 - 2 * exponent) * decay
-        # Very remote tails are mathematically zero. Avoid inf * 0 becoming
-        # NaN after exponent underflow or a squared dimensionless coordinate.
-        y = torch.where((decay == 0) | ~torch.isfinite(exponent), 0, ordinary_value)
+        y = torch.where(
+            (decay == 0) | ~torch.isfinite(exponent), 0, (1 - 2 * exponent) * decay
+        )
         y = _cast_wavelet_dtype(y, dtype)
     else:
         t: torch.Tensor = torch.arange(float(nt), dtype=dtype) * dt - peak_time
         y = (1 - 2 * math.pi**2 * freq**2 * t**2) * torch.exp(
-            -(math.pi**2) * freq**2 * t**2,
+            -(math.pi**2) * freq**2 * t**2
         )
         if dtype is not None:
             y = y.to(dtype)
     return _expand_to_shape(y, shape)
 
 
-#: The largest end-of-record amplitude, relative to a tone burst's own unit
-#: peak, that :func:`tone_burst` treats as rounding rather than truncation.
-#: A burst that fits inside its record is exactly zero at both ends, because
-#: the taper is applied with a hard window, so this only has to absorb
-#: float32 noise.
-_TRUNCATION_TOLERANCE = 0.01
-
-
 def _warn_if_burst_is_truncated(
-    y: torch.Tensor,
-    freq: float,
-    n_cycles: float,
-    nt: int,
-    dt: float,
+    y: torch.Tensor, freq: float, n_cycles: float, nt: int, dt: float
 ) -> None:
-    """Warns when the record is too short to hold the whole tone burst.
-
-    A tone burst is zero outside its window, so a first or last sample that
-    is not zero means the record starts or stops part-way through the
-    burst's own oscillation. That is a step discontinuity, and its spectrum
-    is broad: the caller asked for a narrow-band excitation and would get a
-    broadband one, silently. Measuring the end samples rather than comparing
-    times keeps the test exact for every taper and both signs of the
-    truncation.
-
-    Args:
-        y: The finished one-dimensional wavelet, before any expansion.
-        freq: The burst's centre frequency, for the message.
-        n_cycles: The number of cycles in the burst, for the message.
-        nt: The number of time samples.
-        dt: The time sample spacing.
-
-    """
-    leading = float(y[0].abs())
-    trailing = float(y[-1].abs())
+    leading, trailing = float(y[0].abs()), float(y[-1].abs())
     if max(leading, trailing) <= _TRUNCATION_TOLERANCE:
         return
     ends = []
@@ -364,20 +339,19 @@ def _warn_if_burst_is_truncated(
     if trailing > _TRUNCATION_TOLERANCE:
         ends.append(f"end (last sample {trailing:.3g}, not 0)")
     duration = n_cycles / freq
-    # Both containment conditions with the default record-centred peak_time:
-    # nt * dt >= duration puts the leading edge at or after t = 0, and
-    # nt * dt >= duration + 2 * dt keeps the trailing edge on or before the
-    # last sample.
-    suggested_nt = math.ceil(duration / abs(dt)) + 2
+    ratio = duration / abs(dt)
+    suggested_clause = (
+        f" (nt >= {math.ceil(ratio) + 2} at this dt)" if math.isfinite(ratio) else ""
+    )
     _warn_at_user_call(
         "tone_burst is truncated at the "
         + " and the ".join(ends)
         + f" of the record. The burst lasts n_cycles / freq = {duration:.6g}, "
-        f"but the record is only nt * dt = {nt * dt:.6g} long, so it cannot "
+        f"but the record is only nt * |dt| = {nt * abs(dt):.6g} long, so it cannot "
         "hold the whole burst: the wavelet jumps from zero to its truncated "
         "value in one sample, which radiates broadband energy that the "
         "chosen freq and n_cycles were meant to exclude. Either lengthen the "
-        f"record (nt >= {suggested_nt} at this dt) or shorten the burst "
+        f"record{suggested_clause} or shorten the burst "
         "(smaller n_cycles, or higher freq). If the truncation is "
         "deliberate, silence this with warnings.filterwarnings on the "
         "message.",
@@ -392,8 +366,8 @@ def tone_burst(
     *,
     nt: int,
     dt: float,
-    peak_time: Optional[float] = None,
-    dtype: Optional[torch.dtype] = None,
+    peak_time: float | None = None,
+    dtype: torch.dtype | None = None,
     window: str = _windows.DEFAULT,
     shape: _Shape = None,
 ) -> torch.Tensor:
@@ -478,44 +452,40 @@ def tone_burst(
             of ``shape`` is not positive.
 
     """
-    if not math.isfinite(dt) or dt == 0:
-        raise _DeepwaveValueError("dt cannot be zero or nonfinite.")
-    if not math.isfinite(freq) or freq <= 0:
-        raise _DeepwaveValueError("freq must be positive and finite.")
-    if not math.isfinite(n_cycles) or n_cycles <= 0:
-        raise _DeepwaveValueError("n_cycles must be positive and finite.")
+    freq = _check_strict_float(freq, "freq", positive=True)
+    n_cycles = _check_strict_float(n_cycles, "n_cycles", positive=True)
+    nt, dt, peak_time, peak_was_defaulted = _resolve_time_params(
+        nt, dt, peak_time, dtype
+    )
+    _windows.canonicalize(window)
+    if nt == 0:
+        return _expand_to_shape(
+            torch.empty(0, dtype=dtype or torch.get_default_dtype()), shape
+        )
 
     duration = n_cycles / freq
-    peak_was_defaulted = peak_time is None
-    if peak_time is None:
-        peak_time = nt * dt / 2
-    if not math.isfinite(peak_time):
-        raise _DeepwaveValueError("peak_time must be finite.")
-
     if _dimensionless_fallback_needed(
         (freq,), dt, peak_time, peak_was_defaulted, nt, dtype, phase_factor=2 * math.pi
     ):
         u = _dimensionless_time(freq, nt, dt, peak_time, peak_was_defaulted)
         tau = u / n_cycles
-        in_window = tau.abs() <= 0.5
-        envelope = _windows.weights(2 * tau, window)
-        carrier = torch.sin(2 * math.pi * u)
-        y = torch.where(in_window, envelope * carrier, torch.zeros_like(u))
+        y = torch.where(
+            tau.abs() <= 0.5,
+            _windows.weights(2 * tau, window) * torch.sin(2 * math.pi * u),
+            torch.zeros_like(u),
+        )
         y = _cast_wavelet_dtype(y, dtype)
     else:
         t = torch.arange(float(nt), dtype=dtype) * dt - peak_time
-        tau = t / duration  # normalised time in [-0.5, 0.5] within the window
-        in_window = tau.abs() <= 0.5
-
-        # tau in [-0.5, 0.5] maps onto _windows' symmetric [-1, 1] coordinate.
-        envelope = _windows.weights(2 * tau, window)
-
-        carrier = torch.sin(2 * math.pi * freq * t)
-        y = torch.where(in_window, envelope * carrier, torch.zeros_like(t))
+        tau = t / duration
+        y = torch.where(
+            tau.abs() <= 0.5,
+            _windows.weights(2 * tau, window) * torch.sin(2 * math.pi * freq * t),
+            torch.zeros_like(t),
+        )
         if dtype is not None:
             y = y.to(dtype)
-    if nt > 0:
-        _warn_if_burst_is_truncated(y, freq, n_cycles, nt, dt)
+    _warn_if_burst_is_truncated(y, freq, n_cycles, nt, dt)
     return _expand_to_shape(y, shape)
 
 
@@ -525,8 +495,8 @@ def gaussian_pulse(
     *,
     nt: int,
     dt: float,
-    peak_time: Optional[float] = None,
-    dtype: Optional[torch.dtype] = None,
+    peak_time: float | None = None,
+    dtype: torch.dtype | None = None,
     shape: _Shape = None,
 ) -> torch.Tensor:
     r"""Return a Gaussian-modulated sinusoid with a prescribed bandwidth.
@@ -590,18 +560,17 @@ def gaussian_pulse(
             not positive, or if any entry of ``shape`` is not positive.
 
     """
-    if not math.isfinite(dt) or dt == 0:
-        raise _DeepwaveValueError("dt cannot be zero or nonfinite.")
-    if not math.isfinite(freq) or freq <= 0:
-        raise _DeepwaveValueError("freq must be positive and finite.")
-    if not math.isfinite(bandwidth_frac) or bandwidth_frac <= 0:
-        raise _DeepwaveValueError("bandwidth_frac must be positive and finite.")
-
-    peak_was_defaulted = peak_time is None
-    if peak_time is None:
-        peak_time = nt * dt / 2
-    if not math.isfinite(peak_time):
-        raise _DeepwaveValueError("peak_time must be finite.")
+    freq = _check_strict_float(freq, "freq", positive=True)
+    bandwidth_frac = _check_strict_float(
+        bandwidth_frac, "bandwidth_frac", positive=True
+    )
+    nt, dt, peak_time, peak_was_defaulted = _resolve_time_params(
+        nt, dt, peak_time, dtype
+    )
+    if nt == 0:
+        return _expand_to_shape(
+            torch.empty(0, dtype=dtype or torch.get_default_dtype()), shape
+        )
 
     gaussian_scale = math.pi * freq * bandwidth_frac
     if _dimensionless_fallback_needed(
@@ -617,9 +586,11 @@ def gaussian_pulse(
         u = _dimensionless_time(freq, nt, dt, peak_time, peak_was_defaulted)
         exponent = (math.pi**2 / (4 * math.log(2))) * (bandwidth_frac * u) ** 2
         envelope = torch.exp(-exponent)
-        carrier = torch.cos(2 * math.pi * u)
-        product = envelope * carrier
-        y = torch.where((envelope == 0) | ~torch.isfinite(exponent), 0, product)
+        y = torch.where(
+            (envelope == 0) | ~torch.isfinite(exponent),
+            0,
+            envelope * torch.cos(2 * math.pi * u),
+        )
         y = _cast_wavelet_dtype(y, dtype)
     else:
         a = gaussian_scale**2 / (4 * math.log(2))
@@ -638,8 +609,8 @@ def ormsby(
     *,
     nt: int,
     dt: float,
-    peak_time: Optional[float] = None,
-    dtype: Optional[torch.dtype] = None,
+    peak_time: float | None = None,
+    dtype: torch.dtype | None = None,
     shape: _Shape = None,
 ) -> torch.Tensor:
     r"""Return an Ormsby wavelet with the specified four corner frequencies.
@@ -715,8 +686,10 @@ def ormsby(
             is not positive.
 
     """
-    if not math.isfinite(dt) or dt == 0:
-        raise _DeepwaveValueError("dt cannot be zero or nonfinite.")
+    f1 = _check_strict_float(f1, "f1", finite=False)
+    f2 = _check_strict_float(f2, "f2", finite=False)
+    f3 = _check_strict_float(f3, "f3", finite=False)
+    f4 = _check_strict_float(f4, "f4", finite=False)
     if not all(math.isfinite(f) for f in (f1, f2, f3, f4)) or not (
         0 < f1 < f2 < f3 < f4
     ):
@@ -724,12 +697,13 @@ def ormsby(
             "Corner frequencies must satisfy 0 < f1 < f2 < f3 < f4, got "
             f"f1={f1}, f2={f2}, f3={f3}, f4={f4}."
         )
-
-    peak_was_defaulted = peak_time is None
-    if peak_time is None:
-        peak_time = nt * dt / 2
-    if not math.isfinite(peak_time):
-        raise _DeepwaveValueError("peak_time must be finite.")
+    nt, dt, peak_time, peak_was_defaulted = _resolve_time_params(
+        nt, dt, peak_time, dtype
+    )
+    if nt == 0:
+        return _expand_to_shape(
+            torch.empty(0, dtype=dtype or torch.get_default_dtype()), shape
+        )
 
     freqs = (f1, f2, f3, f4)
     if _dimensionless_fallback_needed(
@@ -749,17 +723,29 @@ def ormsby(
         low = r2 * (
             (torch.sinc(x2) ** 2 - low_ratio**2 * torch.sinc(x1) ** 2) / (1 - low_ratio)
         )
+        # Normalise by the discrete sample peak when genuine samples exist;
+        # fall back to the exact analytic peak at t = 0 when all samples sit at
+        # sinc zeros or far-tail roundoff so we never divide by 0 (NaN) or
+        # amplify roundoff noise to 1.0.
         y = high - low
-        y = y / y.abs().max()
-        y = _cast_wavelet_dtype(y, dtype)
+        analytic_peak = (1.0 + r3) - r2 * (1.0 + low_ratio)
+        peak = float(y.abs().max().item())
+        eps = float(torch.finfo(y.dtype).eps)
+        scale = peak if peak > eps * analytic_peak else analytic_peak
+        y = _cast_wavelet_dtype(y / scale, dtype)
     else:
         t: torch.Tensor = torch.arange(float(nt), dtype=dtype) * dt - peak_time
 
         def _term(f: float) -> torch.Tensor:
-            return math.pi * f**2 * torch.sinc(f * t) ** 2
+            val: torch.Tensor = math.pi * f**2 * torch.sinc(f * t) ** 2
+            return val
 
         y = (_term(f4) - _term(f3)) / (f4 - f3) - (_term(f2) - _term(f1)) / (f2 - f1)
-        y = y / y.abs().max()
+        analytic_peak = math.pi * (f4 + f3 - f2 - f1)
+        peak = float(y.abs().max().item())
+        eps = float(torch.finfo(y.dtype).eps)
+        scale = peak if peak > eps * analytic_peak else analytic_peak
+        y = y / scale
         if dtype is not None:
             y = y.to(dtype)
     return _expand_to_shape(y, shape)

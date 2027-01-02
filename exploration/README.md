@@ -6,9 +6,9 @@ adaptation. Preserved tests and measurements describe historical experiments,
 not qualification of the supported release.
 
 - [Deferred propagators](deferred_propagators/README.md): elastic TTI needs
-  independent heterogeneous interface and vacuum-gradient physics; viscoelastic
-  needs an explicit constitutive and Q contract. The linked notes preserve the
-  specific reasons for deferral.
+  independent heterogeneous interface and vacuum-gradient physics. Viscoelastic
+  graduated into the supported release in v0.2.0; the linked notes preserve the
+  historical deferral context.
 - [Domain decomposition](domain_decomposition/README.md): scalar slab sources,
   tests and lessons, including a PML-corner instability. Sequential slabs do not
   reduce memory or provide multiple-device execution.

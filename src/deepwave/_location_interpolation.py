@@ -6,7 +6,8 @@ from typing import Optional, Union, cast
 
 import torch
 
-from deepwave import _common
+from deepwave import _engine
+from deepwave._engine import validation as _validation
 from deepwave._exceptions import (
     DEPRECATION_REMOVAL_VERSION as _DEPRECATION_REMOVAL_VERSION,
 )
@@ -15,41 +16,34 @@ from deepwave._exceptions import (
     DeepwaveRuntimeError,
     DeepwaveTypeError,
     DeepwaveValueError,
+    DeepwaveWarning,
     MigrationWarning,
+    warn_at_user_call,
 )
 from deepwave.types import ON_NODE_TOLERANCE
 
 __all__ = ["Hicks"]
 
-# The node-proximity tolerance, in cells. Single-sourced from the public
-# ``deepwave.ON_NODE_TOLERANCE`` so that the value the propagators route on
-# and the value users are told about cannot drift apart. Its numeric value
-# (1e-5) is unchanged, and is also ``Hicks``' default ``eps`` -- the same
-# default v0.0.27 shipped.
 _DEFAULT_EPS = ON_NODE_TOLERANCE
-
+_MAX_COORD_MAG = float(1 << 52)
 _LOCATION_INTERPOLATION_MODES = ("auto", "hicks", "none")
-
-#: The largest fractional part, in cells, that Deepwave 0.0.27 accepted in a
-#: float source or receiver coordinate. It truncated anything within this of
-#: the cell below and rejected the rest, so a coordinate whose fractional part
-#: lies in ``(eps, this]`` is exactly the one that a released Deepwave took and
-#: that this release now interpolates instead -- the same call, different
-#: numbers. Reproduced here as the migration warning's condition, not as a
-#: tolerance anything routes on.
 _V0027_TRUNCATION_LIMIT = 0.1
-
-#: The once-per-process key of the truncated-float-coordinate migration
-#: warning. One key for all nine propagators and both sides of the survey:
-#: the cause is the change of meaning, which is the same wherever it is met.
 _TRUNCATED_COORDINATE_CAUSE = "migration:truncated-float-coordinate"
+_STENCIL_CAUSE = "migration:hicks-stencil-indices"
+_KAISER_BETAS = (0.0, 1.84, 3.04, 4.14, 5.26, 6.40, 7.51, 8.56, 9.56, 10.64)
+_LOCATION_UNITS_HINT = (
+    "Locations are grid-cell indices, not physical distances -- if you have "
+    "coordinates in metres (or another physical unit), divide by "
+    "grid_spacing first. Negative indices are not supported, except the "
+    "sentinel deepwave.IGNORE_LOCATION (currently "
+    f"{_engine.IGNORE_LOCATION}), which marks an unused source/receiver slot."
+)
 
 
 def _offset_tensor(
-    offset: Optional[list[float]],
-    locations: torch.Tensor,
-) -> Optional[torch.Tensor]:
-    """Build a broadcastable offset tensor in the dtype/device of ``locations``."""
+    offset: list[float] | None, locations: torch.Tensor
+) -> torch.Tensor | None:
+    """Build a broadcastable offset tensor in ``locations``' dtype and device."""
     if offset is None or all(o == 0 for o in offset):
         return None
     return torch.tensor(offset, dtype=locations.dtype, device=locations.device)
@@ -57,7 +51,7 @@ def _offset_tensor(
 
 def _has_off_node_coord(
     locations: torch.Tensor,
-    offset: Optional[list[float]],
+    offset: list[float] | None,
     eps: float,
     *,
     warn_truncated: bool = False,
@@ -77,44 +71,27 @@ def _has_off_node_coord(
     device synchronisation: on CUDA this function performs exactly one either
     way.
     """
-    shifted = locations
-    offset_t = _offset_tensor(offset, locations)
-    if offset_t is not None:
-        shifted = locations - offset_t
-    frac = (shifted - shifted.round()).abs()
-    valid = locations != float(_common.IGNORE_LOCATION)
-    off_node = (frac > eps) & valid
-    if not warn_truncated:
-        return bool(off_node.any())
-    # The fractional part Deepwave 0.0.27 would have discarded, measured on
-    # the coordinate the user passed rather than on the component-shifted one:
-    # that release had no component offset, and truncated what it was given.
-    truncated = locations - locations.floor()
-    in_band = (truncated > eps) & (truncated <= _V0027_TRUNCATION_LIMIT)
-    answers = torch.stack((off_node.any(), (off_node & in_band).any()))
-    any_off_node, any_truncated = answers.tolist()
+    with _engine._base_level_dispatch():  # noqa: SLF001
+        raw_loc = _engine.unwrap_functorch(locations)
+        offset_t = _offset_tensor(offset, raw_loc)
+        shifted = raw_loc - offset_t if offset_t is not None else raw_loc
+        frac = (shifted - shifted.round()).abs()
+        valid = raw_loc != float(_engine.IGNORE_LOCATION)
+        off_node = (frac > eps) & valid
+        if not warn_truncated:
+            return bool(off_node.any())
+        truncated = raw_loc - raw_loc.floor()
+        in_band = (truncated > eps) & (truncated <= _V0027_TRUNCATION_LIMIT)
+        answers = torch.stack((off_node.any(), (off_node & in_band).any()))
+        any_off_node, any_truncated = answers.tolist()
     if any_truncated:
         _warn_truncated_coordinate_migration(eps)
     return bool(any_off_node)
 
 
 def _warn_truncated_coordinate_migration(eps: float) -> None:
-    """Warns that a float coordinate is interpolated where 0.0.27 truncated it.
-
-    Deepwave 0.0.27 accepted a float source or receiver coordinate whose
-    fractional part was at most :data:`_V0027_TRUNCATION_LIMIT` cells and
-    silently truncated it to the cell below, and rejected anything further
-    off-node. Such a coordinate is now placed where it was asked for, by
-    interpolating it (see :class:`Hicks`), so the same call gives different
-    numbers from that release. The warning says so once, and names the one
-    expression that reproduces the old placement exactly.
-
-    Args:
-        eps: The on-node tolerance this call routed on, below which the
-            coordinate is snapped to its node and nothing changes.
-
-    """
-    _common._warn_once_per_cause(  # noqa: SLF001
+    """Warn once when a float coordinate is interpolated where 0.0.27 truncated it."""
+    _engine._warn_once_per_cause(  # noqa: SLF001
         _TRUNCATED_COORDINATE_CAUSE,
         "a float source or receiver coordinate lies more than "
         f"{eps} cells off its grid node but no more than "
@@ -136,28 +113,10 @@ def _warn_truncated_coordinate_migration(eps: float) -> None:
 
 
 def _warn_hicks_dtype_migration(default_dtype: torch.dtype) -> None:
-    """Warns that omitted ``Hicks(dtype=)`` follows the default dtype now.
-
-    Deepwave 0.0.27 built the interpolation weights in ``float32`` whatever
-    ``torch.get_default_dtype`` said; the default is now that dtype. Under the
-    stock ``float32`` default the two are the same call and nothing is said.
-    Under any other default the weights are built in that dtype instead, which
-    is a different rounding path for the same window, so it is said out loud
-    once, with the one argument that restores the old build exactly.
-
-    This warning is about the rounding of the weights only. Whether the
-    *window* -- the integer cells the weights are applied to -- differs from
-    0.0.27's is a separate question, answered per window by
-    :func:`_warn_if_stencil_changed`, whose comparison is made in the dtype
-    that release would have used rather than in the current default.
-
-    Args:
-        default_dtype: The dtype the omitted argument resolved to.
-
-    """
+    """Warn once when omitted ``Hicks(dtype=)`` follows a non-float32 default dtype."""
     if default_dtype is torch.float32:
         return
-    _common._warn_once_per_cause(  # noqa: SLF001
+    _engine._warn_once_per_cause(  # noqa: SLF001
         f"migration:hicks-default-dtype:{default_dtype}",
         f"Hicks was built with no dtype= and the default dtype is "
         f"{default_dtype}, so its interpolation weights are built in "
@@ -180,10 +139,10 @@ def _warn_hicks_dtype_migration(default_dtype: torch.dtype) -> None:
 
 
 def _should_interpolate(
-    locations: Optional[torch.Tensor],
+    locations: torch.Tensor | None,
     mode: str = "auto",
     eps: float = _DEFAULT_EPS,
-    offset: Optional[list[float]] = None,
+    offset: list[float] | None = None,
 ) -> bool:
     """Decide whether source/receiver locations need Hicks interpolation.
 
@@ -225,33 +184,40 @@ def _should_interpolate(
     if mode not in _LOCATION_INTERPOLATION_MODES:
         raise DeepwaveValueError(
             "location_interpolation must be one of "
-            f"{_LOCATION_INTERPOLATION_MODES}, got {mode!r}.",
+            f"{_LOCATION_INTERPOLATION_MODES}, got {mode!r}."
         )
-    if locations is None or mode == "none":
+    if locations is None:
+        return False
+    if mode == "none":
+        if locations.is_floating_point() and locations.requires_grad:
+            raise DeepwaveValueError(
+                "location_interpolation='none' cannot differentiate with "
+                "respect to floating-point locations (requires_grad=True); "
+                "use location_interpolation='auto' or 'hicks'."
+            )
         return False
     if mode == "hicks":
         return True
     if not locations.is_floating_point() or locations.numel() == 0:
         return False
-    # A float location Tensor that requires grad always interpolates in auto
-    # mode: only the interpolated (differentiable Hicks) path can carry
-    # gradients back to the positions, and snapping an on-node point to the
-    # exact integer path would silently sever them (or, during gradient-based
-    # position optimisation, make the gradient vanish whenever a point lands
-    # exactly on a node).
     if locations.requires_grad:
         return True
-    # Ignored coordinates (the IGNORE_LOCATION sentinel) must not force
-    # interpolation; the on-node test excludes them (relevant when an offset
-    # shift gives the sentinel a non-zero fractional part).
-    #
-    # ``warn_truncated`` only on this path, which is the only one a v0.0.27
-    # call can reach: ``location_interpolation`` did not exist in that release,
-    # so a call that names ``"hicks"`` or ``"none"`` has already been rewritten
-    # for this one, and a location Tensor that requires grad could not carry a
-    # gradient there at all. The migration question is therefore asked exactly
-    # where it can be answered without a second read of the coordinates.
     return _has_off_node_coord(locations, offset, eps, warn_truncated=True)
+
+
+def _i0_sqrt_smooth(beta: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    """Evaluate ``I_0(beta * sqrt(u))`` smoothly across ``u = 0`` for all AD orders."""
+    near_zero = u.abs() < 1e-3
+    # Power series I_0(beta*sqrt(u)) = sum_{k=0}^{7} (beta^2 * u / 4)^k / (k!)^2
+    # is exact to < 4e-21 for |u| < 1e-3, beta <= 12.6 and C-infinity at u = 0.
+    w = (beta * beta * 0.25) * torch.where(near_zero, u, torch.zeros_like(u))
+    series = torch.ones_like(w)
+    term = torch.ones_like(w)
+    for k in range(1, 8):
+        term = term * (w / float(k * k))
+        series = series + term
+    u_pos = torch.where(near_zero, torch.ones_like(u), u.clamp(min=0.0))
+    return torch.where(near_zero, series, torch.i0(beta * u_pos.sqrt()))
 
 
 def _hicks_window_weights(
@@ -275,17 +241,10 @@ def _hicks_window_weights(
     historical inline form so the default (non-differentiable) path stays
     bit-for-bit unchanged.
 
-    ``grad_safe=True`` (the differentiable path) adds a tiny floor inside the
-    Kaiser square root: at an exactly on-node location the window edge point has
-    ``x = +-halfwidth`` so ``u = 1 - (x/halfwidth)**2 = 0``, and although the
-    composition ``i0(beta*sqrt(u))`` is smooth in ``u`` (``i0`` is even, so the
-    true weight derivative is finite), autograd differentiates through
-    ``sqrt(0)`` whose infinite slope turns the backward pass into ``0 * inf =
-    NaN``. Evaluating ``sqrt(u + 1e-30)`` instead leaves the forward values
-    unchanged (``1e-30`` is far below one ulp of any ``u`` that is not exactly
-    zero, and ``i0(beta*1e-15) == 1.0 == i0(0)`` in both float32 and float64)
-    while the backward pass converges to the correct analytic limit
-    ``d i0(beta*sqrt(u))/du -> beta**2/4`` as ``u -> 0``.
+    ``grad_safe=True`` (the differentiable path) evaluates the Kaiser window
+    near ``u = 1 - (x/halfwidth)**2 = 0`` with its exact even power series
+    in ``u`` rather than differentiating ``sqrt(u)`` at ``u = 0``, making
+    first-, second-, and higher-order derivatives finite at on-node locations.
 
     Args:
         x: The window-node offsets (``grid node - location``) as a tensor.
@@ -294,27 +253,43 @@ def _hicks_window_weights(
         monopole: If True, monopole weights; otherwise dipole (derivative)
             weights along this dimension.
         eps: Small value to prevent division by zero in the dipole expression.
-        grad_safe: If True, guard the Kaiser square root so the backward pass
-            is finite at on-node locations (see above). Only used by the
-            differentiable path; the default path keeps the historical
-            expression bit-for-bit.
+        grad_safe: If True, use the C-infinity series around ``u = 0`` so
+            1st- and 2nd-order backward passes are finite at on-node locations.
+            Only used by the differentiable path; the default path keeps the
+            historical expression bit-for-bit.
 
     Returns:
         A 1-D tensor of weights, the same length as ``x``.
 
     """
     u = 1 - (x / halfwidth) ** 2
-    if grad_safe:
-        u = u + 1e-30
-    if monopole:
+    if monopole and not grad_safe:
+        # Keep the historical (sinc * i0) / i0(beta) association bit-identical
+        # for the default non-differentiable path.
         return torch.sinc(x) * torch.i0(beta * u.sqrt()) / torch.i0(beta)
-    return (
-        (torch.cos(math.pi * x) - torch.sinc(x))
-        / (x**2 + eps)
-        * x
-        * torch.i0(beta * u.sqrt())
-        / torch.i0(beta)
+    window = (
+        _i0_sqrt_smooth(beta, u) / torch.i0(beta)
+        if grad_safe
+        else torch.i0(beta * u.sqrt()) / torch.i0(beta)
     )
+    if monopole:
+        # PyTorch's torch.sinc 2nd-order backward produces NaN at x == 0; use
+        # the exact even Taylor series on |x| < 1e-3 (error < 3e-33 in f64).
+        small = x.abs() < 1e-3
+        x_safe = torch.where(small, torch.ones_like(x), x)
+        px2 = (math.pi * torch.where(small, x, torch.zeros_like(x))) ** 2
+        sinc_taylor = 1.0 - px2 * (
+            1.0 / 6.0 - px2 * (1.0 / 120.0 - px2 * (1.0 / 5040.0 - px2 / 362880.0))
+        )
+        return torch.where(small, sinc_taylor, torch.sinc(x_safe)) * window
+    del eps
+    small = x.abs() < 1e-3
+    x_safe = torch.where(small, torch.ones_like(x), x)
+    x2 = x * x
+    pi2 = math.pi * math.pi
+    taylor = x * (-(pi2 / 3.0) + x2 * ((pi2 * pi2 / 30.0) - x2 * (pi2**3 / 840.0)))
+    exact = (torch.cos(math.pi * x_safe) - torch.sinc(x_safe)) / x_safe
+    return torch.where(small, taylor, exact) * window
 
 
 def _get_hicks_for_one_location_dim_differentiable(
@@ -362,23 +337,19 @@ def _get_hicks_for_one_location_dim_differentiable(
             the corresponding differentiable weights.
 
     """
-    floor_location = math.floor(float(location.detach()))
-    steps = torch.arange(-halfwidth + 1, halfwidth + 1, device=beta.device)
-    locations = (steps + floor_location).long()
-    x = steps.to(beta.dtype) - location + floor_location
-    weights = _hicks_window_weights(
-        x,
-        beta,
-        halfwidth,
-        monopole,
-        eps,
-        grad_safe=True,
-    )
+    with _engine._base_level_dispatch():  # noqa: SLF001
+        raw_loc = _engine.unwrap_functorch(location).detach()
+        if raw_loc.numel() != 1:
+            raise DeepwaveNotImplementedError(
+                "Hicks(differentiable=True) does not support torch.func.vmap "
+                "over batched locations."
+            )
+        floor_loc = math.floor(float(raw_loc))
+        steps = torch.arange(-halfwidth + 1, halfwidth + 1, device=beta.device)
+        locations = (steps + floor_loc).long()
+    x = steps.to(beta.dtype) - (location - floor_loc)
+    weights = _hicks_window_weights(x, beta, halfwidth, monopole, eps, grad_safe=True)
     return locations, weights
-
-
-#: The once-per-process key of the changed-stencil migration warning.
-_STENCIL_CAUSE = "migration:hicks-stencil-indices"
 
 
 def _v0027_stencil_indices(
@@ -388,49 +359,13 @@ def _v0027_stencil_indices(
     monopole: bool,
     eps: float,
 ) -> list[int]:
-    """The integer cells Deepwave 0.0.27 would have used for one dimension.
-
-    A faithful transcription of that release's own arithmetic, kept separate
-    from the working code so that the two cannot be confused. The point of it
-    is the line ``(location + x).long()``: 0.0.27 built the cell indices by
-    truncating a floating-point sum, which is one cell too low wherever the sum
-    landed a fraction of a ULP below an integer, and which truncates towards
-    zero rather than downwards for a negative coordinate. This release builds
-    them as ``floor(location) + arange(...)``, in integer arithmetic, which is
-    exact. Only the indices are reproduced; the weights are unchanged.
-
-    The window *before* any reflecting-surface folding is what is returned, on
-    both sides of the comparison: folding is driven by the window's own first
-    and last cell, so it can only move indices that this arithmetic has
-    already decided.
-
-    Every operation is performed on the CPU, on values that are already on the
-    host, so calling this never touches an accelerator and never synchronises
-    one.
-
-    Args:
-        location: The coordinate, in cells, in this dimension.
-        halfwidth: Halfwidth of the interpolation window.
-        dtype: The dtype 0.0.27 would have done this arithmetic in for this
-            call: whatever ``dtype=`` it was given, which defaulted to
-            ``torch.float`` (float32) and never consulted
-            :func:`torch.get_default_dtype`. Every tensor below names it
-            explicitly, so the reproduction does not follow the current
-            default dtype either.
-        monopole: Whether this dimension's weights are monopole weights.
-        eps: The on-node tolerance.
-
-    Returns:
-        The cell indices, in order.
-
-    """
+    """Return the integer cell indices Deepwave 0.0.27 used for one dimension."""
     if monopole and abs(location - round(location)) < eps:
-        # 0.0.27's single-cell shortcut for a monopole on a node, which it took
-        # whether or not the node lay on a reflecting surface.
         return [round(location)]
-    steps = torch.arange(-halfwidth + 1, halfwidth + 1, dtype=dtype)
-    x = steps - location + int(location)
-    return cast("list[int]", (location + x).long().tolist())
+    with _engine._base_level_dispatch():  # noqa: SLF001
+        steps = torch.arange(-halfwidth + 1, halfwidth + 1, dtype=dtype)
+        x = steps - location + int(location)
+        return cast("list[int]", (location + x).long().tolist())
 
 
 def _warn_if_stencil_changed(
@@ -441,39 +376,12 @@ def _warn_if_stencil_changed(
     monopole: bool,
     eps: float,
 ) -> None:
-    """Warns, at construction, when a window's cells differ from 0.0.27's.
-
-    Both index lists are built on the host from ``location`` alone, so nothing
-    is read back from the device and no synchronisation is added. Skipped
-    entirely once the warning has been emitted, so the cost is paid at most
-    once per process.
-
-    The comparison is made *before* any reflecting-surface folding, on both
-    sides, because folding is driven by the window's own first and last cell
-    and so can only move cells this arithmetic has already chosen. That is
-    deliberately conservative in one direction: where a surface folds the
-    differing cell away, the cells actually delivered can be identical and the
-    warning still fires. Saying so costs a reader one message; staying silent
-    would cost them the explanation of a changed number.
-
-    Args:
-        location: The coordinate, in cells, in this dimension, with any
-            component offset already removed.
-        floor_location: ``floor(location)``, the cell this release's window is
-            built about (its cells are ``floor_location + arange(-halfwidth +
-            1, halfwidth + 1)``).
-        halfwidth: Halfwidth of the interpolation window.
-        dtype: The dtype 0.0.27 would have built the weights in for this call
-            (see :func:`_v0027_stencil_indices`).
-        monopole: Whether this dimension's weights are monopole weights.
-        eps: The on-node tolerance.
-
-    """
+    """Warn once when exact integer Hicks stencil cells differ from 0.0.27's."""
     old = _v0027_stencil_indices(location, halfwidth, dtype, monopole, eps)
     new = [floor_location + step for step in range(-halfwidth + 1, halfwidth + 1)]
     if old == new:
         return
-    _common._warn_once_per_cause(  # noqa: SLF001
+    _engine._warn_once_per_cause(  # noqa: SLF001
         _STENCIL_CAUSE,
         f"the Hicks interpolation window for a coordinate at {location} cells "
         f"covers cells {new}, where Deepwave 0.0.27 and earlier would have "
@@ -493,7 +401,7 @@ def _warn_if_stencil_changed(
 
 
 def _get_hicks_for_one_location_dim(
-    hicks_weight_cache: dict[tuple[int, int, int], torch.Tensor],
+    hicks_weight_cache: dict[tuple[float, int, int], torch.Tensor],
     location: float,
     halfwidth: int,
     beta: torch.Tensor,
@@ -502,9 +410,9 @@ def _get_hicks_for_one_location_dim(
     size: int,
     monopole: bool = True,
     eps: float = _DEFAULT_EPS,
-    rigid_surface: Optional[list[bool]] = None,
+    rigid_surface: list[bool] | None = None,
     compare_v0027: bool = False,
-    v0027_dtype: Optional[torch.dtype] = None,
+    v0027_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Calculate Hicks interpolation locations and weights for one dimension.
 
@@ -560,7 +468,7 @@ def _get_hicks_for_one_location_dim(
     """
     if rigid_surface is None:
         rigid_surface = [False, False]
-    if not isinstance(halfwidth, int):
+    if isinstance(halfwidth, bool) or not isinstance(halfwidth, int):
         raise DeepwaveTypeError("halfwidth must be an int.")
     if halfwidth < 1 or halfwidth > 10:
         raise DeepwaveRuntimeError("halfwidth must be in [1, 10].")
@@ -572,129 +480,80 @@ def _get_hicks_for_one_location_dim(
         or not all(isinstance(f, (int, float)) for f in free_surface_loc)
     ):
         raise DeepwaveRuntimeError("extent must be a list of two floats.")
-    for s in range(2):
-        if free_surface[s] and rigid_surface[s]:
-            raise DeepwaveRuntimeError(
-                "a face cannot be both a free and a rigid surface."
-            )
+    if any(f and r for f, r in zip(free_surface, rigid_surface, strict=True)):
+        raise DeepwaveRuntimeError("a face cannot be both a free and a rigid surface.")
     surface = [free_surface[s] or rigid_surface[s] for s in range(2)]
-    if (surface[0] or surface[1]) and size <= 0:
+    if any(surface) and size <= 0:
         raise DeepwaveRuntimeError("n_grid_points must be positive.")
-    # A monopole sitting exactly on a grid node normally reduces to a single
-    # unit-weight cell. But if that node lies on (or beyond) a surface plane the
-    # image must still be applied (a free surface drops it, a rigid surface
-    # doubles it), so fall through to the folding branch in that case. The
-    # folding branch handles an on-node location correctly because its Kaiser
-    # weights are a unit spike at the node and zero elsewhere.
+
     snapped = round(location)
     on_surface = (surface[0] and snapped <= free_surface_loc[0]) or (
         surface[1] and snapped >= free_surface_loc[1]
     )
     if monopole and abs(location - snapped) < eps and not on_surface:
         locations = torch.tensor([location]).round().long().to(beta.device)
-        weights = torch.ones(1, dtype=beta.dtype, device=beta.device)
-    else:
-        # Centre the window with floor() (not int(), which truncates toward
-        # zero) so the fractional part stays in [0, 1) for negative locations
-        # too; otherwise the Kaiser argument can exceed the halfwidth and
-        # produce NaN weights. Negative locations arise when a staggered
-        # component offset shifts a near-origin point below zero.
-        floor_location = math.floor(location)
-        if compare_v0027 and not _common._already_warned_once(_STENCIL_CAUSE):  # noqa: SLF001
-            _warn_if_stencil_changed(
-                location,
-                floor_location,
-                halfwidth,
-                beta.dtype if v0027_dtype is None else v0027_dtype,
-                monopole,
-                eps,
-            )
-        key = (int((location - floor_location) / eps), halfwidth, int(monopole))
-        x = (
-            torch.arange(
-                -halfwidth + 1,
-                halfwidth + 1,
-                dtype=beta.dtype,
-                device=beta.device,
-            )
-            - location
-            + floor_location
-        )
-        locations = (
-            torch.arange(
-                -halfwidth + 1,
-                halfwidth + 1,
-                device=beta.device,
-            )
-            + floor_location
-        ).long()
+        return locations, torch.ones(1, dtype=beta.dtype, device=beta.device)
 
-        if key in hicks_weight_cache:
-            weights = hicks_weight_cache[key].clone()
-        else:
-            weights = _hicks_window_weights(x, beta, halfwidth, monopole, eps)
-            hicks_weight_cache[key] = weights.clone()
-        if surface[0]:
-            # <= (not <): a window cell can land exactly ON an integer
-            # surface plane (e.g. a custom interior free/rigid plane) with no
-            # cell extending past it; that on-plane cell still needs folding
-            # (zeroed for free, doubled for rigid) or it silently keeps its
-            # full, un-imaged weight.
-            if locations[0].item() <= free_surface_loc[0]:
-                # idx0: first index at, or on model side of, the surface
-                # idx1: first index strictly on the model side of the surface
-                # sign: -1 reflects with a flip (free), +1 without (rigid)
-                sign = -1.0 if free_surface[0] else 1.0
-                idx0 = math.ceil(free_surface_loc[0] - locations[0].item())
-                idx1 = idx0 + int(
-                    math.isclose(round(free_surface_loc[0]), free_surface_loc[0]),
-                )
-                flipped_weights = weights[:idx1].flip(0)
-                # Clip to the window: if the surface plane sits several cells
-                # inside the model (e.g. a custom plane, or an offset-shifted
-                # staggered plane), some images mirror past the far end of the
-                # window and cannot be represented here; drop them rather than
-                # raising. This only occurs for surfaces away from the model
-                # edge; edge-default planes always fit (exact imaging).
-                n = min(len(flipped_weights), len(weights) - idx0)
-                weights[idx0 : idx0 + n] += sign * flipped_weights[:n]
-                # Free surfaces zero (and so drop) an on-node surface point;
-                # rigid surfaces double and keep it.
-                start = idx1 if free_surface[0] else idx0
-                locations = locations[start:]
-                weights = weights[start:]
-            # Never emit a cell left of the model. With a regular grid the fold
-            # above already trims to the model; with a staggered offset the
-            # shifted surface plane can leave an out-of-model cell on its
-            # interior side, which is dropped here (see the Hicks staggered note).
-            in_model = locations >= 0
-            locations, weights = locations[in_model], weights[in_model]
-        if surface[1]:
-            # >= (not >): see the symmetric begin-face note above.
-            if locations[-1].item() >= free_surface_loc[1]:
-                sign = -1.0 if free_surface[1] else 1.0
-                idx0 = (
-                    len(weights)
-                    - 1
-                    - math.ceil(locations[-1].item() - free_surface_loc[1])
-                )
-                idx1 = idx0 - int(
-                    math.isclose(round(free_surface_loc[1]), free_surface_loc[1]),
-                )
-                flipped_weights = weights[idx1 + 1 :].flip(0)
-                # Clip to the window (see the begin-face note): images that
-                # mirror past the near end of the window are dropped instead of
-                # wrapping via a negative start index.
-                start_w = idx0 + 1 - len(flipped_weights)
+    floor_loc = math.floor(location)
+    if compare_v0027 and not _engine._already_warned_once(_STENCIL_CAUSE):  # noqa: SLF001
+        _warn_if_stencil_changed(
+            location,
+            floor_loc,
+            halfwidth,
+            beta.dtype if v0027_dtype is None else v0027_dtype,
+            monopole,
+            eps,
+        )
+    frac = float(location - floor_loc)
+    key = (round(frac, 12), halfwidth, int(monopole))
+    steps = torch.arange(-halfwidth + 1, halfwidth + 1, device=beta.device)
+    locations = (steps + floor_loc).long()
+    if key in hicks_weight_cache:
+        weights = hicks_weight_cache[key].clone()
+    else:
+        x = steps.to(beta.dtype) - frac
+        weights = _hicks_window_weights(x, beta, halfwidth, monopole, eps)
+        hicks_weight_cache[key] = weights.clone()
+
+    if surface[0]:
+        if len(locations) > 0 and locations[0].item() <= free_surface_loc[0]:
+            sign = -1.0 if free_surface[0] else 1.0
+            idx0 = math.ceil(free_surface_loc[0] - locations[0].item())
+            idx1 = idx0 + int(
+                math.isclose(round(free_surface_loc[0]), free_surface_loc[0])
+            )
+            if idx0 < len(weights):
+                flipped = weights[: min(idx1, len(weights))].flip(0)
+                n = min(len(flipped), len(weights) - idx0)
+                if n > 0:
+                    weights[idx0 : idx0 + n] += sign * flipped[:n]
+            start = min(idx1 if free_surface[0] else idx0, len(weights))
+            locations, weights = locations[start:], weights[start:]
+        in_model = locations >= 0
+        locations, weights = locations[in_model], weights[in_model]
+
+    if surface[1]:
+        if len(locations) > 0 and locations[-1].item() >= free_surface_loc[1]:
+            sign = -1.0 if free_surface[1] else 1.0
+            idx0 = (
+                len(weights) - 1 - math.ceil(locations[-1].item() - free_surface_loc[1])
+            )
+            idx1 = idx0 - int(
+                math.isclose(round(free_surface_loc[1]), free_surface_loc[1])
+            )
+            if idx0 >= 0:
+                flipped = weights[max(0, idx1 + 1) :].flip(0)
+                start_w = idx0 + 1 - len(flipped)
                 if start_w < 0:
-                    flipped_weights = flipped_weights[-start_w:]
+                    flipped = flipped[-start_w:]
                     start_w = 0
-                weights[start_w : idx0 + 1] += sign * flipped_weights
-                end = idx1 + 1 if free_surface[1] else idx0 + 1
-                locations = locations[:end]
-                weights = weights[:end]
-            in_model = locations < size
-            locations, weights = locations[in_model], weights[in_model]
+                if len(flipped) > 0:
+                    weights[start_w : idx0 + 1] += sign * flipped
+            end = max(0, idx1 + 1 if free_surface[1] else idx0 + 1)
+            locations, weights = locations[:end], weights[:end]
+        in_model = locations < size
+        locations, weights = locations[in_model], weights[in_model]
+
     return locations, weights
 
 
@@ -705,13 +564,14 @@ def _get_hicks_locations_and_weights(
     free_surfaces: list[bool],
     free_surface_locs: list[float],
     model_shape: list[int],
-    monopole: Union[torch.Tensor, bool] = True,
-    dipole_dim: Union[torch.Tensor, int] = 0,
+    monopole: torch.Tensor | bool = True,
+    dipole_dim: torch.Tensor | int = 0,
     eps: float = _DEFAULT_EPS,
-    offset: Optional[list[float]] = None,
-    rigid_surfaces: Optional[list[bool]] = None,
+    offset: list[float] | None = None,
+    rigid_surfaces: list[bool] | None = None,
     differentiable: bool = False,
-    v0027_dtype: Optional[torch.dtype] = None,
+    v0027_dtype: torch.dtype | None = None,
+    ignore_flags: list[list[bool]] | None = None,
 ) -> tuple[torch.Tensor, list[list[list[int]]], list[list[list[torch.Tensor]]]]:
     """Calculate Hicks interpolation locations and weights for all shots/sources.
 
@@ -749,6 +609,9 @@ def _get_hicks_locations_and_weights(
             for this call, used only by the changed-stencil comparison (see
             :func:`_get_hicks_for_one_location_dim`). ``None`` means
             ``beta.dtype``.
+        ignore_flags: Optional ``[n_shots][n_per_shot]`` boolean table marking
+            ignored entries so differentiable mode skips them without
+            evaluating Hicks weights on sentinel coordinates.
 
     Returns:
         Tuple[torch.Tensor, List[List[List[int]]], List[List[List[torch.Tensor]]]]:
@@ -762,101 +625,115 @@ def _get_hicks_locations_and_weights(
         rigid_surfaces = [False] * (2 * ndim)
     if differentiable and (any(free_surfaces) or any(rigid_surfaces)):
         raise DeepwaveNotImplementedError(
-            "differentiable=True does not support free or rigid surfaces.",
+            "differentiable=True does not support free or rigid surfaces."
         )
-    hicks_weight_cache: dict[tuple[int, int, int], torch.Tensor] = {}
+
+    cache: dict[tuple[float, int, int], torch.Tensor] = {}
     n_shots, n_per_shot, _ = locations.shape
+    with _engine._base_level_dispatch():  # noqa: SLF001
+        raw_beta = _engine.unwrap_functorch(beta).detach()
+        locs_cpu = (
+            None
+            if differentiable
+            else _engine.unwrap_functorch(locations).detach().cpu().tolist()
+        )
+        mono_list = (
+            _engine.unwrap_functorch(monopole).detach().cpu().bool().tolist()
+            if isinstance(monopole, torch.Tensor)
+            else None
+        )
+        dip_list = (
+            _engine.unwrap_functorch(dipole_dim).detach().cpu().long().tolist()
+            if isinstance(dipole_dim, torch.Tensor)
+            else None
+        )
+
     hicks_locations_list: list[list[tuple[int, ...]]] = []
     hicks_idxs: list[list[list[int]]] = []
     weights: list[list[list[torch.Tensor]]] = []
     n_per_shot_hicks = 0
-    for shotidx in range(n_shots):
-        shot_location_idxs: list[list[int]] = []
+
+    for s in range(n_shots):
+        shot_idxs: list[list[int]] = []
         shot_weights: list[list[torch.Tensor]] = []
-        n_hicks_locations = 0
         locations_dict: dict[tuple[int, ...], int] = {}
         for i in range(n_per_shot):
-            if isinstance(monopole, torch.Tensor):
-                monopole_i = bool(monopole[shotidx, i].item())
-            else:
-                monopole_i = monopole
-            if isinstance(dipole_dim, torch.Tensor):
-                dipole_dim_i = int(dipole_dim[shotidx, i].item())
-            else:
-                dipole_dim_i = dipole_dim
-            dim_locations: list[torch.Tensor] = []
+            if ignore_flags is not None and ignore_flags[s][i]:
+                shot_weights.append([])
+                shot_idxs.append([])
+                continue
+            mono_i = bool(mono_list[s][i]) if mono_list is not None else bool(monopole)
+            dip_i = int(dip_list[s][i]) if dip_list is not None else int(dipole_dim)
+            dim_locs_cpu: list[list[int]] = []
             dim_weights: list[torch.Tensor] = []
             for d in range(ndim):
-                # A dipole only takes its derivative weights along dipole_dim;
-                # every other dimension uses monopole weights.
-                dim_monopole = monopole_i or (dipole_dim_i != d)
+                dim_mono = mono_i or (dip_i != d)
                 if differentiable:
-                    locations_d, weights_d = (
-                        _get_hicks_for_one_location_dim_differentiable(
-                            locations[shotidx, i, d] - offset[d],
+                    loc_d, w_d = _get_hicks_for_one_location_dim_differentiable(
+                        locations[s, i, d] - offset[d], halfwidth, beta, dim_mono, eps
+                    )
+                else:
+                    if locs_cpu is None:
+                        raise AssertionError("locs_cpu missing on cached path")
+                    with _engine._base_level_dispatch():  # noqa: SLF001
+                        loc_d, w_d = _get_hicks_for_one_location_dim(
+                            cache,
+                            float(locs_cpu[s][i][d]) - offset[d],
                             halfwidth,
-                            beta,
-                            dim_monopole,
-                            eps,
+                            raw_beta,
+                            free_surfaces[2 * d : 2 * d + 2],
+                            [
+                                fl - offset[d]
+                                for fl in free_surface_locs[2 * d : 2 * d + 2]
+                            ],
+                            model_shape[d],
+                            dim_mono,
+                            eps=eps,
+                            rigid_surface=rigid_surfaces[2 * d : 2 * d + 2],
+                            compare_v0027=(
+                                offset[d] == 0.0
+                                and not any(rigid_surfaces[2 * d : 2 * d + 2])
+                            ),
+                            v0027_dtype=v0027_dtype,
                         )
+                with _engine._base_level_dispatch():  # noqa: SLF001
+                    dim_locs_cpu.append(
+                        _engine.unwrap_functorch(loc_d).detach().cpu().tolist()
                     )
-                else:
-                    locations_d, weights_d = _get_hicks_for_one_location_dim(
-                        hicks_weight_cache,
-                        float(locations[shotidx, i, d].item()) - offset[d],
-                        halfwidth,
-                        beta,
-                        free_surfaces[2 * d : 2 * d + 2],
-                        [fl - offset[d] for fl in free_surface_locs[2 * d : 2 * d + 2]],
-                        model_shape[d],
-                        dim_monopole,
-                        eps=eps,
-                        rigid_surface=rigid_surfaces[2 * d : 2 * d + 2],
-                        compare_v0027=(
-                            offset[d] == 0.0
-                            and not any(rigid_surfaces[2 * d : 2 * d + 2])
-                        ),
-                        v0027_dtype=v0027_dtype,
-                    )
-                dim_locations.append(locations_d)
-                dim_weights.append(weights_d)
+                dim_weights.append(w_d)
             shot_weights.append(dim_weights)
-            i_idxs: list[int] = []
-            cartesian = torch.cartesian_prod(*dim_locations)
-            if ndim == 1:
-                cartesian = cartesian.reshape(-1, 1)
-            for loc in cartesian:
-                loc_tuple = tuple(int(v) for v in loc)
-                if loc_tuple in locations_dict:
-                    i_idxs.append(locations_dict[loc_tuple])
-                else:
-                    locations_dict[loc_tuple] = n_hicks_locations
-                    i_idxs.append(n_hicks_locations)
-                    n_hicks_locations += 1
-            shot_location_idxs.append(i_idxs)
-        hicks_idxs.append(shot_location_idxs)
-        weights.append(shot_weights)
-        n_per_shot_hicks = max(n_per_shot_hicks, n_hicks_locations)
-        hicks_locations_list.append(list(locations_dict.keys()))
-    hicks_locations = (
-        torch.ones(
-            n_shots,
-            n_per_shot_hicks,
-            ndim,
-            dtype=torch.long,
-            device=locations.device,
-        )
-        * _common.IGNORE_LOCATION
-    )
-    for shotidx in range(n_shots):
-        for i, loc in enumerate(hicks_locations_list[shotidx]):
-            hicks_locations[shotidx, i] = torch.tensor(loc).to(locations.device)
 
+            combos: list[tuple[int, ...]] = [()]
+            for axis_locs in dim_locs_cpu:
+                combos = [(*prefix, int(c)) for prefix in combos for c in axis_locs]
+            i_idxs: list[int] = []
+            for loc_tuple in combos:
+                idx = locations_dict.get(loc_tuple)
+                if idx is None:
+                    idx = len(locations_dict)
+                    locations_dict[loc_tuple] = idx
+                i_idxs.append(idx)
+            shot_idxs.append(i_idxs)
+        hicks_idxs.append(shot_idxs)
+        weights.append(shot_weights)
+        n_per_shot_hicks = max(n_per_shot_hicks, len(locations_dict))
+        hicks_locations_list.append(list(locations_dict.keys()))
+
+    hicks_locations = torch.full(
+        (n_shots, n_per_shot_hicks, ndim),
+        _engine.IGNORE_LOCATION,
+        dtype=torch.long,
+        device=locations.device,
+    )
+    for s, shot_locs in enumerate(hicks_locations_list):
+        if shot_locs:
+            hicks_locations[s, : len(shot_locs)] = torch.tensor(
+                shot_locs, dtype=torch.long, device=locations.device
+            )
     return hicks_locations, hicks_idxs, weights
 
 
 def _describe_offset(offset: Sequence[float]) -> str:
-    """A human description of the field component sitting at ``offset``."""
     staggered = [d for d, value in enumerate(offset) if value != 0]
     if not staggered:
         return "the regular grid (pressure/wavefield nodes)"
@@ -866,9 +743,7 @@ def _describe_offset(offset: Sequence[float]) -> str:
 
 
 def _warn_on_offset_mismatch(
-    interpolator: "Hicks",
-    offset: Optional[list[float]],
-    kind: str,
+    interpolator: "Hicks", offset: list[float] | None, kind: str
 ) -> None:
     """Warns when a user-supplied ``Hicks`` was built for a different node.
 
@@ -897,10 +772,8 @@ def _warn_on_offset_mismatch(
     actual = list(interpolator.offset)
     if actual == expected:
         return
-    from deepwave import _common
-
-    displacement = [a - e for a, e in zip(actual, expected)]
-    _common._warn_once_per_cause(  # noqa: SLF001
+    displacement = [a - e for a, e in zip(actual, expected, strict=True)]
+    _engine._warn_once_per_cause(  # noqa: SLF001
         f"hicks-offset-mismatch:{kind}:{actual}:{expected}",
         f"deepwave: a Hicks object passed as a {kind} location argument was "
         f"built with offset={actual!r} ({_describe_offset(actual)}), but it "
@@ -918,21 +791,14 @@ def _warn_on_offset_mismatch(
     )
 
 
-_LOCATION_UNITS_HINT = (
-    "Locations are grid-cell indices, not physical distances -- if you have "
-    "coordinates in metres (or another physical unit), divide by "
-    "grid_spacing first. Negative indices are not supported, except the "
-    "sentinel deepwave.IGNORE_LOCATION (currently "
-    f"{_common.IGNORE_LOCATION}), which marks an unused source/receiver slot."
-)
-
-
 def _window_reach(
     locations: torch.Tensor,
     halfwidth: int,
-    offset: Optional[Sequence[float]],
+    offset: Sequence[float] | None,
     dim: int,
     eps: float,
+    *,
+    differentiable: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The lowest and highest grid index each point's window would occupy.
 
@@ -943,27 +809,29 @@ def _window_reach(
     :data:`deepwave.IGNORE_LOCATION` are reported at index 0, the safe
     coordinate ``Hicks`` itself substitutes for them.
     """
-    ignored = (locations == _common.IGNORE_LOCATION).all(dim=-1)
+    ignored = (locations == _engine.IGNORE_LOCATION).all(dim=-1)
     shifted = locations[..., dim] - (0.0 if offset is None else offset[dim])
-    snapped = shifted.round()
-    on_node = (shifted - snapped).abs() < eps
-    low = torch.where(on_node, snapped, shifted.floor() - (halfwidth - 1))
-    high = torch.where(on_node, snapped, shifted.floor() + halfwidth)
+    if differentiable:
+        low, high = shifted.floor() - (halfwidth - 1), shifted.floor() + halfwidth
+    else:
+        snapped = shifted.round()
+        on_node = (shifted - snapped).abs() < eps
+        low = torch.where(on_node, snapped, shifted.floor() - (halfwidth - 1))
+        high = torch.where(on_node, snapped, shifted.floor() + halfwidth)
     zero = torch.zeros_like(low)
     return torch.where(ignored, zero, low), torch.where(ignored, zero, high)
 
 
 def _point_description(flat_index: int, per_shot: int) -> str:
-    """``"shot 2, point 5"`` for a flat index into a ``[shot, point]`` grid."""
     return f"shot {flat_index // per_shot}, point {flat_index % per_shot}"
 
 
 def _check_interpolated_bounds(
     locations: torch.Tensor,
     halfwidth: int,
-    offset: Optional[Sequence[float]],
+    offset: Sequence[float] | None,
     eps: float,
-    grid: "_common.HicksGrid",
+    grid: "_engine.HicksGrid",
     name: str,
     *,
     differentiable: bool,
@@ -986,88 +854,131 @@ def _check_interpolated_bounds(
     Raised here, before the window is built, so that every message can still
     name the caller's own coordinate.
     """
-    if locations.ndim != 3 or locations.shape[2] != len(grid.model_shape):
+    if (
+        locations.ndim != 3
+        or locations.shape[2] != len(grid.model_shape)
+        or locations.numel() == 0
+        or not _engine.values_readable(locations)
+    ):
         return
-    if locations.numel() == 0:
-        return
-    per_shot = max(int(locations.shape[1]), 1)
-    ndim = locations.shape[2]
-    blocked = {face: (why, reason) for face, why, reason in grid.blocked}
-    for dim in range(ndim):
-        size = grid.model_shape[dim]
-        low, high = _window_reach(locations, halfwidth, offset, dim, eps)
-        for face, outside in ((2 * dim, low < 0), (2 * dim + 1, high > size - 1)):
-            folded = grid.free[face] or grid.rigid[face]
-            if folded and not differentiable:
-                continue
-            if not bool(outside.any()):
-                continue
-            flat = int(outside.reshape(-1).nonzero()[0].item())
-            where = _point_description(flat, per_shot)
-            coordinate = locations.reshape(-1, ndim)[flat, dim].item()
-            own_index = math.floor(coordinate)
-            if not 0 <= own_index <= size - 1:
+    with _engine._base_level_dispatch():  # noqa: SLF001
+        raw_locations = _engine.unwrap_functorch(locations).detach()
+        per_shot = max(int(raw_locations.shape[1]), 1)
+        ndim = raw_locations.shape[2]
+        blocked = {face: (why, reason) for face, why, reason in grid.blocked}
+        for dim in range(ndim):
+            size = grid.model_shape[dim]
+            off = float(offset[dim]) if offset is not None else 0.0
+            # On staggered velocity/shear axes (offset == 0.5), valid integer
+            # node indices are 0..size-2 (physical half-integer coordinates
+            # 0.5..size-1.5), NOT 0..size-1.
+            max_idx = size - 2 if off == 0.5 else size - 1
+            low, high = _window_reach(
+                raw_locations,
+                halfwidth,
+                offset,
+                dim,
+                eps,
+                differentiable=differentiable,
+            )
+            for face, outside in ((2 * dim, low < 0), (2 * dim + 1, high > max_idx)):
+                folded = grid.free[face] or grid.rigid[face]
+                if (folded and not differentiable) or not bool(outside.any()):
+                    continue
+                flat = int(outside.reshape(-1).nonzero()[0].item())
+                where = _point_description(flat, per_shot)
+                coordinate = raw_locations.reshape(-1, ndim)[flat, dim].item()
+                shifted_index = math.floor(coordinate - off)
+                if not 0 <= shifted_index <= max_idx:
+                    raise DeepwaveRuntimeError(
+                        f"{grid.propagator}: {name} is out of bounds: at {where}, "
+                        f"dimension {dim} (of {ndim}), the coordinate is "
+                        f"{coordinate} (grid cell {shifted_index}), but the model "
+                        f"has only {size} cells (valid indices 0 to {max_idx}). "
+                        f"{_LOCATION_UNITS_HINT}"
+                    )
+                reach = int(
+                    low.reshape(-1)[flat].item()
+                    if face % 2 == 0
+                    else high.reshape(-1)[flat].item()
+                )
+                lo_lim = halfwidth - 1 + off
+                hi_lim = max_idx + 1 - halfwidth + off
+                limit = (
+                    f"a coordinate of {lo_lim:g} or more"
+                    if face % 2 == 0
+                    else f"a coordinate at or below {hi_lim:g}"
+                )
+                node_desc = (
+                    "a half-integer (i + 0.5, on-node)"
+                    if off == 0.5
+                    else "an integer (on-node)"
+                )
+                window = (
+                    f"the coordinate is {coordinate}, which is inside the model, "
+                    "but it is not on a grid node, so it is interpolated over a "
+                    f"window of halfwidth {halfwidth} that reaches grid cell "
+                    f"{reach}, past {_engine.face_description(face)}"
+                )
+                workaround = (
+                    f"Give that point {node_desc} coordinate in this "
+                    f"dimension, move it to {limit}, or pass a smaller "
+                    "location_interpolation_halfwidth"
+                )
+                if folded:
+                    raise DeepwaveNotImplementedError(
+                        f"{grid.propagator}: {name} at {where}, dimension {dim} "
+                        f"(of {ndim}): {window}, which this call makes a "
+                        "reflecting surface. Folding the window back off it is "
+                        "not implemented for a location Tensor with "
+                        f"requires_grad=True. {workaround}, or detach the locations."
+                    )
+                if face in blocked:
+                    why, reason = blocked[face]
+                    raise DeepwaveNotImplementedError(
+                        f"{grid.propagator}: {name} at {where}, dimension {dim} "
+                        f"(of {ndim}): {window}, which this call gives "
+                        f"boundary={why!r}. Deepwave cannot fold the window back "
+                        f"off that face here, because {reason}. {workaround}."
+                    )
                 raise DeepwaveRuntimeError(
                     f"{grid.propagator}: {name} is out of bounds: at {where}, "
-                    f"dimension {dim} (of {ndim}), the coordinate is "
-                    f"{coordinate} (grid cell {own_index}), but the model has "
-                    f"only {size} cells (valid indices 0 to {size - 1}). "
-                    f"{_LOCATION_UNITS_HINT}"
+                    f"dimension {dim} (of {ndim}), {window}, which is outside the "
+                    f"model (valid indices 0 to {max_idx}). {workaround}."
                 )
-            reach = int(
-                low.reshape(-1)[flat].item()
-                if face % 2 == 0
-                else high.reshape(-1)[flat].item()
-            )
-            limit = (
-                f"a coordinate of {halfwidth - 1} or more"
-                if face % 2 == 0
-                else f"a coordinate below {size - halfwidth}"
-            )
-            window = (
-                f"the coordinate is {coordinate}, which is inside the model, "
-                "but it is not on a grid node, so it is interpolated over a "
-                f"window of halfwidth {halfwidth} that reaches grid cell "
-                f"{reach}, past {_common.face_description(face)}"
-            )
-            workaround = (
-                "Give that point an integer (on-node) coordinate in this "
-                f"dimension, move it to {limit}, or pass a smaller "
-                "location_interpolation_halfwidth"
-            )
-            if folded:
-                raise DeepwaveNotImplementedError(
-                    f"{grid.propagator}: {name} at {where}, dimension {dim} "
-                    f"(of {ndim}): {window}, which this call makes a "
-                    "reflecting surface. Folding the window back off it is "
-                    "not implemented for a location Tensor with "
-                    "requires_grad=True. "
-                    f"{workaround}, or detach the locations."
+
+
+def _check_finite_bounded_coords(locations: torch.Tensor, label: str) -> None:
+    """Reject NaN/Inf or out-of-int64-range float coordinates (ignoring sentinel)."""
+    if (
+        locations.is_floating_point()
+        and locations.numel() > 0
+        and not _engine._torch_is_compiling()  # noqa: SLF001
+        and _engine.values_readable(locations)
+    ):
+        with _engine._base_level_dispatch():  # noqa: SLF001
+            raw_loc = _engine.unwrap_functorch(locations)
+            if not bool(torch.isfinite(raw_loc).all()):
+                raise DeepwaveValueError(
+                    f"{label} contains non-finite values (NaN or Inf)."
                 )
-            if face in blocked:
-                why, reason = blocked[face]
-                raise DeepwaveNotImplementedError(
-                    f"{grid.propagator}: {name} at {where}, dimension {dim} "
-                    f"(of {ndim}): {window}, which this call gives "
-                    f"boundary={why!r}. Deepwave cannot fold the window back "
-                    f"off that face here, because {reason}. {workaround}."
+            non_ign = raw_loc != float(_engine.IGNORE_LOCATION)
+            if bool((non_ign & (raw_loc.abs() > _MAX_COORD_MAG)).any()):
+                raise DeepwaveValueError(
+                    f"{label} contains coordinates exceeding the representable "
+                    "integer grid range."
                 )
-            raise DeepwaveRuntimeError(
-                f"{grid.propagator}: {name} is out of bounds: at {where}, "
-                f"dimension {dim} (of {ndim}), {window}, which is outside the "
-                f"model (valid indices 0 to {size - 1}). {workaround}."
-            )
 
 
 def _resolve_interpolator(
     locations: Union[torch.Tensor, "Hicks", None],
     mode: str = "auto",
     halfwidth: int = 4,
-    offset: Optional[list[float]] = None,
-    dtype: Optional[torch.dtype] = None,
+    offset: list[float] | None = None,
+    dtype: torch.dtype | None = None,
     eps: float = _DEFAULT_EPS,
-    kind: Optional[str] = None,
-    grid: Optional["_common.HicksGrid"] = None,
+    kind: str | None = None,
+    grid: Optional["_engine.HicksGrid"] = None,
     name: str = "locations",
 ) -> Optional["Hicks"]:
     """Resolve a propagator location argument to a Hicks interpolator, or None.
@@ -1104,7 +1015,7 @@ def _resolve_interpolator(
         kind: ``"source"`` or ``"receiver"``, used only in the
             offset-mismatch warning. ``None`` disables that check.
         grid: The model shape and the boundary condition at each of its faces
-            (see :func:`deepwave._common.hicks_grid`). Given one, an
+            (see :func:`deepwave._engine.hicks_grid`). Given one, an
             auto-built interpolator folds its window back off a reflecting
             face it can image, and a window that leaves the model any other
             way is refused here -- naming the caller's own coordinate --
@@ -1128,19 +1039,25 @@ def _resolve_interpolator(
         if kind is not None:
             _warn_on_offset_mismatch(locations, offset, kind)
         return locations
+    if isinstance(locations, torch.Tensor):
+        _check_finite_bounded_coords(locations, name)
     if (
         mode == "none"
         and isinstance(locations, torch.Tensor)
         and locations.is_floating_point()
         and locations.numel() > 0
+        and not _engine._torch_is_compiling()  # noqa: SLF001
         and _has_off_node_coord(locations, offset, eps)
     ):
-        # ``"none"`` means the exact integer path only. Deepwave 0.0.27
-        # accepted an off-node float coordinate within 0.1 cells of the node
-        # below and silently truncated it to that node, a precision footgun;
-        # it is now an error. Callers who want the old placement do it
-        # themselves (``locations.floor().long()``); callers who want
-        # interpolation pass ``location_interpolation="auto"`` or ``"hicks"``.
+        has_stagger = offset is not None and any(o != 0 for o in offset)
+        snap_hint = (
+            "subtract the component half-cell offset before converting to integer "
+            "indices (e.g. (locations - offset).floor().long(); integer index i "
+            "sits at coordinate i + 0.5 on staggered axes)"
+            if has_stagger
+            else "truncate the coordinates to integer cells yourself, e.g. "
+            "locations.floor().long()"
+        )
         raise DeepwaveValueError(
             "location_interpolation='none' requires source/receiver coordinates "
             "that lie exactly on grid nodes (within "
@@ -1149,67 +1066,41 @@ def _resolve_interpolator(
             "longer silently truncates an off-node coordinate to the node below "
             "it, as Deepwave 0.0.27 did. Pass "
             "location_interpolation='auto' (or 'hicks') to interpolate them, or "
-            "truncate the coordinates to integer cells yourself, e.g. "
-            "locations.floor().long()."
+            f"{snap_hint}."
         )
-    if _should_interpolate(locations, mode, eps, offset):
-        # Make the interpolation differentiable w.r.t. the positions whenever the
-        # caller has marked the (float) location Tensor as requiring grad. This
-        # is the auto-path opt-in: a plain float location Tensor keeps the fast
-        # cached, bit-identical path, while ``locations.requires_grad_(True)``
-        # additionally lets gradients flow back to the source/receiver positions.
-        differentiable = isinstance(locations, torch.Tensor) and locations.requires_grad
-        # _should_interpolate's first check is `if locations is None ...:
-        # return False`, so reaching here guarantees `locations` is a Tensor;
-        # mypy cannot see through that call to narrow the type itself, so this
-        # cast just states the invariant (no runtime effect).
-        tensor = cast("torch.Tensor", locations)
-        if grid is None:
-            return Hicks(
-                tensor,
-                halfwidth=halfwidth,
-                offset=offset,
-                dtype=dtype,
-                differentiable=differentiable,
-            )
-        # A reflecting face of the model folds the part of the window that
-        # would leave it back inside (the method of images), so that a point
-        # next to that face interpolates exactly as a hand-built ``Hicks``
-        # carrying the same surfaces does. Faces Deepwave cannot image here,
-        # and windows that leave an absorbing face, are refused by the check
-        # rather than silently truncated.
-        _check_interpolated_bounds(
-            tensor,
-            halfwidth,
-            offset,
-            eps,
-            grid,
-            name,
-            differentiable=differentiable,
-        )
-        # ``Hicks`` cannot build a surface image differentiably, so a
-        # ``requires_grad`` location Tensor is built without the surfaces --
-        # which is exact for every point whose window stays inside the model,
-        # and the check above has already refused the ones whose does not.
-        surfaces = (any(grid.free) or any(grid.rigid)) and not differentiable
+    if not _should_interpolate(locations, mode, eps, offset):
+        return None
+    tensor = cast("torch.Tensor", locations)
+    differentiable = tensor.requires_grad
+    if grid is None:
         return Hicks(
             tensor,
             halfwidth=halfwidth,
             offset=offset,
             dtype=dtype,
             differentiable=differentiable,
-            free_surfaces=list(grid.free) if surfaces else None,
-            rigid_surfaces=list(grid.rigid) if surfaces else None,
-            model_shape=list(grid.model_shape) if surfaces else None,
         )
-    return None
+    _check_interpolated_bounds(
+        tensor, halfwidth, offset, eps, grid, name, differentiable=differentiable
+    )
+    surfaces = (any(grid.free) or any(grid.rigid)) and not differentiable
+    return Hicks(
+        tensor,
+        halfwidth=halfwidth,
+        offset=offset,
+        dtype=dtype,
+        differentiable=differentiable,
+        free_surfaces=list(grid.free) if surfaces else None,
+        rigid_surfaces=list(grid.rigid) if surfaces else None,
+        model_shape=list(grid.model_shape) if surfaces else None,
+    )
 
 
 def _grid_locations(
     locations: Union[torch.Tensor, "Hicks", None],
     interpolator: Optional["Hicks"],
-    offset: Optional[list[float]] = None,
-) -> Optional[torch.Tensor]:
+    offset: list[float] | None = None,
+) -> torch.Tensor | None:
     """Return the integer grid locations to hand to the propagator backend.
 
     When an ``interpolator`` is present, its interpolated grid locations are
@@ -1240,16 +1131,21 @@ def _grid_locations(
     if interpolator is not None:
         return interpolator.get_locations()
     if isinstance(locations, torch.Tensor) and locations.is_floating_point():
+        _check_finite_bounded_coords(locations, "locations")
         offset_t = _offset_tensor(offset, locations)
-        if offset_t is not None:
-            return (locations - offset_t).round().long()
-        return locations.round().long()
-    # `interpolator` is None here, and by the calling convention established by
-    # `_resolve_interpolator` (whose `isinstance(locations, Hicks)` branch
-    # returns the Hicks unchanged), a `Hicks` `locations` always produces a
-    # non-None interpolator. So `locations` can never be a `Hicks` at this
-    # point; this cast just states that invariant for mypy (no runtime effect).
-    return cast("Optional[torch.Tensor]", locations)
+        shifted = locations - offset_t if offset_t is not None else locations
+        rounded = shifted.round()
+        valid = locations != float(_engine.IGNORE_LOCATION)
+        idx = torch.where(
+            valid,
+            rounded.long(),
+            torch.full_like(rounded, _engine.IGNORE_LOCATION, dtype=torch.long),
+        )
+        if _engine._torch_is_compiling():  # noqa: SLF001
+            off_node = ((shifted - rounded).abs() > ON_NODE_TOLERANCE) & valid
+            return torch.where(off_node, torch.full_like(idx, -1), idx)
+        return idx
+    return cast("torch.Tensor | None", locations)
 
 
 def _combine_weights(dim_weights: list[torch.Tensor]) -> torch.Tensor:
@@ -1267,17 +1163,63 @@ def _combine_weights(dim_weights: list[torch.Tensor]) -> torch.Tensor:
 
     """
     combined = dim_weights[0]
-    for weights_d in dim_weights[1:]:
-        combined = combined.unsqueeze(-1) * weights_d
+    for w_d in dim_weights[1:]:
+        combined = combined.unsqueeze(-1) * w_d
     return combined.reshape(-1)
 
 
 def _check_shot_idxs(
-    amplitudes: torch.Tensor,
-    shot_idxs: Optional[torch.Tensor] = None,
+    n_total_shots: int,
+    amplitudes: torch.Tensor | None,
+    shot_idxs: torch.Tensor | None = None,
 ) -> None:
-    if shot_idxs is not None and shot_idxs.shape != (len(amplitudes),):
+    if shot_idxs is None:
+        if amplitudes is not None and len(amplitudes) > n_total_shots:
+            raise DeepwaveValueError(
+                f"amplitudes has {len(amplitudes)} shots, exceeding the "
+                f"{n_total_shots} shot(s) stored in this Hicks instance."
+            )
+        return
+    if not isinstance(shot_idxs, torch.Tensor):
+        raise DeepwaveTypeError("shot_idxs must be a 1-D integer torch.Tensor.")
+    if (
+        shot_idxs.is_floating_point()
+        or shot_idxs.is_complex()
+        or shot_idxs.dtype is torch.bool
+    ):
+        raise DeepwaveTypeError(
+            f"shot_idxs must have an integer dtype, got {shot_idxs.dtype}."
+        )
+    if shot_idxs.ndim != 1:
+        raise DeepwaveRuntimeError("shot_idxs must be 1-D.")
+    if amplitudes is not None and shot_idxs.shape != (len(amplitudes),):
         raise DeepwaveRuntimeError("shot_idxs must have the same length as amplitudes")
+    if (
+        shot_idxs.numel() > 0
+        and not _engine._torch_is_compiling()  # noqa: SLF001
+        and _engine.values_readable(shot_idxs)
+    ):
+        lo = int(shot_idxs.min().item())
+        hi = int(shot_idxs.max().item())
+        if lo < 0 or hi >= n_total_shots:
+            raise DeepwaveValueError(
+                f"shot_idxs values must lie in [0, {n_total_shots}), got range "
+                f"[{lo}, {hi}]."
+            )
+
+
+def _validate_surface_flags(
+    name: str, flags: Sequence[bool] | None, ndim: int
+) -> list[bool]:
+    if flags is None:
+        return [False] * (2 * ndim)
+    if (
+        not isinstance(flags, Sequence)
+        or len(flags) != 2 * ndim
+        or any(not isinstance(f, bool) for f in flags)
+    ):
+        raise DeepwaveRuntimeError(f"{name} must be a sequence of {2 * ndim} bools")
+    return list(flags)
 
 
 class Hicks:
@@ -1295,6 +1237,12 @@ class Hicks:
     ``offset`` argument, so a field component that does not live on the
     regular-grid (pressure) node can still be interpolated about its true
     location.
+
+    Note that a ``Hicks`` object passed as a propagator location argument
+    cannot be combined with ``source_mask``/``receiver_mask`` (mark unused
+    points with :data:`deepwave.IGNORE_LOCATION` inside ``locations``
+    instead), and ``free_surfaces``/``rigid_surfaces`` require
+    ``model_shape`` and are not supported with ``differentiable=True``.
 
     Args:
         locations:
@@ -1343,7 +1291,7 @@ class Hicks:
                 about exactly these default planes, so a plain float location
                 next to such a face is folded automatically, giving bit for
                 bit what building this class with those surfaces gives. The
-                other seven propagators carry their components on staggered
+                other eight propagators carry their components on staggered
                 nodes, where the image is component dependent, and refuse a
                 float location whose window would cross such a face.
         free_surface_locs:
@@ -1355,7 +1303,9 @@ class Hicks:
             (``-0.5``/``model_shape - 0.5``) for a rigid surface.
         model_shape:
             A sequence of ``ndim`` integers specifying the size of the grid.
-            This is only used when the model contains free or rigid surfaces.
+            **Required** whenever any entry of ``free_surfaces`` or
+            ``rigid_surfaces`` is ``True`` (omitting it raises
+            :exc:`deepwave.DeepwaveRuntimeError`); unused otherwise.
         monopole:
             A boolean or torch.Tensor of booleans (of shape [shot, per_shot])
             specifying whether the source/receiver is a monopole. If
@@ -1455,15 +1405,15 @@ class Hicks:
         locations: torch.Tensor,
         halfwidth: int = 4,
         *,
-        free_surfaces: Optional[Sequence[bool]] = None,
-        free_surface_locs: Optional[Sequence[float]] = None,
-        model_shape: Optional[Sequence[int]] = None,
-        monopole: Union[torch.Tensor, bool] = True,
-        dipole_dim: Union[torch.Tensor, int] = 0,
-        dtype: Optional[torch.dtype] = None,
+        free_surfaces: Sequence[bool] | None = None,
+        free_surface_locs: Sequence[float] | None = None,
+        model_shape: Sequence[int] | None = None,
+        monopole: torch.Tensor | bool = True,
+        dipole_dim: torch.Tensor | int = 0,
+        dtype: torch.dtype | None = None,
         eps: float = _DEFAULT_EPS,
-        offset: Optional[Sequence[float]] = None,
-        rigid_surfaces: Optional[Sequence[bool]] = None,
+        offset: Sequence[float] | None = None,
+        rigid_surfaces: Sequence[bool] | None = None,
         differentiable: bool = False,
     ) -> None:
         """Initialises the Hicks interpolation class.
@@ -1474,202 +1424,315 @@ class Hicks:
             raise DeepwaveTypeError("differentiable must be a bool.")
         if not isinstance(locations, torch.Tensor):
             raise DeepwaveTypeError("locations must be a torch.Tensor.")
+        with _engine._base_level_dispatch():  # noqa: SLF001
+            if _engine.unwrap_functorch(locations).ndim != locations.ndim:
+                raise DeepwaveNotImplementedError(
+                    "Hicks interpolation does not support torch.func.vmap "
+                    "over batched locations."
+                )
+        if locations.dtype is torch.bool or locations.is_complex():
+            raise DeepwaveTypeError(
+                "Hicks locations must have an integer or real floating-point "
+                f"dtype, got {locations.dtype}."
+            )
         if locations.ndim != 3:
             raise DeepwaveRuntimeError("locations must have three dimensions.")
         ndim = locations.shape[2]
         if ndim not in (1, 2, 3):
             raise DeepwaveRuntimeError(
-                "locations must have a final dimension of size 1, 2, or 3.",
+                "locations must have a final dimension of size 1, 2, or 3."
             )
-        # The dtype Deepwave 0.0.27 would have built this call's weights in:
-        # whatever ``dtype=`` it was given, which defaulted to ``torch.float``
-        # (float32) and never consulted the default dtype. Captured before the
-        # omitted argument is resolved, and used only for the changed-stencil
-        # comparison, which must not follow the current default dtype or it
-        # would miss a genuine window change under a float64 default.
         v0027_dtype = torch.float32 if dtype is None else dtype
         if dtype is None:
             dtype = torch.get_default_dtype()
             _warn_hicks_dtype_migration(dtype)
         if not isinstance(dtype, torch.dtype):
             raise DeepwaveTypeError("dtype must be a torch.dtype or None.")
-        if not isinstance(halfwidth, int):
+        if not dtype.is_floating_point:
+            raise DeepwaveTypeError(
+                f"dtype must be a real floating-point torch.dtype, got {dtype}."
+            )
+        if isinstance(halfwidth, bool) or not isinstance(halfwidth, int):
             raise DeepwaveTypeError("halfwidth must be an integer")
         if halfwidth < 1 or halfwidth > 10:
             raise DeepwaveRuntimeError("halfwidth must be in [1, 10]")
-        if free_surfaces is None:
-            free_surfaces = [False] * (2 * ndim)
+        eps = _validation.check_strict_float(eps, "eps", non_negative=True)
+        _check_finite_bounded_coords(locations, "Hicks locations")
         if (
-            not isinstance(free_surfaces, Sequence)
-            or len(free_surfaces) != 2 * ndim
-            or any(not isinstance(f, bool) for f in free_surfaces)
+            locations.numel() > 0
+            and not _engine._torch_is_compiling()  # noqa: SLF001
+            and _engine.values_readable(locations)
         ):
+            with _engine._base_level_dispatch():  # noqa: SLF001
+                ign = _engine.unwrap_functorch(locations) == _engine.IGNORE_LOCATION
+                if bool((ign.any(dim=-1) & ~ign.all(dim=-1)).any()):
+                    raise DeepwaveValueError(
+                        "Hicks locations cannot mix IGNORE_LOCATION with real "
+                        "coordinates in the same point."
+                    )
+
+        free_list = _validate_surface_flags("free_surfaces", free_surfaces, ndim)
+        rigid_list = _validate_surface_flags("rigid_surfaces", rigid_surfaces, ndim)
+        if any(f and r for f, r in zip(free_list, rigid_list, strict=True)):
             raise DeepwaveRuntimeError(
-                f"free_surfaces must be a sequence of {2 * ndim} bools",
+                "a face cannot be both a free and a rigid surface"
             )
-        free_surfaces = list(free_surfaces)
-        if rigid_surfaces is None:
-            rigid_surfaces = [False] * (2 * ndim)
-        if (
-            not isinstance(rigid_surfaces, Sequence)
-            or len(rigid_surfaces) != 2 * ndim
-            or any(not isinstance(f, bool) for f in rigid_surfaces)
-        ):
-            raise DeepwaveRuntimeError(
-                f"rigid_surfaces must be a sequence of {2 * ndim} bools",
-            )
-        rigid_surfaces = list(rigid_surfaces)
-        if any(f and r for f, r in zip(free_surfaces, rigid_surfaces)):
-            raise DeepwaveRuntimeError(
-                "a face cannot be both a free and a rigid surface",
-            )
+        has_surfaces = any(free_list) or any(rigid_list)
         if differentiable:
             if not locations.is_floating_point():
                 raise DeepwaveRuntimeError(
-                    "differentiable=True requires floating-point locations.",
+                    "differentiable=True requires floating-point locations."
                 )
-            if any(free_surfaces) or any(rigid_surfaces):
+            if has_surfaces:
                 raise DeepwaveNotImplementedError(
                     "differentiable=True does not support free or rigid "
                     "surfaces; build the Hicks without surfaces (gradients still "
-                    "flow to positions), or use differentiable=False.",
+                    "flow to positions), or use differentiable=False."
                 )
-        if (any(free_surfaces) or any(rigid_surfaces)) and model_shape is None:
-            raise DeepwaveRuntimeError(
-                "If there are free or rigid surfaces then model_shape must be "
-                "specified",
+        elif torch.is_grad_enabled() and locations.requires_grad:
+            warn_at_user_call(
+                "Hicks was constructed with locations.requires_grad=True and "
+                "differentiable=False; gradients will NOT flow back to "
+                "locations. Pass differentiable=True to differentiate with "
+                "respect to positions, or detach locations (or construct "
+                "Hicks inside torch.no_grad()) to silence this "
+                "DeepwaveWarning.",
+                DeepwaveWarning,
+                2,
             )
+        if has_surfaces and model_shape is None:
+            raise DeepwaveRuntimeError(
+                "If there are free or rigid surfaces then model_shape must be specified"
+            )
+
         if model_shape is not None:
-            if not isinstance(model_shape, Sequence) or len(model_shape) != ndim:
+            if (
+                isinstance(model_shape, (str, bytes))
+                or not isinstance(model_shape, Sequence)
+                or len(model_shape) != ndim
+            ):
                 raise DeepwaveRuntimeError(
-                    f"model_shape must be a sequence with {ndim} int entries",
+                    f"model_shape must be a sequence with {ndim} int entries"
                 )
-            try:
-                model_shape = [int(v) for v in model_shape]
-            except (ValueError, TypeError) as exc:
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in model_shape):
                 raise DeepwaveTypeError(
-                    "model_shape entries must be convertible to int",
-                ) from exc
+                    "model_shape entries must be convertible to int (not bool or float)"
+                )
+            shape_list = [int(v) for v in model_shape]
+            if any(v <= 0 for v in shape_list):
+                raise DeepwaveValueError("model_shape entries must be positive ints.")
+        else:
+            shape_list = [-1] * ndim
+
         if free_surface_locs is not None:
             if (
                 not isinstance(free_surface_locs, Sequence)
+                or isinstance(free_surface_locs, (str, bytes))
                 or len(free_surface_locs) != 2 * ndim
             ):
                 raise DeepwaveRuntimeError(
-                    f"free_surface_locs must be a sequence of {2 * ndim} floats",
+                    f"free_surface_locs must be a sequence of {2 * ndim} floats"
+                )
+            if any(isinstance(v, bool) for v in free_surface_locs):
+                raise DeepwaveTypeError(
+                    "free_surface_locs entries must be convertible to float"
                 )
             try:
-                free_surface_locs = [float(v) for v in free_surface_locs]
+                surf_locs = [float(v) for v in free_surface_locs]
             except (ValueError, TypeError) as exc:
                 raise DeepwaveTypeError(
-                    "free_surface_locs entries must be convertible to float",
+                    "free_surface_locs entries must be convertible to float"
                 ) from exc
-        if model_shape is None:
-            model_shape = [-1] * ndim
-        if free_surface_locs is None:
-            # Per-face default surface plane, matching the location at which the
-            # Deepwave propagators impose the corresponding boundary on a regular
-            # (non-staggered) grid:
-            #   - free surface (scalar zero-PML face): one cell outside the
-            #     model edge, i.e. -1 at the start and ``model_shape`` at the end
-            #     (the field is held to zero in the exterior ghost cell);
-            #   - rigid surface (acoustic-pressure zero-PML face): half a cell
-            #     outside the model edge, i.e. -0.5 and ``model_shape - 0.5``
-            #     (the exterior velocity node is held to zero).
-            # Staggered components shift these by the component ``offset``; see
-            # the class docstring note on staggered surfaces.
-            free_surface_locs = []
+            if any(not math.isfinite(v) for v in surf_locs):
+                raise DeepwaveValueError("free_surface_locs entries must be finite.")
+        else:
+            surf_locs = []
             for d in range(ndim):
-                if free_surfaces[2 * d]:
-                    free_surface_locs.append(-1.0)
-                else:
-                    free_surface_locs.append(-0.5)
-                if free_surfaces[2 * d + 1]:
-                    free_surface_locs.append(float(model_shape[d]))
-                else:
-                    free_surface_locs.append(model_shape[d] - 0.5)
+                surf_locs.append(-1.0 if free_list[2 * d] else -0.5)
+                surf_locs.append(
+                    float(shape_list[d])
+                    if free_list[2 * d + 1]
+                    else shape_list[d] - 0.5
+                )
+
         if offset is None:
-            offset = [0.0] * ndim
-        if not isinstance(offset, Sequence) or len(offset) != ndim:
-            raise DeepwaveRuntimeError(f"offset must be a sequence of {ndim} floats")
-        try:
-            offset = [float(v) for v in offset]
-        except (ValueError, TypeError) as exc:
-            raise DeepwaveTypeError(
-                "offset entries must be convertible to float"
-            ) from exc
-        if isinstance(monopole, torch.Tensor) and (
-            monopole.shape[0] != locations.shape[0]
-            or monopole.shape[1] != locations.shape[1]
-        ):
-            raise DeepwaveRuntimeError("monopole must have dimensions [shot, per_shot]")
-        if isinstance(dipole_dim, torch.Tensor) and (
-            dipole_dim.shape[0] != locations.shape[0]
-            or dipole_dim.shape[1] != locations.shape[1]
-        ):
-            raise DeepwaveRuntimeError(
-                "dipole_dim must have dimensions [shot, per_shot]"
-            )
-        if isinstance(dipole_dim, torch.Tensor):
-            if dipole_dim.numel() and (
-                int(dipole_dim.min()) < 0 or int(dipole_dim.max()) >= ndim
+            offset_list = [0.0] * ndim
+        else:
+            if (
+                not isinstance(offset, Sequence)
+                or isinstance(offset, (str, bytes))
+                or len(offset) != ndim
             ):
-                raise DeepwaveRuntimeError("dipole_dim entries must be in [0, ndim)")
+                raise DeepwaveRuntimeError(
+                    f"offset must be a sequence of {ndim} floats"
+                )
+            if any(isinstance(v, bool) for v in offset):
+                raise DeepwaveTypeError("offset entries must be convertible to float")
+            try:
+                offset_list = [float(v) for v in offset]
+            except (ValueError, TypeError) as exc:
+                raise DeepwaveTypeError(
+                    "offset entries must be convertible to float"
+                ) from exc
+            if any(not math.isfinite(v) for v in offset_list):
+                raise DeepwaveValueError("offset entries must be finite.")
+
+        if isinstance(monopole, torch.Tensor):
+            if monopole.ndim != 2 or monopole.shape != locations.shape[:2]:
+                raise DeepwaveRuntimeError(
+                    "monopole must have dimensions [shot, per_shot]"
+                )
+            if monopole.dtype is not torch.bool:
+                raise DeepwaveTypeError(
+                    f"monopole tensor must have dtype torch.bool, got {monopole.dtype}."
+                )
+        elif not isinstance(monopole, bool):
+            raise DeepwaveTypeError("monopole must be a bool or 2-D bool torch.Tensor.")
+        if isinstance(dipole_dim, torch.Tensor):
+            if dipole_dim.ndim != 2 or dipole_dim.shape != locations.shape[:2]:
+                raise DeepwaveRuntimeError(
+                    "dipole_dim must have dimensions [shot, per_shot]"
+                )
+            if (
+                dipole_dim.is_floating_point()
+                or dipole_dim.is_complex()
+                or (dipole_dim.dtype is torch.bool)
+            ):
+                raise DeepwaveTypeError(
+                    "dipole_dim tensor must have an integer dtype, "
+                    f"got {dipole_dim.dtype}."
+                )
+            if dipole_dim.numel() and _engine.values_readable(dipole_dim):
+                with _engine._base_level_dispatch():  # noqa: SLF001
+                    raw_dip = _engine.unwrap_functorch(dipole_dim)
+                    if int(raw_dip.min()) < 0 or int(raw_dip.max()) >= ndim:
+                        raise DeepwaveRuntimeError(
+                            "dipole_dim entries must be in [0, ndim)"
+                        )
+        elif isinstance(dipole_dim, bool) or not isinstance(dipole_dim, int):
+            raise DeepwaveTypeError(
+                "dipole_dim must be an int or 2-D integer torch.Tensor."
+            )
         elif not 0 <= dipole_dim < ndim:
             raise DeepwaveRuntimeError("dipole_dim must be in [0, ndim)")
-        betas = [0.0, 1.84, 3.04, 4.14, 5.26, 6.40, 7.51, 8.56, 9.56, 10.64]
-        beta = torch.tensor(betas[halfwidth - 1]).to(dtype).to(locations.device)
+
+        beta = torch.tensor(_KAISER_BETAS[halfwidth - 1]).to(dtype).to(locations.device)
         self.differentiable = differentiable
         self.locations = locations
-        # Retained so that a propagator can tell whether a user-supplied
-        # Hicks was built for the component it is being used for; see
-        # ``_warn_on_offset_mismatch``.
-        self.offset: list[float] = list(offset)
-        # Points whose every coordinate equals IGNORE_LOCATION are disabled:
-        # they are replaced by a safe in-bounds coordinate for the weight
-        # computation, and their source amplitudes / received data are zeroed
-        # (see `source` and `receiver`). This preserves the IGNORE_LOCATION
-        # convention when interpolation is used. The safe coordinate is the
-        # component's own node (``offset``), so that in the component's index
-        # space it lands exactly on grid cell 0 (``offset - offset = 0``); using
-        # a bare 0 would be off-node for a staggered component (offset 0.5),
-        # producing a windowed stencil that reaches out-of-model negative cells.
-        self.ignore_mask = (
-            (locations == _common.IGNORE_LOCATION).all(dim=-1)
-            if locations.numel()
-            else torch.zeros(
-                locations.shape[:2],
-                dtype=torch.bool,
-                device=locations.device,
+        self.offset: list[float] = list(offset_list)
+        with _engine._base_level_dispatch():  # noqa: SLF001
+            raw_locs = _engine.unwrap_functorch(locations)
+            raw_mask = (
+                (raw_locs == _engine.IGNORE_LOCATION).all(dim=-1)
+                if raw_locs.numel()
+                else torch.zeros(
+                    raw_locs.shape[:2], dtype=torch.bool, device=raw_locs.device
+                )
             )
-        )
+            self.ignore_mask = raw_mask
+            self._ignore_flags: list[list[bool]] = (
+                raw_mask.tolist()
+                if not _engine._torch_is_compiling()  # noqa: SLF001
+                and _engine.values_readable(locations)
+                else []
+            )
+            has_ignored = (
+                bool(raw_mask.any())
+                if not _engine._torch_is_compiling()  # noqa: SLF001
+                and _engine.values_readable(locations)
+                else False
+            )
         safe_locations = locations
-        if bool(self.ignore_mask.any()):
+        if has_ignored:
             safe_locations = locations.clone()
             safe_locations[self.ignore_mask] = torch.tensor(
-                offset,
-                dtype=locations.dtype,
-                device=locations.device,
+                offset_list, dtype=locations.dtype, device=locations.device
             )
         self.hicks_locations, self.idxs, self.weights = (
             _get_hicks_locations_and_weights(
                 safe_locations,
                 halfwidth,
                 beta,
-                free_surfaces,
-                free_surface_locs,
-                model_shape,
+                free_list,
+                surf_locs,
+                shape_list,
                 monopole,
                 dipole_dim,
                 eps,
-                offset,
-                rigid_surfaces,
+                offset_list,
+                rigid_list,
                 differentiable,
                 v0027_dtype,
+                ignore_flags=self._ignore_flags if self._ignore_flags else None,
             )
         )
+        # Pre-materialise per-point index tensors (and combined weights when
+        # non-differentiable) on locations.device so pre-built Hicks instances
+        # perform zero pageable H2D cudaMemcpy syncs during CUDA Graph capture
+        # or zero-sync GPU loops.
+        self._idx_cache: dict[torch.device, list[list[torch.Tensor | None]]] = {}
+        self._weight_cache: dict[
+            tuple[torch.device, torch.dtype], list[list[torch.Tensor | None]]
+        ] = {}
+        if not _engine._torch_is_compiling() and locations.device.type != "meta":  # noqa: SLF001
+            self._prepare_device_cache(locations.device, dtype)
 
-    def get_locations(self, shot_idxs: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def _prepare_device_cache(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[list[list[torch.Tensor | None]], list[list[torch.Tensor | None]] | None]:
+        if device not in self._idx_cache:
+            with (
+                torch.inference_mode(False),
+                _engine._base_level_dispatch(),  # noqa: SLF001
+                torch.no_grad(),
+            ):
+                idx_grid: list[list[torch.Tensor | None]] = []
+                for h_idx, shot_idxs in enumerate(self.idxs):
+                    row: list[torch.Tensor | None] = []
+                    for i, pt_idxs in enumerate(shot_idxs):
+                        if self._is_ignored(h_idx, i):
+                            row.append(None)
+                        else:
+                            row.append(
+                                torch.tensor(pt_idxs, dtype=torch.long, device=device)
+                            )
+                    idx_grid.append(row)
+                self._idx_cache[device] = idx_grid
+        w_grid: list[list[torch.Tensor | None]] | None = None
+        if not self.differentiable:
+            w_key = (device, dtype)
+            if w_key not in self._weight_cache:
+                with (
+                    torch.inference_mode(False),
+                    _engine._base_level_dispatch(),  # noqa: SLF001
+                    torch.no_grad(),
+                ):
+                    w_grid = []
+                    for h_idx, shot_ws in enumerate(self.weights):
+                        w_row: list[torch.Tensor | None] = []
+                        for i, pt_ws in enumerate(shot_ws):
+                            if self._is_ignored(h_idx, i):
+                                w_row.append(None)
+                            else:
+                                w_row.append(
+                                    _combine_weights(pt_ws).to(
+                                        device=device, dtype=dtype
+                                    )
+                                )
+                        w_grid.append(w_row)
+                    self._weight_cache[w_key] = w_grid
+            else:
+                w_grid = self._weight_cache[w_key]
+        return self._idx_cache[device], w_grid
+
+    def _is_ignored(self, hicks_shotidx: int, i: int) -> bool:
+        return (
+            self._ignore_flags[hicks_shotidx][i]
+            if self._ignore_flags
+            else bool(self.ignore_mask[hicks_shotidx, i])
+        )
+
+    def get_locations(self, shot_idxs: torch.Tensor | None = None) -> torch.Tensor:
         """Get the interpolated locations.
 
         The interpolated locations can be provided to a Deepwave
@@ -1687,14 +1750,57 @@ class Hicks:
             A torch.Tensor containing the interpolated locations.
 
         """
-        if shot_idxs is not None:
-            return self.hicks_locations[shot_idxs]
-        return self.hicks_locations
+        _check_shot_idxs(self.locations.shape[0], None, shot_idxs)
+        return (
+            self.hicks_locations[shot_idxs]
+            if shot_idxs is not None
+            else self.hicks_locations
+        )
 
-    def source(
+    def _prepare_amplitudes(
         self,
         amplitudes: torch.Tensor,
-        shot_idxs: Optional[torch.Tensor] = None,
+        shot_idxs: torch.Tensor | None,
+        expected_dim1: int,
+        expected_desc: str,
+        out_dim1: int,
+    ) -> tuple[
+        torch.Tensor,
+        list[list[torch.Tensor | None]] | None,
+        list[list[torch.Tensor | None]] | None,
+    ]:
+        """Validate amplitudes, allocate output, and fetch cached device weights."""
+        if not isinstance(amplitudes, torch.Tensor):
+            raise DeepwaveTypeError("amplitudes must be a torch.Tensor.")
+        if not amplitudes.is_floating_point():
+            raise DeepwaveTypeError(
+                f"amplitudes must be a floating-point tensor, got {amplitudes.dtype}."
+            )
+        if amplitudes.ndim != 3:
+            raise DeepwaveRuntimeError("amplitudes must have three dimensions.")
+        _check_shot_idxs(self.locations.shape[0], amplitudes, shot_idxs)
+        n_shots, n_in, nt = amplitudes.shape
+        if n_in != expected_dim1:
+            raise DeepwaveValueError(
+                f"amplitudes.shape[1] ({n_in}) must match the number of "
+                f"{expected_desc} ({expected_dim1})."
+            )
+        out = torch.zeros(
+            n_shots,
+            out_dim1,
+            nt,
+            dtype=amplitudes.dtype,
+            device=amplitudes.device,
+        )
+        idx_grid, w_grid = (
+            (None, None)
+            if _engine._torch_is_compiling()  # noqa: SLF001
+            else self._prepare_device_cache(amplitudes.device, amplitudes.dtype)
+        )
+        return out, idx_grid, w_grid
+
+    def source(
+        self, amplitudes: torch.Tensor, shot_idxs: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Calculate the amplitudes of the interpolated sources.
 
@@ -1714,44 +1820,69 @@ class Hicks:
             to a Deepwave propagator.
 
         """
-        if not isinstance(amplitudes, torch.Tensor):
-            raise DeepwaveTypeError("amplitudes must be a torch.Tensor.")
-        if amplitudes.ndim != 3:
-            raise DeepwaveRuntimeError("amplitudes must have three dimensions.")
-
-        _check_shot_idxs(amplitudes, shot_idxs)
-        n_shots, n_per_shot, nt = amplitudes.shape
-        n_per_shot_hicks = self.hicks_locations.shape[1]
-        # In the below I put `out` on the CPU because there seems to
-        # be a bug (in PyTorch?) that causes the incorrect answer
-        # otherwise
-        out = torch.zeros(
-            n_shots,
-            n_per_shot_hicks,
-            nt,
-            dtype=amplitudes.dtype,
-            device=torch.device("cpu"),
+        out, idx_grid, w_grid = self._prepare_amplitudes(
+            amplitudes,
+            shot_idxs,
+            self.locations.shape[1],
+            "locations per shot",
+            self.hicks_locations.shape[1],
         )
+        n_shots, n_per_shot, _ = amplitudes.shape
+        any_active = False
         for shotidx in range(n_shots):
-            if shot_idxs is not None:
-                hicks_shotidx = int(shot_idxs[shotidx])
-            else:
-                hicks_shotidx = shotidx
+            h_idx = int(shot_idxs[shotidx]) if shot_idxs is not None else shotidx
+            shot_out = out[shotidx]
             for i in range(n_per_shot):
-                if bool(self.ignore_mask[hicks_shotidx, i]):
-                    continue  # ignored source contributes nothing
-                combined = _combine_weights(self.weights[hicks_shotidx][i]).to(
-                    device=amplitudes.device
+                if self._is_ignored(h_idx, i):
+                    continue
+                any_active = True
+                if w_grid is not None:
+                    combined = w_grid[h_idx][i]
+                    assert combined is not None  # noqa: S101
+                else:
+                    combined = _combine_weights(self.weights[h_idx][i]).to(
+                        device=amplitudes.device, dtype=amplitudes.dtype
+                    )
+                if idx_grid is not None:
+                    idx_t = idx_grid[h_idx][i]
+                    assert idx_t is not None  # noqa: S101
+                else:
+                    idx_t = torch.tensor(
+                        self.idxs[h_idx][i], dtype=torch.long, device=amplitudes.device
+                    )
+                shot_out.index_add_(
+                    0, idx_t, amplitudes[shotidx, i][None] * combined[..., None]
                 )
-                out[shotidx, self.idxs[hicks_shotidx][i], :] += (
-                    amplitudes[shotidx, i][None] * combined[..., None]
-                ).cpu()
-        return out.to(amplitudes.device)
+        if not any_active and torch.is_grad_enabled():
+            # Preserve autograd connectivity (matching raw IGNORE_LOCATION) so
+            # downstream backward() yields zero gradients instead of crashing
+            # with "does not require grad".
+            anchor = self._zero_grad_anchor(amplitudes)
+            if anchor is not None:
+                out = out + anchor
+        return out
+
+    def _zero_grad_anchor(self, amplitudes: torch.Tensor) -> torch.Tensor | None:
+        """Return a zero scalar connected to differentiable inputs if any."""
+        anchor: torch.Tensor | None = None
+        if amplitudes.requires_grad:
+            anchor = amplitudes.reshape(-1)[:1].sum() * 0.0
+        if (
+            self.differentiable
+            and self.locations.requires_grad
+            and self.locations.numel() > 0
+        ):
+            loc_zero = (
+                self.locations.reshape(-1)[:1]
+                .to(device=amplitudes.device, dtype=amplitudes.dtype)
+                .sum()
+                * 0.0
+            )
+            anchor = loc_zero if anchor is None else anchor + loc_zero
+        return anchor
 
     def receiver(
-        self,
-        amplitudes: torch.Tensor,
-        shot_idxs: Optional[torch.Tensor] = None,
+        self, amplitudes: torch.Tensor, shot_idxs: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Convert receiver amplitudes from interpolated to original locations.
 
@@ -1770,34 +1901,38 @@ class Hicks:
             The amplitudes of receivers at the original locations.
 
         """
-        if not isinstance(amplitudes, torch.Tensor):
-            raise DeepwaveTypeError("amplitudes must be a torch.Tensor.")
-        if amplitudes.ndim != 3:
-            raise DeepwaveRuntimeError("amplitudes must have three dimensions.")
-
-        _check_shot_idxs(amplitudes, shot_idxs)
-        n_shots, _, nt = amplitudes.shape
         n_per_shot = self.locations.shape[1]
-        out = torch.zeros(
-            n_shots,
+        out, idx_grid, w_grid = self._prepare_amplitudes(
+            amplitudes,
+            shot_idxs,
+            self.hicks_locations.shape[1],
+            "interpolated locations per shot",
             n_per_shot,
-            nt,
-            dtype=amplitudes.dtype,
-            device=amplitudes.device,
         )
+        n_shots = amplitudes.shape[0]
+        any_active = False
         for shotidx in range(n_shots):
-            if shot_idxs is not None:
-                hicks_shotidx = int(shot_idxs[shotidx])
-            else:
-                hicks_shotidx = shotidx
+            h_idx = int(shot_idxs[shotidx]) if shot_idxs is not None else shotidx
             for i in range(n_per_shot):
-                if bool(self.ignore_mask[hicks_shotidx, i]):
-                    continue  # ignored receiver records nothing (stays zero)
-                combined = _combine_weights(
-                    [w.to(amplitudes.device) for w in self.weights[hicks_shotidx][i]],
-                )
-                out[shotidx, i, :] = (
-                    amplitudes[shotidx, self.idxs[hicks_shotidx][i]]
-                    * combined[..., None]
-                ).sum(dim=0)
+                if self._is_ignored(h_idx, i):
+                    continue
+                any_active = True
+                if w_grid is not None:
+                    combined = w_grid[h_idx][i]
+                    assert combined is not None  # noqa: S101
+                else:
+                    combined = _combine_weights(
+                        [w.to(amplitudes.device) for w in self.weights[h_idx][i]]
+                    ).to(dtype=amplitudes.dtype)
+                if idx_grid is not None:
+                    idx_t = idx_grid[h_idx][i]
+                    assert idx_t is not None  # noqa: S101
+                    gathered = amplitudes[shotidx].index_select(0, idx_t)
+                else:
+                    gathered = amplitudes[shotidx, self.idxs[h_idx][i]]
+                out[shotidx, i, :] = (gathered * combined[..., None]).sum(dim=0)
+        if not any_active and torch.is_grad_enabled():
+            anchor = self._zero_grad_anchor(amplitudes)
+            if anchor is not None:
+                out = out + anchor
         return out

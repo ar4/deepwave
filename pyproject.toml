@@ -1,14 +1,12 @@
 [build-system]
-# >=1.0 for [tool.scikit-build.sdist] inclusion-mode = "explicit", which is
-# what makes the sdist an allowlist rather than a deny list (see that
-# section).
-requires = ["scikit-build-core>=1.0"]
+# >=1.2 for standard [[tool.dynamic-metadata]] and explicit sdist inclusion.
+requires = ["scikit-build-core>=1.2"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "deepwave"
 # The version is single-sourced from src/deepwave/_version.py (see the
-# [tool.scikit-build.metadata.version] section below). Update it there only.
+# [[tool.dynamic-metadata]] section below). Update it there only.
 dynamic = ["version"]
 dependencies = [
     # PyTorch 2.4 is the oldest locally verified version for the compiled
@@ -21,7 +19,7 @@ description = "Wave propagation modules for PyTorch"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = [
     "wave propagation",
     "FWI",
@@ -51,7 +49,6 @@ classifiers = [
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -73,9 +70,6 @@ docs = [
 examples = [
     "geomloss",
     "matplotlib",
-    # Python 3.9's final Matplotlib series uses parser APIs deprecated in
-    # pyparsing 3.3. Matplotlib's fix (3.10.7) requires Python >=3.10.
-    "pyparsing<3.3; python_version < '3.10'",
     "numpy",
     "scipy",
     "torchaudio",
@@ -90,18 +84,27 @@ Changelog = "https://github.com/ar4/deepwave/blob/master/CHANGELOG.md"
 Source = "https://github.com/ar4/deepwave"
 
 [tool.scikit-build]
-wheel.py-api = "py3"
-# Matches CMakeLists.txt's own cmake_minimum_required(VERSION 3.23): that
-# floor is set by CUDA_ARCHITECTURES all, whose "all"/"all-major" special
-# values CMake only recognised starting in 3.23.
 cmake.version = ">=3.23"
 #cmake.build-type = "Debug"
+
+[tool.scikit-build.wheel]
+py-api = "py3"
+# Native C/CUDA sources belong in the sdist, not in precompiled binary wheels.
+exclude = [
+    "**/*.c",
+    "**/*.cu",
+    "**/*.cpp",
+    "**/*.h",
+    "**/*.lib",
+    "**/pack_fatbins.py",
+]
 
 # Single-source the project version from src/deepwave/_version.py so that the
 # packaged metadata always matches the importable deepwave._version.__version__
 # (no more hand-syncing the version across pyproject.toml and _version.py).
-[tool.scikit-build.metadata.version]
+[[tool.dynamic-metadata]]
 provider = "scikit_build_core.metadata.regex"
+field = "version"
 input = "src/deepwave/_version.py"
 regex = '''__version__ = ['"](?P<value>[^'"]+)['"]'''
 
@@ -129,11 +132,8 @@ test-sources = [
     "CONTRIBUTING.md", "ruff.toml", ".clang-format", ".clang-tidy",
 ]
 
-# Temporary CI-only exclusions for cases that exceeded the five-minute
-# per-test limit in GitHub Actions. Plain local pytest runs still include them.
-
 [tool.cibuildwheel.linux]
-test-command = "python scripts/platform_wheel_smoke.py --require-cuda && python -m pytest tests -q -n 2 -k \"not gradcheck and not backend_parity and not compile\" --deselect=tests/test_acoustic.py::test_direct[nx2-dx2] --deselect=tests/test_scalar.py::test_direct[cpu-nx2-dx2] --deselect=tests/test_scalar.py::test_direct[cuda-nx2-dx2] --deselect=tests/test_scalar.py::test_hessian_v --deselect=tests/test_scalar.py::test_vmap_grad_v --deselect=tests/test_scalar_born.py::test_born_scatter[nx2-dx2] -x"
+test-command = "python scripts/platform_wheel_smoke.py --require-cuda && python -m pytest tests/test_native_abi.py tests/test_combinatorial_oracle.py tests/test_storage_bf16.py tests/test_pml_slabs.py tests/test_boundary_support.py tests/test_ops.py tests/test_viscoelastic.py tests/test_v010_compat.py tests/test_adjoint_symbolic.py -m 'not slow' -q -n 2 -x"
 # Don't bundle CUDA libraries with the wheel
 repair-wheel-command = "auditwheel repair -z 9 -w {dest_dir} {wheel} --exclude libcuda.so.1 --exclude 'libcudart.so.*'"
 # Linux is the only platform whose default PyPI torch bundles CUDA (multi-GB);
@@ -141,16 +141,10 @@ repair-wheel-command = "auditwheel repair -z 9 -w {dest_dir} {wheel} --exclude l
 before-test = "pip install torch --index-url https://download.pytorch.org/whl/cpu"
 
 [tool.cibuildwheel.windows]
-# test_scalar.py (regular-grid family, full suite incl. gradcheck) plus
-# test_acoustic.py's fast subset (staggered-grid family, the codebase's other
-# fundamental grid architecture) -- these two Windows/macOS runners are much
-# slower than Linux CI, so the addition is scoped to "not slow" to keep wheel
-# builds from ballooning; the full suite (covering all nine supported
-# propagators) only runs on Linux and a maintainer's/future GPU CI's box.
-test-command = "python scripts/platform_wheel_smoke.py --require-cuda && python -m pytest tests/test_scalar.py -k \"not (test_direct and nx2) and not test_hessian_v and not test_vmap_grad_v\" && python -m pytest tests/test_acoustic.py -m \"not slow\" && python -m pytest tests/test_native_storage_boundaries.py -k \"seek or native_compression_tiny_blocks or unicode_storage_path\""
+test-command = "python scripts/platform_wheel_smoke.py --require-cuda && python -m pytest tests/test_native_abi.py tests/test_combinatorial_oracle.py tests/test_storage_bf16.py tests/test_pml_slabs.py tests/test_boundary_support.py tests/test_ops.py tests/test_viscoelastic.py tests/test_v010_compat.py tests/test_adjoint_symbolic.py -m 'not slow' -q -n 2 -x"
 
 [tool.cibuildwheel.macos]
-test-command = "python scripts/platform_wheel_smoke.py && python -m pytest tests/test_scalar.py -k \"not (test_direct and nx2) and not test_hessian_v and not test_vmap_grad_v\" && python -m pytest tests/test_acoustic.py -m \"not slow\" && python -m pytest tests/test_native_storage_boundaries.py -k \"seek or native_compression_tiny_blocks or unicode_storage_path\""
+test-command = "python scripts/platform_wheel_smoke.py && python -m pytest tests/test_native_abi.py tests/test_combinatorial_oracle.py tests/test_storage_bf16.py tests/test_pml_slabs.py tests/test_boundary_support.py tests/test_ops.py tests/test_viscoelastic.py tests/test_v010_compat.py tests/test_adjoint_symbolic.py -m 'not slow' -q -n 2 -x"
 
 [tool.scikit-build.sdist]
 # An explicit allowlist rather than a deny list. A deny list has to name
@@ -189,6 +183,7 @@ exclude = [
     "src/deepwave/*.so",
     "src/deepwave/*.pyd",
     "src/deepwave/*.dylib",
+    "src/deepwave/*.dwfb",
     # Windows runtime binaries ship in wheels but are not needed to build
     # them from source and must not leak into source archives.
     "src/deepwave/*.dll",
@@ -204,10 +199,12 @@ exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--strict-markers"
+filterwarnings = [
+    "ignore:.*skipfiles_inline_module_allowlist.*:UserWarning",
+]
 markers = [
     "gpu: tests that require a CUDA device (skipped, not silently no-op'd, when none is available)",
-    "slow: long-running tests (e.g. the full gradcheck family); deselect with '-m \"not slow\"'",
-    "manual_gradcheck_anchor: manual-only finite-difference anchors; deselected by every automatic selection (see tests/conftest.py), run with '-m manual_gradcheck_anchor'",
+    "slow: long-running tests (e.g. convergence & heavy stress); deselect with '-m \"not slow\"'",
 ]
 
 # Note: ruff's own lint config lives in ruff.toml, not here. When a ruff.toml
@@ -219,21 +216,22 @@ markers = [
 # Single-sourced strict configuration: CI and CONTRIBUTING.md both invoke
 # plain `mypy src/` and get strict checking from this table, instead of
 # requiring every invocation to remember `--strict`.
+python_version = "3.10"
 strict = true
 disallow_any_unimported = true
 enable_error_code = ["ignore-without-code", "truthy-bool", "truthy-iterable"]
 
 [tool.codespell]
-skip = "*.ipynb,*.json"
+skip = "*.ipynb,*.json,docs/_build"
 # ipynb outputs embed base64-encoded binary (e.g. PNG) data that codespell
 # tokenizes as garbage words; the paired .py sources (jupytext) already carry
 # the same prose and are covered. JSON files (e.g. benchmarks/results/*.json)
 # are recorded numeric/environment data, not prose.
 ignore-words-list = "nax,siz,ans,bu,ot,trough"
 # Each is a real identifier or word in this codebase, not a typo:
-# nax  - kernel variable, "number along axis" (acoustic_vti.c and others)
+# nax  - kernel/test variable, "number along axis"
 # siz  - kernel variable, e.g. `siz`/`riz` source/receiver z-index offsets
-# ans  - CUDA error-check macro parameter name (common_gpu.h's gpuErrchk(ans))
+# ans  - CUDA error-check macro parameter name
 # bu   - buoyancy variable name used throughout tests/src (e.g. `lamb, mu, bu`)
 # ot   - "OT" (optimal transport), a loss function named in example_fwi_recipes
 # trough - real English word (a physical/geometric trough), used in

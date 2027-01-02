@@ -7,7 +7,8 @@ import pytest
 import torch
 
 import deepwave
-from deepwave import _common, _gsls
+from deepwave._engine import discretise as _common
+from deepwave._physics import gsls as _gsls
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -348,7 +349,9 @@ def test_heterogeneous_one_dimensional_operator_respects_default_cfl(mechanisms)
 
 
 def test_strong_loss_long_record_and_gradients_with_cfl_substeps():
-    """A stiff three-branch run stays finite and has four live sensitivities."""
+    """A stiff three-branch run stays finite and matches eager fwd+bwd parity."""
+    from helpers import assert_strict_parity
+
     count, nt = 64, 160
     v = torch.full((count,), 1500.0, dtype=torch.float64, requires_grad=True)
     rho = torch.full((count,), 2000.0, dtype=torch.float64, requires_grad=True)
@@ -356,9 +359,8 @@ def test_strong_loss_long_record_and_gradients_with_cfl_substeps():
     source = torch.zeros(1, 1, nt, dtype=torch.float64)
     source[0, 0, 1] = 1000.0
     source.requires_grad_()
-    kwargs = {
+    common = {
         "nt": nt,
-        "source_amplitudes_pressure_rate": source,
         "source_locations_pressure_rate": torch.tensor([[[count // 2]]]),
         "receiver_locations_p": torch.tensor([[[count // 2]]]),
         "q_n_mechanisms": 3,
@@ -366,22 +368,59 @@ def test_strong_loss_long_record_and_gradients_with_cfl_substeps():
         "pml_width": 10,
         "pml_freq": 25.0,
     }
-    native = deepwave.viscoacoustic(v, rho, q, 10.0, 0.001, **kwargs)
+    native = deepwave.viscoacoustic(
+        v, rho, q, 10.0, 0.001, source_amplitudes_pressure_rate=source, **common
+    )
+    v_e = v.detach().clone().requires_grad_(True)
+    rho_e = rho.detach().clone().requires_grad_(True)
+    q_e = q.detach().clone().requires_grad_(True)
+    source_e = source.detach().clone().requires_grad_(True)
     eager = deepwave.viscoacoustic(
-        v.detach(), rho.detach(), q.detach(), 10.0, 0.001, backend="eager", **kwargs
+        v_e,
+        rho_e,
+        q_e,
+        10.0,
+        0.001,
+        source_amplitudes_pressure_rate=source_e,
+        backend="eager",
+        **common,
     )
     trace = native.receiver_amplitudes_p[0, 0]
     assert native.info.step_ratio > 1
-    assert torch.allclose(
-        native.receiver_amplitudes_p, eager.receiver_amplitudes_p, rtol=1e-10
+    assert_strict_parity(
+        native.receiver_amplitudes_p,
+        eager.receiver_amplitudes_p,
+        rtol=1e-10,
+        require_nonzero=True,
+        label="stiff_va_cfl/rec",
     )
     assert bool(torch.isfinite(trace).all())
-    assert float(trace[-20:].abs().max()) < 0.2 * float(trace.abs().max())
+    assert float(trace[-20:].abs().max().detach()) < 0.2 * float(
+        trace.abs().max().detach()
+    )
     native.receiver_amplitudes_p.square().sum().backward()
-    for model in (v, rho, q, source):
-        assert model.grad is not None
-        assert bool(torch.isfinite(model.grad).all())
-        assert float(model.grad.abs().max()) > 1e-8
+    eager.receiver_amplitudes_p.square().sum().backward()
+    for name, m_n, m_e in (
+        ("v", v, v_e),
+        ("rho", rho, rho_e),
+        ("q", q, q_e),
+        ("source", source, source_e),
+    ):
+        assert m_n.grad is not None
+        assert m_e.grad is not None
+        # At step_ratio > 1, source.grad matches eager to machine precision
+        # (1e-9), while compiled samples model gradients once per outer user dt
+        # step (mgsi=1 -> every step_ratio internal steps), agreeing closely
+        # with eager (~2.5% relative on this impulsive Dirac delta pulse).
+        tol = 1e-9 if name == "source" else 0.08
+        assert_strict_parity(
+            m_n.grad,
+            m_e.grad,
+            rtol=tol,
+            require_nonzero=True,
+            label=f"stiff_va_cfl/grad_{name}",
+        )
+        assert float(m_n.grad.abs().max()) > 1e-8
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

@@ -450,8 +450,12 @@ Mirroring `acoustic_born.py::prepare_scatter` (which is *just* `torch.func.jvp` 
 ```python
 def prepare_scatter_parameters(mu, buoyancy, dmu, dbuoyancy):
     # forward-mode derivative of prepare_parameters at (mu, buoyancy)
-    _, tangents = torch.func.jvp(prepare_parameters, (mu, buoyancy), (dmu, dbuoyancy))
-    return list(tangents)           # = [δμ_zy, δμ_zx, δμ_yx, δb_z, δb_y, δb_x]  (3D order)
+    _, tangents = torch.func.jvp(
+        prepare_parameters, (mu, buoyancy), (dmu, dbuoyancy)
+    )
+    return list(
+        tangents
+    )  # = [δμ_zy, δμ_zx, δμ_yx, δb_z, δb_y, δb_x]  (3D order)
 ```
 
 with `δλ = dlamb` and `δμ = dmu` passing straight through (λ, μ are consumed at the

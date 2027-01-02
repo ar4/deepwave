@@ -16,7 +16,10 @@ and immediately before it enters the time loop. When nothing is planning,
 
 import contextvars
 import dataclasses
-from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Optional, cast
+
+import torch
 
 from deepwave._exceptions import (
     DeepwaveRuntimeError,
@@ -24,19 +27,17 @@ from deepwave._exceptions import (
     capture_deepwave_warnings,
 )
 from deepwave._storage import format_bytes
+from deepwave.types import MemoryEstimate, RunInfo
 
-if TYPE_CHECKING:  # pragma: no cover -- typing only
+if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    import torch
-
     from deepwave._engine import PropagatorSpec
-    from deepwave.types import MemoryEstimate, RunInfo
 
 __all__ = ["Plan", "plan"]
 
 
-class _PlanReached(Exception):  # noqa: N818 -- a control-flow signal, not an error
+class _PlanReached(Exception):  # noqa: N818
     """Internal signal: the resolution reached the point a plan stops at.
 
     Never seen by a caller -- :func:`plan` catches it. It is an ``Exception``
@@ -48,21 +49,21 @@ class _PlanReached(Exception):  # noqa: N818 -- a control-flow signal, not an er
 
 @dataclasses.dataclass
 class _PlanProbe:
-    """The collector a planning call threads through the propagator."""
+    """Context-local collector threaded through a planning call."""
 
-    n_segments: Optional[int] = None
+    n_segments: int | None = None
     info: Optional["RunInfo"] = None
     memory: Optional["MemoryEstimate"] = None
 
 
-_PROBE: contextvars.ContextVar[Optional[_PlanProbe]] = contextvars.ContextVar(
+_PROBE: contextvars.ContextVar[_PlanProbe | None] = contextvars.ContextVar(
     "deepwave_plan_probe", default=None
 )
 
 
-def active_probe() -> Optional[_PlanProbe]:
-    """The probe of the :func:`plan` call in progress, or None for a real run."""
-    return _PROBE.get()
+def active_probe() -> _PlanProbe | None:
+    """Return the active :func:`plan` probe, or ``None`` during a real run."""
+    return None if torch.compiler.is_compiling() else _PROBE.get()
 
 
 def record_memory(memory: "MemoryEstimate") -> None:
@@ -72,6 +73,8 @@ def record_memory(memory: "MemoryEstimate") -> None:
         memory: The estimate the resolved call made of itself.
 
     """
+    if torch.compiler.is_compiling():
+        return
     probe = _PROBE.get()
     if probe is not None:
         probe.memory = memory
@@ -87,9 +90,10 @@ def plan_reached(
     state_names: Optional["Sequence[str]"] = None,
     fold_names: Optional["Sequence[str]"] = None,
     *,
-    python_backend: Optional[str] = None,
+    python_backend: str | None = None,
     storage_compression: bool = False,
     has_backward_callback: bool = False,
+    storage_dtype: torch.dtype | None = None,
 ) -> None:
     """The point a plan stops at: everything resolved, nothing yet propagated.
 
@@ -137,11 +141,15 @@ def plan_reached(
             documents.
         storage_compression: Whether lossy storage compression was requested.
         has_backward_callback: Whether a ``backward_callback`` was supplied.
+        storage_dtype: Optional reduced-precision storage dtype (e.g.
+            ``torch.bfloat16``) requested by ``Storage(dtype=...)``.
 
     Raises:
         _PlanReached: Always, when a plan is in progress.
 
     """
+    if torch.compiler.is_compiling():
+        return
     probe = _PROBE.get()
     if probe is None:
         return
@@ -160,17 +168,11 @@ def plan_reached(
             storage_mode=storage_mode_str,
             storage_compression=storage_compression,
             has_backward_callback=has_backward_callback,
-            # A plan is not run inside ``torch.func.vmap``: the refusals a
-            # transform triggers are already documented as outside what
-            # ``plan()`` can raise.
             is_batched=False,
+            storage_dtype=storage_dtype,
         )
     storage_mode = resolve_storage_mode(storage_mode_str, models[0].device)
     check_storage_mode_model_gradient(spec, models, ndim, storage_mode)
-    # The two name fields are filled when a run names its outputs, which is
-    # after the point this stops at, so they are filled here by the same
-    # functions -- otherwise a plan's RunInfo would differ from the run's in
-    # exactly the two fields nobody would think to check.
     output_names, n_public_state = resolved_output_names(
         spec, ndim, names, state_names, fold_names
     )
@@ -218,14 +220,14 @@ class Plan:
 
     """
 
-    info: "RunInfo"
-    memory: "MemoryEstimate"
+    info: RunInfo
+    memory: MemoryEstimate
     resampling: bool
     warnings: tuple[str, ...] = ()
-    checkpoint_segments: Optional[int] = None
+    checkpoint_segments: int | None = None
 
     def __repr__(self) -> str:
-        """One short line: the shape, the timing and the bill."""
+        """One-line summary of padded shape, timing, backend, and memory."""
         shape = "x".join(str(s) for s in self.memory["padded_model_shape"])
         return (
             f"Plan(padded_shape={shape}, nt={self.info.nt}, "
@@ -249,17 +251,12 @@ class Plan:
             emit.
 
         """
-        info = self.info
-        memory = self.memory
+        info, memory = self.info, self.memory
         shape = " x ".join(str(s) for s in memory["padded_model_shape"])
         extent = " x ".join(str(s) for s in info.extent)
         storage = "unrecorded" if info.storage is None else repr(info.storage)
         lines = [
             f"extent {extent} (origin {tuple(info.origin)}), padded to {shape}",
-            # Both time steps, named: ``nt`` counts the user's samples and
-            # ``internal_dt`` is the sub-stepped one, so printing the pair
-            # "nt N at dt <internal_dt>" invited the reader to multiply them
-            # and get the wrong record length by a factor of step_ratio.
             f"nt {info.nt} at dt {info.internal_dt * info.step_ratio:.6g} s "
             f"-> {info.nt * info.step_ratio} internal steps at "
             f"{info.internal_dt:.6g} s "
@@ -267,8 +264,7 @@ class Plan:
             f"pml_width {tuple(info.pml_width)} at {info.pml_freq:g} Hz, "
             f"max_vel {info.max_vel}",
             f"backend {info.backend!r} "
-            f"(backward {info.backward_backend!r}) on {info.device}, "
-            f"{info.dtype}",
+            f"(backward {info.backward_backend!r}) on {info.device}, {info.dtype}",
             f"storage {storage}, lossy_compression_used {info.lossy_compression_used}",
         ]
         if self.checkpoint_segments is not None:
@@ -278,8 +274,7 @@ class Plan:
             f"{format_bytes(memory['total_bytes_lower_bound'])} = "
             f"{format_bytes(memory['forward_wavefields_bytes'])} wavefields + "
             f"{format_bytes(memory['backward_storage_bytes'])} history + "
-            f"{format_bytes(memory['gradient_scratch_bytes'])} "
-            "gradient scratch + "
+            f"{format_bytes(memory['gradient_scratch_bytes'])} gradient scratch + "
             f"{format_bytes(memory['auxiliary_state_bytes'])} auxiliary states"
         )
         if self.warnings:
@@ -293,35 +288,10 @@ class Plan:
 Plan.__module__ = "deepwave"
 
 
-def _resolve_callable(propagator: Union[str, Callable[..., Any]]) -> Callable[..., Any]:
-    """The propagator to call, from a name or the function itself.
-
-    A :class:`~torch.nn.Module` **class** is refused rather than quietly
-    treated as its functional: the two do not answer the same question. The
-    functional honours the ``requires_grad`` of the tensor it is handed, while
-    a ``Module`` constructor stores its models with ``requires_grad=False``
-    unless told otherwise, so planning the class reports the gradient
-    machinery of a run the ``Module`` would not perform. The class alone also
-    carries none of the tensors that would settle the question, so there is
-    nothing to construct a faithful instance from.
-
-    Args:
-        propagator: The propagator's name, or the functional itself, or a
-            constructed ``Module`` instance (which is callable and not a
-            type, so it is planned as it stands).
-
-    Returns:
-        The callable to run.
-
-    Raises:
-        DeepwaveTypeError: If a class is given rather than an instance.
-
-    """
+def _resolve_callable(propagator: str | Callable[..., Any]) -> Callable[..., Any]:
     if isinstance(propagator, type):
         from deepwave.introspection import _resolve_spec
 
-        # Raises its own error, listing the nine, for a class that is not a
-        # propagator at all.
         name = _resolve_spec(propagator).name
         raise DeepwaveTypeError(
             f"plan() cannot plan the {propagator.__name__} class itself, only "
@@ -343,7 +313,7 @@ def _resolve_callable(propagator: Union[str, Callable[..., Any]]) -> Callable[..
 
 
 def plan(
-    propagator: Union[str, Callable[..., Any]],
+    propagator: str | Callable[..., Any],
     *model_args: Any,
     **call_kwargs: Any,
 ) -> Plan:
@@ -437,12 +407,8 @@ def plan(
                     "this."
                 )
     finally:
-        # The once-per-process warning registry needs no unwinding: a warning
-        # helper that finds a plan active on its context reports the warning
-        # without recording the cause, so a plan never spends the budget the
-        # real call needs and never has to guess which entries were its own.
         _PROBE.reset(token)
-    if probe.info is None or probe.memory is None:  # defensive
+    if probe.info is None or probe.memory is None:
         raise DeepwaveRuntimeError(
             "plan() stopped at the right point but collected an incomplete "
             "answer. Please report this."

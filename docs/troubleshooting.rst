@@ -149,7 +149,10 @@ allocate tensors proportional to the time axis:
     )
     print(p.summary())
 
-Because it is the run's own resolution rather than a second opinion about it,
+``plan`` takes the exact arguments of the functional propagator (not the
+``nn.Module`` constructor's ``requires_grad=`` keyword; set
+``requires_grad_(True)`` on the model tensors you plan to invert). Because it
+is the run's own resolution rather than a second opinion about it,
 ``p.info`` is the very :class:`deepwave.RunInfo` the run would return -- the
 internal time step, the step ratio, the inferred PML frequency, the survey
 extent, the backend and the resolved storage policy -- and ``p.warnings``
@@ -258,244 +261,16 @@ increasing order of effort, are:
 Measured accuracy of ``estimate_memory``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The table below compares ``estimate_memory``'s prediction against real
-measured peak memory for the scalar propagator, which has a single model and
-so stores a single wavefield history (see the multi-parameter propagators
-below for the case where that is not true) (accuracy 4, float32,
-forward + backward, one homogeneous model, a handful of receivers),
-measured on RTX 4000 Ada 20 GB / RTX A4000 16 GB cards (the two
-gave identical results to 4 significant figures at every point, as
-expected for a pure allocation-size effect). "Measured" is
-``torch.cuda.max_memory_allocated()`` for ``storage_mode="device"``; for
-``storage_mode="cpu"`` it is that GPU figure plus the host RSS high-water
-mark, since ``estimate_memory``'s ``total_bytes_lower_bound`` for
-``"cpu"``/``"disk"``
-modes is deliberately a *combined* host+device figure (see its docstring),
-not a device-only one.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Grid
-     - nt
-     - Shots
-     - storage_mode
-     - compression
-     - Measured
-     - Estimated
-     - Relative error
-   * - 300x300 (2-D)
-     - 400
-     - 8
-     - device
-     - False
-     - 1.43 GB
-     - 1.37 GB
-     - -4.3%
-   * - 300x300 (2-D)
-     - 400
-     - 8
-     - device
-     - True
-     - 0.45 GB
-     - 0.39 GB
-     - -13.6%
-   * - 64\ :sup:`3`
-     - 200
-     - 2
-     - device
-     - False
-     - 1.10 GB
-     - 0.99 GB
-     - -10.2%
-   * - 64\ :sup:`3`
-     - 200
-     - 2
-     - device
-     - True
-     - 0.40 GB
-     - 0.29 GB
-     - -28.0%
-   * - 120\ :sup:`3`
-     - 200
-     - 2
-     - device
-     - False
-     - 5.57 GB
-     - 4.99 GB
-     - -10.4%
-   * - 120\ :sup:`3`
-     - 200
-     - 2
-     - device
-     - True
-     - 2.04 GB
-     - 1.47 GB
-     - -28.2%
-   * - 180\ :sup:`3`
-     - 100
-     - 1
-     - device
-     - False
-     - 4.56 GB
-     - 3.67 GB
-     - -19.5%
-   * - 180\ :sup:`3`
-     - 100
-     - 1
-     - device
-     - True
-     - 2.09 GB
-     - 1.20 GB
-     - -42.7%
-   * - 300x300 (2-D)
-     - 400
-     - 8
-     - cpu
-     - False
-     - 2.19 GB
-     - 1.37 GB
-     - -37.2%
-   * - 300x300 (2-D)
-     - 400
-     - 8
-     - cpu
-     - True
-     - 0.62 GB
-     - 0.39 GB
-     - -37.1%
-   * - 64\ :sup:`3`
-     - 200
-     - 2
-     - cpu
-     - False
-     - 1.21 GB
-     - 1.00 GB
-     - -17.6%
-   * - 64\ :sup:`3`
-     - 200
-     - 2
-     - cpu
-     - True
-     - 0.43 GB
-     - 0.29 GB
-     - -32.0%
-   * - 120\ :sup:`3`
-     - 200
-     - 2
-     - cpu
-     - False
-     - 9.95 GB
-     - 5.04 GB
-     - -49.3%
-   * - 120\ :sup:`3`
-     - 200
-     - 2
-     - cpu
-     - True
-     - 2.94 GB
-     - 1.47 GB
-     - -50.0%
-   * - 180\ :sup:`3`
-     - 100
-     - 1
-     - cpu
-     - False
-     - 5.42 GB
-     - 3.74 GB
-     - -31.1%
-   * - 180\ :sup:`3`
-     - 100
-     - 1
-     - cpu
-     - True
-     - 2.29 GB
-     - 1.20 GB
-     - -47.4%
-
-Reading this honestly: ``estimate_memory`` **under**-predicts at every
-measured point here, never over-predicts, so leave headroom rather than
-treating the number as a ceiling. For the default ``storage_mode="device"``,
-uncompressed estimates were 4-20% below measured, growing with grid size;
-``storage_compression=True`` estimates were characteristically worse
-(14-43% below) at every grid size tested -- not because compression itself
-is mismodelled, but because it correctly shrinks the sampled-history term
-the formula gets right, which leaves a roughly constant, currently-unmodelled
-per-call overhead (extra buffers beyond the documented forward-wavefield
-count) making up a larger share of the true total. That same effect shows
-up directly when reducing the sampled-history term another way: at a fixed
-120^3/nt=200/2-shot/uncompressed/device configuration, the estimate was
--10.4% at ``model_gradient_sampling_interval=1``, widening to -18.1% at 2,
--29.1% at 4, -45.5% at 10, and -70.7% at 200, as the (correctly modelled)
-stored-history term shrinks toward zero and that fixed overhead dominates.
-``n_shots`` behaves better: at a fixed 64^3/nt=200/device/uncompressed
-configuration the relative error stayed close to -10% across 1, 2, 4 and 8
-shots (-10.9%, -10.2%, -9.9%, -9.7%), so more shots does not by itself
-degrade the estimate. For ``storage_mode="cpu"``/``"disk"``, even the
-combined host+device measured total exceeded the estimate by 17-50% in
-every tested configuration. The key is named ``total_bytes_lower_bound``
-for exactly this reason: it is a floor, not a ceiling, in every mode. A run
-that exceeds it is normal -- every configuration measured did -- so size
-with substantial headroom.
-
-Multi-parameter propagators (``acoustic``, ``elastic``)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The table above is scalar-only, where one model means one stored wavefield
-history. For ``acoustic`` and ``elastic`` the estimate is only accurate if
-you tell it *which* models require gradients, with ``models_requiring_grad``
-(the rows below are measured on an RTX 4000 Ada, float32, accuracy 4, 1 shot,
-``storage_mode="device"``, uncompressed; the last column is the same call
-given only ``n_models_requiring_grad``, whose worst-case slot count is an
-upper bound rather than an estimate of that particular run):
-
-.. list-table::
-   :header-rows: 1
-
-   * - Configuration
-     - Histories stored
-     - Measured
-     - Estimated (named)
-     - Estimated (count only)
-   * - ``acoustic`` 96\ :sup:`3`, nt=150, ``v``
-     - 1
-     - 1.90 GiB
-     - 1.64 GiB
-     - 6.24 GiB
-   * - ``acoustic`` 96\ :sup:`3`, nt=150, ``v``\ +\ ``rho``
-     - 4
-     - 6.49 GiB
-     - 6.24 GiB
-     - 6.24 GiB
-   * - ``acoustic`` 300x1000, nt=1000, ``v``\ +\ ``rho``
-     - 3
-     - 4.05 GiB
-     - 4.02 GiB
-     - 4.02 GiB
-   * - ``elastic`` 96\ :sup:`3`, nt=40, ``lamb``
-     - 3
-     - 2.19 GiB
-     - 1.50 GiB
-     - 2.73 GiB
-   * - ``elastic`` 96\ :sup:`3`, nt=40, all three
-     - 9
-     - 4.88 GiB
-     - 3.96 GiB
-     - 3.96 GiB
-   * - ``elastic`` 300x1000, nt=600, all three
-     - 5
-     - 4.09 GiB
-     - 4.03 GiB
-     - 4.03 GiB
-
-Named, the stored-history term is now exact in every row, and the remaining
-gap is the same fixed per-call overhead the scalar table already describes:
-the backward pass's own padded wavefield set, the wavefields returned to the
-caller (which cover the padded domain, PML included), the padded/staggered internal model copies, and one
-gradient buffer per internal model. That overhead does not grow with ``nt``,
-so it is negligible for the long 2-D runs (1.01x) and worst for a 3-D
-elastic run with few time steps (1.23-1.46x at ``nt=40``, where it is about
-0.9 GiB of a 4.9 GiB peak).
+``estimate_memory`` returns a **lower bound** (``total_bytes_lower_bound``),
+never a ceiling: across measured 2-D and 3-D GPU runs, it sits 4–20% below
+actual peak memory for default uncompressed ``storage_mode="device"``, 14–43%
+below with ``storage_compression=True``, and 17–50% below (combined host+GPU)
+for ``storage_mode="cpu"``, because fixed per-call allocations (padded
+wavefields, gradient scratch, host double buffers) do not shrink with ``nt`` or
+compression. Always pass ``models_requiring_grad=[...]`` for multi-parameter
+propagators (e.g. ``acoustic`` stores 4 histories in 3-D for ``["v", "rho"]``,
+``elastic`` stores 9 for ``["lamb", "mu", "buoyancy"]``) and verify large
+target grids with a short measurement pass (see :doc:`scaling`).
 
 Progress feedback for long runs
 ---------------------------------
@@ -571,6 +346,23 @@ Two common causes:
   active receivers) -- a stray ``-1`` from, for instance, subtracting one too
   many from a computed index, is almost always a bug rather than an intended
   sentinel.
+* **Casting integer locations to float on staggered velocity channels.**
+  For ``acoustic``/``elastic`` velocity channels, integer ``i`` sits at
+  ``i + 0.5`` along the component's own axis, so float ``i.0`` is off-node
+  and requires ``location_interpolation_halfwidth`` cells (default 4) of
+  margin from the edge; use ``i + 0.5`` for on-node float velocity coordinates
+  (see :doc:`usage`).
+
+Model dimensionality (batched 2-D vs 3-D)
+-----------------------------------------
+
+Deepwave never infers ``ndim`` from a model tensor's rank: it determines
+``ndim`` from the survey (the trailing coordinate dimension of the
+source/receiver locations, or an initial wavefield's rank), and then expects
+each model tensor to have rank ``ndim`` (unbatched) or ``ndim + 1`` (batched
+per shot). A tensor of shape ``[2, 50, 50]`` is therefore a 2-shot batch of
+2-D models when locations have 2 coordinates per point, and a single 3-D model
+when they have 3. See :ref:`batched-models` for the full rule.
 
 The ``pml_freq`` / physical-units mismatch
 --------------------------------------------
@@ -661,47 +453,32 @@ mitigation.
 "Illegal instruction (core dumped)"
 ---------------------------------------
 
-If Deepwave reports an unsupported CPU instruction set on import, its wheel
-contains instructions that your processor does not support. Older builds can
-instead abort with ``Illegal instruction (core dumped)`` on the first
-propagator call. This most often affects older x86 CPUs that lack AVX2 or
-virtual machines that expose a restricted instruction set.
-
-Current x86 Deepwave wheels require AVX2 for propagation performance. On an
-older x86 CPU or a virtual machine that hides AVX2, build Deepwave from source
-with its portable default CPU settings:
+Starting in Deepwave ``0.2.0``, prebuilt x86-64 wheels compile portable,
+AVX2, and AVX-512 kernel variants into ``libdeepwave_C`` and select the best
+variant at runtime via CPUID. If you encounter an unsupported-ISA error (for
+example, from a custom build compiled with host-specific flags on another
+machine), rebuild from source with portable defaults:
 
 .. code-block:: bash
 
     python -m pip install --force-reinstall --no-deps --no-binary deepwave deepwave
 
-You can inspect what your CPU supports and what the installed binary expects
-with:
+You can inspect detected CPU features and build metadata with:
 
 .. code-block:: python
 
     import deepwave
     print(deepwave.diagnostics.report())
 
-If ``required_baseline`` is non-empty and the corresponding feature is
-``False``, the installed binary needs an instruction set your CPU lacks;
-the default source build above resolves it. Do not set
-``DW_FIXED_AVX2_OPT_IN=ON`` for that build. Deepwave raises a
-clear ``RuntimeError`` pointing here rather than letting the process crash
-with the illegal-instruction message.
-
 Will a Deepwave wheel keep working after I upgrade PyTorch (or Python)?
 --------------------------------------------------------------------------
 
 Yes. Deepwave's compiled backend (``libdeepwave_C``) is a single shared
-library, built from C, a small C++ synchronisation helper, and CUDA, and
-loaded from Python with ``ctypes``. It uses the platform C/C++ and OpenMP
-runtimes but never links against ``libtorch`` or the CPython ABI, and never
-uses ``pybind11``/``nanobind``/Cython. Within the supported platform and
-Python range, a PyTorch or Python upgrade alone does not require rebuilding
-the wheel. This is unlike
-extensions built with ``torch.utils.cpp_extension``/``pybind11``, which are
-tied to the libtorch ABI and CPython ABI they were compiled against.
+library loaded from Python via ``ctypes`` (plus an uncompressed CUDA fatbin
+bundle ``deepwave_cuda.dwfb`` loaded via the CUDA driver API). It never links
+against ``libtorch``, ``libpython``, ``libcudart``, or ``libstdc++``. Within
+the supported platform and Python range, upgrading PyTorch or Python does not
+require rebuilding Deepwave.
 
 "Compiled backend failed"
 --------------------------
@@ -730,38 +507,32 @@ the reported status code, and your platform/CUDA version.
 Running inside ``torch.cuda.stream()``
 ------------------------------------------
 
-The compiled CUDA backend (which ``backend="auto"``, the default, resolves
-to on a CUDA propagator that has one; ``backend="compiled"`` asserts it
-explicitly) configures its kernels through ``__constant__``
-device-global memory, written by a synchronous ``cudaMemcpyToSymbol`` before
-each launch. That mechanism is not stream-safe: if the call runs on a
-non-default CUDA stream (for example inside a ``with
-torch.cuda.stream(my_stream):`` block), a concurrent call on another stream
-can overwrite the configuration before the kernel that needs it has launched,
-silently producing wrong results. To prevent this, Deepwave raises immediately
-with a ``RuntimeError`` when the compiled backend is invoked outside the
-default stream, rather than letting it run and risk a wrong answer::
-
-    RuntimeError: Deepwave's compiled CUDA backend requires the default CUDA
-    stream (kernel configuration uses device globals that are not
-    stream-safe). Run outside torch.cuda.stream(), or use
-    backend="eager".
-
-If you need to run Deepwave on a non-default stream, use
-``backend="eager"`` or ``backend="torch_compile"`` instead of the compiled
-backend -- both are ordinary PyTorch
-operations with no shared device-global configuration state, so they are
-stream-safe.
+Starting in Deepwave ``0.2.0``, all compiled CUDA kernels pass their
+configuration by value (no ``__constant__`` device globals), so calling any
+propagator or :mod:`deepwave.ops` primitive inside a non-default
+``torch.cuda.stream(...)`` block works natively and safely on
+``backend="compiled"`` / ``"auto"``. Multi-GPU calls also save and restore the
+caller's active CUDA context automatically.
 
 Wrapping a propagator in ``torch.compile`` or ``torch.export``
 ----------------------------------------------------------------
 
-An **outer** ``torch.compile``, ``torch.export`` or CUDA-graph capture around
-a propagator call is not supported: the compiled backend enters C/CUDA through
-``ctypes``, which Dynamo cannot trace, so ``torch.compile`` graph-breaks at the
-call (at best) and ``torch.export`` fails while tracing. The
-``backend="torch_compile"`` *option* is a different thing and is supported --
-see :doc:`capabilities`.
+**Outer** ``torch.compile`` (including ``fullgraph=True``) is supported
+natively across all ten compiled propagators and all eight differentiable
+:mod:`deepwave.ops` primitives via ``torch.library.custom_op`` wrappers. Pass
+an explicit ``max_vel=`` so velocity-bound checks do not perform data-dependent
+host reads during tracing, and use ``storage_mode="device"`` or ``"none"``
+without Python callbacks or ``surface_method="pm"``.
+
+CUDA Graph capture (``torch.cuda.CUDAGraph``) is supported across all ten
+compiled propagators (forward and forward+backward) and :mod:`deepwave.ops`
+when host-synchronising checks are disabled (pass explicit ``max_vel=`` and
+``pml_freq=``, ``check_inputs=False``, ``check_output_finite=False``, integer
+``torch.long`` or pre-built :class:`~deepwave.Hicks` locations, and
+``storage_mode="device"`` or ``"none"``; see :doc:`usage`). ``torch.export``
+is not supported for compiled propagators; see :doc:`capabilities`. The
+``backend="torch_compile"`` option is distinct and compiles Deepwave's
+pure-PyTorch eager reference loop instead.
 
 "None of the inputs have requires_grad=True" from a segmented run
 --------------------------------------------------------------------

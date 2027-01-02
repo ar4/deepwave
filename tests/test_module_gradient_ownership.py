@@ -22,7 +22,7 @@ import pytest
 import torch
 
 import deepwave
-from deepwave import _common
+from deepwave._engine import validation as _common
 
 _RELEASED = {
     "Scalar": ["v"],
@@ -220,9 +220,7 @@ def test_released_modules_reject_positional_flag_with_the_documented_error() -> 
         with pytest.raises(TypeError, match="positional arguments but") as excinfo:
             call()
         message = str(excinfo.value)
-        # Python 3.9 omits the class qualifier on this interpreter-generated
-        # error. Deepwave's keyword-only restriction is the same on both.
-        assert prefix in message or message.startswith("__init__() takes ")
+        assert prefix in message
 
 
 @pytest.mark.parametrize("name", _ALL_MODULES)
@@ -436,30 +434,6 @@ def test_optional_model_requires_grad_flag_validated() -> None:
         deepwave.ScalarBorn(_model(), 4.0, dv=torch.zeros(8, 8), dv_requires_grad="yes")
 
 
-def test_scatter_requires_grad_without_scatter_raises() -> None:
-    """The deprecated flag is no longer silently ignored.
-
-    Passing it without ``scatter`` used to drop the caller's request for a
-    gradient on the floor.
-    """
-    with pytest.raises(ValueError, match="scatter_requires_grad was given"):
-        deepwave.ScalarBorn(
-            _model(), 4.0, dv=torch.zeros(8, 8), scatter_requires_grad=True
-        )
-
-
-def test_scatter_requires_grad_with_scatter_still_works() -> None:
-    """The deprecated pair still does what it always did, and both names warn."""
-    with pytest.warns(deepwave.DeepwaveFutureWarning) as record:
-        module = deepwave.ScalarBorn(
-            _model(), 4.0, scatter=torch.zeros(8, 8), scatter_requires_grad=True
-        )
-    assert module.dv.requires_grad
-    messages = [str(w.message) for w in record]
-    assert any("scatter is deprecated" in m for m in messages), messages
-    assert any("scatter_requires_grad is deprecated" in m for m in messages), messages
-
-
 # ---------------------------------------------------------------------------
 # Spliced forward docstrings
 # ---------------------------------------------------------------------------
@@ -484,23 +458,10 @@ def test_forward_docstring_contains_every_keyword(name: str) -> None:
 
 
 def test_splicer_is_a_no_op_without_docstrings() -> None:
-    """``python -OO`` strips docstrings; the splicer must not crash."""
+    """``python -OO`` strips docstrings; docstring composition must not crash."""
+    from deepwave._engine.propagator import _compose_propagator_doc
 
-    def functional() -> None:
-        pass
-
-    def method(self: object, *, dt: float = 0.0) -> None:
-        pass
-
-    functional.__doc__ = None
-    method.__doc__ = None
-    assert _common.inherit_args(functional)(method) is method
-    assert method.__doc__ is None
-
-    class Bare:
-        def forward(self) -> None:
-            pass
-
-    Bare.__doc__ = None
-    _common.document_propagator_module(Bare, functional)
-    assert Bare.__doc__ is None
+    meta = deepwave.scalar._prop_meta
+    doc = _compose_propagator_doc("", meta)
+    assert doc.startswith("scalar wave propagation.")
+    assert "\nArgs:\n" in doc

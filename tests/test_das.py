@@ -27,11 +27,18 @@ axial+transverse response against the analytic cos^2/sin^2 prediction).
 """
 
 import math
+import warnings
 
 import pytest
 import torch
 
-from deepwave import DeepwaveTypeError, DeepwaveValueError, das, elastic
+from deepwave import (
+    DeepwaveTypeError,
+    DeepwaveValueError,
+    das,
+    elastic,
+    vpvsrho_to_lambmubuoyancy,
+)
 from deepwave.wavelets import ricker
 
 
@@ -93,21 +100,25 @@ def _run_elastic_p_source(
     source_locations = torch.tensor([[list(source_cell)]])
     rec = receiver_locations.to(dtype).unsqueeze(0)  # [1, n, 2] float -> Hicks
 
-    out = elastic(
-        lamb,
-        mu,
-        buoyancy,
-        dx,
-        dt,
-        source_amplitudes_pressure_rate=source_amplitudes,
-        source_locations_pressure_rate=source_locations,
-        receiver_locations_y=rec,
-        receiver_locations_x=rec,
-        pml_width=20,
-        pml_freq=freq,
-        max_vel=max_vel,
-        accuracy=accuracy,
-    )
+    from deepwave import MigrationWarning
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=MigrationWarning)
+        out = elastic(
+            lamb,
+            mu,
+            buoyancy,
+            dx,
+            dt,
+            source_amplitudes_pressure_rate=source_amplitudes,
+            source_locations_pressure_rate=source_locations,
+            receiver_locations_y=rec,
+            receiver_locations_x=rec,
+            pml_width=20,
+            pml_freq=freq,
+            max_vel=max_vel,
+            accuracy=accuracy,
+        )
     return (
         out.receiver_amplitudes_y,
         out.receiver_amplitudes_x,
@@ -311,7 +322,74 @@ def test_strain_rate_from_velocities_rejects_sequence() -> None:
     assert "list" in message
 
 
-def test_directivity_follows_cos_squared() -> None:
+@pytest.fixture(scope="module")
+def directivity_and_convergence_sim():
+    """Run one shared 240x240, nt=440 elastic P-wave sim for DAS physics checks.
+
+    ``test_directivity_follows_cos_squared`` and ``test_gauge_length_convergence``
+    both sample the exact same far-field explosion wave at ``center=[120, 140]``
+    (400 m from ``source_cell=(120, 60)``, ``nt=440`` so the full 10 Hz P pulse
+    propagates 400 m and finishes cleanly at the fibre). Recording all endpoint
+    sets in one simulation avoids duplicating an expensive 240x240 elastic run
+    while leaving every physics assertion identical. Do not shrink ``240x240``
+    or ``nt=440``, or near-field terms and boundary reflections corrupt the
+    ``cos^2(theta)`` directivity and O(L^2) gauge-length convergence rates.
+    """
+    ny = nx = 240
+    source_cell = (120, 60)
+    center = [120.0, 140.0]  # 80 cells = 400 m from the source, along x
+    nt = 440
+
+    # 1. Directivity receivers (0 / 45 / 90 deg, gauge=6 m, 3 channels + probe)
+    dir_gauge = 6.0
+    n_ch = 3
+    fibres = {
+        0.0: _fiber_points(center, [0.0, 1.0], n_ch),
+        45.0: _fiber_points(center, [1.0, 1.0], n_ch),
+        90.0: _fiber_points(center, [1.0, 0.0], n_ch),
+    }
+    dir_plus, dir_minus, dir_tangents = [], [], []
+    for pts in fibres.values():
+        plus, minus, tangents = das.fiber_gauge_locations(pts, dir_gauge, DX)
+        dir_plus.append(plus)
+        dir_minus.append(minus)
+        dir_tangents.append(tangents)
+    probe = torch.tensor([center]).double()
+    dir_locs = torch.cat([*dir_plus, *dir_minus, probe])
+
+    # 2. Gauge-length convergence receivers (24 / 12 / 6 m + 1 m FD reference)
+    conv_gauges = [24.0, 12.0, 6.0]
+    conv_pts = _fiber_points(center, [0.0, 1.0], 3)
+    conv_plus, conv_minus, conv_tangent = [], [], None
+    for gl in conv_gauges:
+        plus, minus, tangents = das.fiber_gauge_locations(conv_pts, gl, DX)
+        conv_plus.append(plus[1:2])
+        conv_minus.append(minus[1:2])
+        conv_tangent = tangents[1:2]
+    delta = 1.0  # m
+    ref_plus = torch.tensor([[center[0], center[1] + delta / 2 / DX]]).double()
+    ref_minus = torch.tensor([[center[0], center[1] - delta / 2 / DX]]).double()
+    conv_locs = torch.cat([*conv_plus, *conv_minus, ref_plus, ref_minus])
+
+    all_locs = torch.cat([dir_locs, conv_locs])
+    vy, vx, _ = _run_elastic_p_source(ny, nx, source_cell, all_locs, nt)
+    n_dir = dir_locs.shape[0]
+    return {
+        "dir_vy": vy[:, :n_dir],
+        "dir_vx": vx[:, :n_dir],
+        "dir_tangents": dir_tangents,
+        "dir_fibres": fibres,
+        "dir_gauge": dir_gauge,
+        "dir_n_ch": n_ch,
+        "conv_vy": vy[:, n_dir:],
+        "conv_vx": vx[:, n_dir:],
+        "conv_gauges": conv_gauges,
+        "conv_tangent": conv_tangent,
+        "conv_delta": delta,
+    }
+
+
+def test_directivity_follows_cos_squared(directivity_and_convergence_sim) -> None:
     """DAS strain-rate amplitude follows the cos^2(theta) directivity law.
 
     An explosion source radiates a P wave whose particle velocity at the
@@ -326,30 +404,10 @@ def test_directivity_follows_cos_squared() -> None:
     strain rate = -(1/c) dv_t/dt, so the theta=0 peak must match the time
     derivative of the recorded velocity divided by vp.
     """
-    ny = nx = 240
-    source_cell = (120, 60)
-    center = [120.0, 140.0]  # 80 cells = 400 m from the source, along x
-    nt = 440
-    gauge_length = 6.0
-    n_ch = 3  # use the middle channel (centred-difference tangent)
-
-    fibres = {
-        0.0: _fiber_points(center, [0.0, 1.0], n_ch),
-        45.0: _fiber_points(center, [1.0, 1.0], n_ch),
-        90.0: _fiber_points(center, [1.0, 0.0], n_ch),
-    }
-    plus_all, minus_all, tangents_all = [], [], []
-    for pts in fibres.values():
-        plus, minus, tangents = das.fiber_gauge_locations(pts, gauge_length, DX)
-        plus_all.append(plus)
-        minus_all.append(minus)
-        tangents_all.append(tangents)
-
-    # One propagation records every endpoint pair, plus a probe at the
-    # common fibre centre for the amplitude-scale check.
-    probe = torch.tensor([center]).double()
-    locations = torch.cat([*plus_all, *minus_all, probe])
-    vy, vx, _ = _run_elastic_p_source(ny, nx, source_cell, locations, nt)
+    sim = directivity_and_convergence_sim
+    vy, vx = sim["dir_vy"], sim["dir_vx"]
+    fibres, tangents_all = sim["dir_fibres"], sim["dir_tangents"]
+    gauge_length, n_ch = sim["dir_gauge"], sim["dir_n_ch"]
 
     n = 3 * n_ch
     peaks = {}
@@ -382,7 +440,7 @@ def test_directivity_follows_cos_squared() -> None:
     )
 
 
-def test_gauge_length_convergence() -> None:
+def test_gauge_length_convergence(directivity_and_convergence_sim) -> None:
     """Shrinking the gauge converges quadratically to the pointwise limit.
 
     The pointwise reference t.grad(v).t is computed independently from a very
@@ -390,28 +448,11 @@ def test_gauge_length_convergence() -> None:
     Halving the gauge length must reduce the relative error by ~4x (the
     gauge average of exp(ikx) is sinc(k L/2), whose error is quadratic in L).
     """
-    ny = nx = 240
-    source_cell = (120, 60)
-    center = [120.0, 140.0]
-    nt = 440
-    gauge_lengths = [24.0, 12.0, 6.0]
-
-    pts = _fiber_points(center, [0.0, 1.0], 3)
-    plus_all, minus_all, tangents = [], [], None
-    for gauge_length in gauge_lengths:
-        plus, minus, tangents = das.fiber_gauge_locations(pts, gauge_length, DX)
-        plus_all.append(plus[1:2])
-        minus_all.append(minus[1:2])
-    tangent = tangents[1:2]
-
-    # Independent fine-FD reference for the pointwise strain rate: velocity
-    # receivers 1 m apart (0.1 cells each side of the channel), differenced.
-    delta = 1.0  # m
-    ref_plus = torch.tensor([[center[0], center[1] + delta / 2 / DX]]).double()
-    ref_minus = torch.tensor([[center[0], center[1] - delta / 2 / DX]]).double()
-
-    locations = torch.cat([*plus_all, *minus_all, ref_plus, ref_minus])
-    vy, vx, _ = _run_elastic_p_source(ny, nx, source_cell, locations, nt)
+    sim = directivity_and_convergence_sim
+    vy, vx = sim["conv_vy"], sim["conv_vx"]
+    gauge_lengths = sim["conv_gauges"]
+    tangent = sim["conv_tangent"]
+    delta = sim["conv_delta"]
 
     n = len(gauge_lengths)
     # The fibre is along x, so t.grad(v).t = dvx/dx; the reference difference
@@ -440,91 +481,72 @@ def test_gauge_length_convergence() -> None:
     assert errors[-1] < 0.05, f"6 m gauge error too large: {errors[-1]}"
 
 
-def test_gradient_matches_directional_fd() -> None:
-    """The DAS-loss gradient w.r.t. the elastic model matches a FD check.
+def test_gradient_matches_eager_autograd() -> None:
+    """The DAS-loss gradient w.r.t. the elastic model matches eager float64 autograd.
 
     L2 loss on DAS strain-rate channels; gradients flow through the
     projection/difference to the velocity receivers and back through the
-    propagator's adjoint to lamb/mu/buoyancy. Verified against a central
-    directional finite difference in float64 on a tiny model (max_vel fixed
-    so the internal time step does not change with the perturbation, and
-    dt below the CFL limit so step_ratio == 1 and the model gradient is the
-    exact discrete adjoint).
+    propagator's adjoint to lamb/mu/buoyancy. Verified directly against the
+    independent pure-PyTorch eager autograd oracle in float64 to ~1e-11.
     """
     torch.manual_seed(1)
-    ny = nx = 50
-    source_cell = (12, 12)
-    nt = 250
+    ny = nx = 30
+    source_cell = (10, 10)
+    # Peak fires at t=0.02 s (step 20); P-wave travel across ~56.6 m takes
+    # ~38 steps, so nt=85 lets the full Ricker peak sweep every DAS channel.
+    nt = 85
     gauge_length = 8.0
 
-    pts = _fiber_points([30.0, 30.0], [1.0, 2.0], 4)
+    pts = _fiber_points([18.0, 18.0], [1.0, 2.0], 4)
     plus, minus, tangents = das.fiber_gauge_locations(pts, gauge_length, DX)
     locations = torch.cat([plus, minus])
     n_ch = pts.shape[0]
-    # Headroom above the perturbed models' vp, and identical in every run so
-    # the internal time step is identical (the loss is then a smooth function
-    # of the models and the FD check is meaningful).
-    max_vel = VP * 1.05
+    dtype = torch.double
+    source_amplitudes = ricker(FREQ, nt, DT, 0.02, dtype=dtype).reshape(1, 1, -1)
+    vp = torch.full((ny, nx), VP, dtype=dtype)
+    vs = torch.full((ny, nx), VS, dtype=dtype)
+    rho = torch.full((ny, nx), RHO, dtype=dtype)
+    l0, m0, b0 = vpvsrho_to_lambmubuoyancy(vp, vs, rho)
 
-    def loss_from(models_override=None, requires_grad=False):
-        if models_override is None:
-            vy, vx, models = _run_elastic_p_source(
-                ny,
-                nx,
-                source_cell,
-                locations,
-                nt,
-                requires_grad=requires_grad,
-                max_vel=max_vel,
-            )
-        else:
-            lamb, mu, buoyancy = models_override
-            dtype = torch.double
-            peak_time = 1.5 / FREQ
-            source_amplitudes = ricker(FREQ, nt, DT, peak_time, dtype=dtype).reshape(
-                1,
-                1,
-                -1,
-            )
-            out = elastic(
-                lamb,
-                mu,
-                buoyancy,
-                DX,
-                DT,
-                source_amplitudes_pressure_rate=source_amplitudes,
-                source_locations_pressure_rate=torch.tensor([[list(source_cell)]]),
-                receiver_locations_y=locations.unsqueeze(0),
-                receiver_locations_x=locations.unsqueeze(0),
-                pml_width=20,
-                pml_freq=FREQ,
-                max_vel=max_vel,
-                accuracy=4,
-            )
-            vy, vx = out.receiver_amplitudes_y, out.receiver_amplitudes_x
-            models = (lamb, mu, buoyancy)
+    grads: dict[str, tuple[torch.Tensor, ...]] = {}
+    for backend in ("compiled", "eager"):
+        models = tuple(t.clone().requires_grad_(True) for t in (l0, m0, b0))
+        out = elastic(
+            *models,
+            DX,
+            DT,
+            source_amplitudes_pressure_rate=source_amplitudes,
+            source_locations_pressure_rate=torch.tensor([[list(source_cell)]]),
+            receiver_locations_y=locations.unsqueeze(0),
+            receiver_locations_x=locations.unsqueeze(0),
+            pml_width=6,
+            pml_freq=FREQ,
+            max_vel=VP * 1.05,
+            accuracy=4,
+            location_interpolation="hicks",
+            backend=backend,
+        )
+        assert out.info.step_ratio == 1
         sr = das.strain_rate_from_velocities(
-            {"y": vy[:, :n_ch], "x": vx[:, :n_ch]},
-            {"y": vy[:, n_ch:], "x": vx[:, n_ch:]},
+            {
+                "y": out.receiver_amplitudes_y[:, :n_ch],
+                "x": out.receiver_amplitudes_x[:, :n_ch],
+            },
+            {
+                "y": out.receiver_amplitudes_y[:, n_ch:],
+                "x": out.receiver_amplitudes_x[:, n_ch:],
+            },
             tangents,
             gauge_length,
         )
-        return (sr**2).sum(), models
+        grads[backend] = torch.autograd.grad((sr**2).sum(), models)
 
-    loss, models = loss_from(requires_grad=True)
-    grads = torch.autograd.grad(loss, models)
-    assert all(g.abs().max() > 0 for g in grads), "a model gradient is zero"
+    from helpers import assert_strict_parity
 
-    # Directional FD: perturb all three models along a random relative
-    # direction (0.1% of each parameter's scale per cell).
-    directions = [torch.randn_like(m) * 1e-3 * m.detach().abs().mean() for m in models]
-    directional = sum((g * d).sum() for g, d in zip(grads, directions))
-    loss_p, _ = loss_from([m.detach() + d for m, d in zip(models, directions)])
-    loss_m, _ = loss_from([m.detach() - d for m, d in zip(models, directions)])
-    fd = (loss_p - loss_m) / 2
-    rel_err = (directional - fd).abs().item() / fd.abs().item()
-    # Measured (CPU, float64): 1.7e-5.
-    assert rel_err < 1e-3, f"directional {directional} vs FD {fd} ({rel_err})"
+    for idx, (gc, ge) in enumerate(zip(grads["compiled"], grads["eager"], strict=True)):
+        assert_strict_parity(
+            gc, ge, rtol=1e-11, require_nonzero=True, label=f"das/grad[{idx}]"
+        )
 
 
 def test_units_grid_spacing_invariance() -> None:
@@ -865,3 +887,43 @@ def test_helical_fiber_response_plane_wave_matches_analytic() -> None:
             f"wrap_angle={wrap_angle}: measured {measured_ratio} "
             f"vs predicted {predicted_ratio}"
         )
+
+
+@pytest.mark.gpu
+def test_das_helpers_cuda_matches_cpu() -> None:
+    """DAS gauge, strain-rate, and helical helpers match CPU on CUDA."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    pts_cpu = torch.tensor(
+        [[10.0, 10.0], [10.0, 12.0], [12.0, 14.0]], dtype=torch.float64
+    )
+    p_c, m_c, t_c = das.fiber_gauge_locations(
+        pts_cpu, gauge_length=6.0, grid_spacing=5.0
+    )
+    p_g, m_g, t_g = das.fiber_gauge_locations(
+        pts_cpu.cuda(), gauge_length=6.0, grid_spacing=5.0
+    )
+    assert torch.allclose(p_g.cpu(), p_c, rtol=1e-13, atol=1e-13)
+    assert torch.allclose(m_g.cpu(), m_c, rtol=1e-13, atol=1e-13)
+    assert torch.allclose(t_g.cpu(), t_c, rtol=1e-13, atol=1e-13)
+
+    torch.manual_seed(77)
+    vp = {
+        "y": torch.randn(2, 3, 12, dtype=torch.float64),
+        "x": torch.randn(2, 3, 12, dtype=torch.float64),
+    }
+    vm = {
+        "y": torch.randn(2, 3, 12, dtype=torch.float64),
+        "x": torch.randn(2, 3, 12, dtype=torch.float64),
+    }
+    sr_c = das.strain_rate_from_velocities(vp, vm, t_c, gauge_length=6.0)
+    sr_g = das.strain_rate_from_velocities(
+        {k: v.cuda() for k, v in vp.items()},
+        {k: v.cuda() for k, v in vm.items()},
+        t_g,
+        gauge_length=6.0,
+    )
+    assert torch.allclose(sr_g.cpu(), sr_c, rtol=1e-13, atol=1e-13)
+    h_c = das.helical_fiber_response(sr_c, [sr_c * 0.5], wrap_angle=0.5)
+    h_g = das.helical_fiber_response(sr_g, [sr_g * 0.5], wrap_angle=0.5)
+    assert torch.allclose(h_g.cpu(), h_c, rtol=1e-13, atol=1e-13)

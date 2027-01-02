@@ -23,6 +23,7 @@ These tests cover the validation gates:
 """
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -60,7 +61,7 @@ def test_p0_bit_identical(backend):
     dtype = torch.float64
     lamb0, mu0, buoyancy0 = _homogeneous(ny, nx, 2000.0, 1200.0, 2200.0, dtype)
     nt = 40
-    src = (ricker(15.0, nt, 0.001, 1.0 / 15.0).to(dtype) * 1e6).reshape(1, 1, nt)
+    src = (ricker(15.0, nt, 0.001, 0.015).to(dtype) * 1e6).reshape(1, 1, nt)
     sl = torch.tensor([[[13, 16]]])
     rl = torch.tensor([[[8, 8]]])
 
@@ -91,7 +92,7 @@ def test_p0_bit_identical(backend):
     r_p0, w_p0, g_p0 = run({"mpml_fraction": 0.0})
     assert torch.equal(r_def, r_p0)
     assert torch.equal(w_def, w_p0)
-    for a, b in zip(g_def, g_p0):
+    for a, b in zip(g_def, g_p0, strict=True):
         assert torch.equal(a, b)
 
 
@@ -101,7 +102,7 @@ def test_p0_matches_default_call():
     dtype = torch.float64
     lamb, mu, buoyancy = _homogeneous(ny, nx, 2000.0, 1100.0, 2200.0, dtype)
     nt = 35
-    src = (ricker(15.0, nt, 0.001, 1.0 / 15.0).to(dtype) * 1e6).reshape(1, 1, nt)
+    src = (ricker(15.0, nt, 0.001, 0.015).to(dtype) * 1e6).reshape(1, 1, nt)
     sl = torch.tensor([[[12, 14]]])
     rl = torch.tensor([[[6, 6]]])
     common = {
@@ -129,26 +130,28 @@ def test_c_eager_parity_mpml():
     dtype = torch.float64
     lamb, mu, buoyancy = _homogeneous(ny, nx, 2000.0, 300.0, 2200.0, dtype)
     nt = 60
-    src = (ricker(15.0, nt, 0.001, 1.0 / 15.0).to(dtype) * 1e6).reshape(1, 1, nt)
+    src = (ricker(15.0, nt, 0.0008, 0.020).to(dtype) * 1e6).reshape(1, 1, nt)
     sl = torch.tensor([[[15, 17]]])
     rl = torch.tensor([[[10, 10]], [[20, 24]]]).reshape(1, 2, 2)
 
     def run(backend):
-        out = elastic(
-            lamb,
-            mu,
-            buoyancy,
-            5.0,
-            0.0008,
-            source_amplitudes_y=src,
-            source_locations_y=sl,
-            receiver_locations_y=rl,
-            pml_width=10,
-            pml_freq=15.0,
-            nt=nt,
-            mpml_fraction=0.2,
-            backend=backend,
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            out = elastic(
+                lamb,
+                mu,
+                buoyancy,
+                5.0,
+                0.0008,
+                source_amplitudes_y=src,
+                source_locations_y=sl,
+                receiver_locations_y=rl,
+                pml_width=10,
+                pml_freq=15.0,
+                nt=nt,
+                mpml_fraction=0.2,
+                backend=backend,
+            )
         return out.receiver_amplitudes_y, out.vy_0, out.vx_0
 
     rc, vyc, vxc = run("compiled")
@@ -215,7 +218,7 @@ def test_absorption_cost_modest():
     dtype = torch.float64
     lamb, mu, buoyancy = _homogeneous(ny, nx, 2000.0, 1200.0, 2200.0, dtype)
     seg, nseg = 50, 40  # 2000 steps
-    src = (ricker(15.0, seg, 0.0008, 1.0 / 15.0).to(dtype) * 1e6).reshape(1, 1, seg)
+    src = (ricker(15.0, seg, 0.0008, 0.020).to(dtype) * 1e6).reshape(1, 1, seg)
     zero = torch.zeros_like(src)
     # Source near a corner to stress grazing incidence (the M-PML cost).
     sl = torch.tensor([[[npml + 8, npml + 8]]])
@@ -262,6 +265,8 @@ def test_absorption_cost_modest():
 
 
 @pytest.mark.slow
+@pytest.mark.filterwarnings("ignore:At least six grid cells per wavelength:UserWarning")
+@pytest.mark.filterwarnings("ignore::deepwave.ZeroWidthFaceWarning")
 def test_instability_repro():
     """Reproduce the C-PML blow-up: unstable at p=0, stable at p=0.15.
 
@@ -334,19 +339,34 @@ def test_instability_repro():
 # ---------------------------------------------------------------------------
 
 
-def _tiny_problem(dtype=torch.float64):
+def _tiny_problem(dtype=torch.float64, device: str = "cpu"):
+    # nt=24 at dt=0.0006 (0.0144 s) with peak_time=0.004 ensures the main
+    # Ricker pulse propagates from (6, 7) through the M-PML border and back
+    # to (4, 4), avoiding truncated-wavelet vacuous gradients (do not shrink nt).
     ny, nx = 12, 14
     lamb, mu, buoyancy = _homogeneous(ny, nx, 1600.0, 900.0, 2000.0, dtype)
-    nt = 8
-    src = (ricker(20.0, nt, 0.0006, 1.0 / 20.0).to(dtype) * 1e3).reshape(1, 1, nt)
-    sl = torch.tensor([[[6, 7]]])
-    rl = torch.tensor([[[4, 4]]])
+    lamb, mu, buoyancy = lamb.to(device), mu.to(device), buoyancy.to(device)
+    nt = 24
+    src = (ricker(20.0, nt, 0.0006, 0.004).to(dtype) * 1e3).reshape(1, 1, nt).to(device)
+    sl = torch.tensor([[[6, 7]]], device=device)
+    rl = torch.tensor([[[4, 4]]], device=device)
     return lamb, mu, buoyancy, src, sl, rl, nt
 
 
-def test_backend_parity_mpml_c_vs_eager():
-    """The C and eager backends give matching gradients at p=0.15."""
-    lamb, mu, buoyancy, src, sl, rl, nt = _tiny_problem()
+@pytest.mark.parametrize(
+    "device",
+    ["cpu"]
+    + (
+        [pytest.param("cuda", marks=pytest.mark.gpu)]
+        if torch.cuda.is_available()
+        else []
+    ),
+)
+def test_backend_parity_mpml_c_vs_eager(device: str):
+    """The compiled and eager backends give matching non-zero gradients at p=0.15."""
+    from helpers import assert_strict_parity
+
+    lamb, mu, buoyancy, src, sl, rl, nt = _tiny_problem(device=device)
 
     def grads(backend):
         lamb_ = lamb.clone().requires_grad_(True)
@@ -372,8 +392,10 @@ def test_backend_parity_mpml_c_vs_eager():
 
     gc = grads("compiled")
     ge = grads("eager")
-    for a, b in zip(gc, ge):
-        assert torch.allclose(a, b, atol=1e-10, rtol=1e-5)
+    for idx, (a, b) in enumerate(zip(gc, ge, strict=True)):
+        assert_strict_parity(
+            a, b, rtol=1e-10, require_nonzero=True, label=f"mpml/{device}/g[{idx}]"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +431,7 @@ def test_mpml_requires_2d():
     mu = torch.full((nx,), 1e9, dtype=dtype)
     buoyancy = torch.full((nx,), 1 / 2000, dtype=dtype)
     nt = 8
-    src = (ricker(20.0, nt, 0.0006, 1 / 20.0).to(dtype)).reshape(1, 1, nt)
+    src = (ricker(20.0, nt, 0.0006, 0.002).to(dtype)).reshape(1, 1, nt)
     sl = torch.tensor([[[10]]])
     with pytest.raises(ValueError, match="requires at least two spatial"):
         elastic(
@@ -427,18 +449,70 @@ def test_mpml_requires_2d():
         )
 
 
-def test_mpml_symbols_present():
-    """The M-PML backend symbols exist for 2D and 3D (all accuracies/dtypes)."""
-    from deepwave import _backend_utils as backend_utils
+def test_mpml_compiled_elastic_born_matches_eager():
+    """Compiled M-PML on elastic_born matches eager forward and gradients."""
+    from deepwave import elastic_born
 
-    for ndim in (2, 3):
-        for acc in (2, 4, 6, 8):
-            for dtype in ("float", "double"):
-                for direction in ("forward", "backward"):
-                    name = f"elastic_iso_{ndim}d_{acc}_{dtype}_{direction}_mpml_cpu"
-                    assert getattr(backend_utils.dll, name, None) is not None, name
-    # And are absent for 1D (M-PML has no meaning there).
-    assert (
-        getattr(backend_utils.dll, "elastic_iso_1d_4_double_forward_mpml_cpu", None)
-        is None
+    shape = (14, 14)
+    dx, dt, nt = 5.0, 0.0005, 5
+    torch.manual_seed(11)
+    lamb = torch.full(shape, 4.0e9, dtype=torch.float64) + 1e8 * torch.randn(
+        shape, dtype=torch.float64
     )
+    mu = torch.full(shape, 2.0e9, dtype=torch.float64) + 5e7 * torch.randn(
+        shape, dtype=torch.float64
+    )
+    buoy = torch.full(shape, 1.0 / 2000.0, dtype=torch.float64)
+    dlamb = 1e7 * torch.randn(shape, dtype=torch.float64)
+    dmu = 1e7 * torch.randn(shape, dtype=torch.float64)
+    dbuoy = 1e-6 * torch.randn(shape, dtype=torch.float64)
+    amp = torch.randn(1, 1, nt, dtype=torch.float64)
+    src = torch.tensor([[[7, 7]]])
+    rec = torch.tensor([[[5, 6], [8, 9]]])
+
+    res = {}
+    for backend in ("compiled", "eager"):
+        ins = [
+            t.clone().requires_grad_(True)
+            for t in (lamb, mu, buoy, dlamb, dmu, dbuoy, amp)
+        ]
+        out = elastic_born(
+            ins[0],
+            ins[1],
+            ins[2],
+            dx,
+            dt,
+            dlamb=ins[3],
+            dmu=ins[4],
+            dbuoyancy=ins[5],
+            source_amplitudes_y=ins[6],
+            source_locations_y=src,
+            sc_receiver_locations_y=rec,
+            bg_receiver_locations_y=rec,
+            pml_width=4,
+            pml_freq=25.0,
+            mpml_fraction=0.15,
+            accuracy=4,
+            backend=backend,
+        )
+        loss = (out.sc_receiver_amplitudes_y**2).sum() + (
+            out.bg_receiver_amplitudes_y**2
+        ).sum()
+        grads = torch.autograd.grad(loss, ins)
+        res[backend] = (
+            out.sc_receiver_amplitudes_y.detach(),
+            *(g.detach() for g in grads),
+        )
+
+    from helpers import assert_strict_parity
+
+    for idx, (c_val, e_val) in enumerate(
+        zip(res["compiled"], res["eager"], strict=True)
+    ):
+        assert_strict_parity(
+            c_val,
+            e_val,
+            rtol=1e-11,
+            require_nonzero=True,
+            label=f"elastic_born_mpml[{idx}]",
+        )

@@ -18,10 +18,10 @@ modelling should reproduce::
         v_bg, rho, dx, dt,
         source_amplitudes_volume_rate=source_amplitudes,
         source_locations_volume_rate=source_locations,
-        sc_receiver_locations_p=sc_receiver_locations,
+        receiver_locations_p=receiver_locations,
         pml_freq=freq,
         max_vel=float(v_true.max()),
-    ).sc_receiver_amplitudes_p
+    ).receiver_amplitudes_p
     observed_scattered = observed - background
 
 We then invert for the scattering perturbation ``dv`` with LBFGS, exactly

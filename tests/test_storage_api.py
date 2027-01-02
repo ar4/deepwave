@@ -32,6 +32,7 @@ ALL_PROPAGATORS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 MODES = ("device", "cpu", "disk", "none")
@@ -153,7 +154,7 @@ def test_storage_compression_with_mode_none_warns() -> None:
 
 def _storage_warn_reset() -> None:
     """Clear the once-per-process warning registry these tests share."""
-    from deepwave import _common
+    from deepwave._engine import validation as _common
 
     _common._warned_once_causes.discard("storage_path_ignored")
     _common._warned_once_causes.discard("storage_compression_ignored")
@@ -427,6 +428,7 @@ def test_source_and_initial_wavefield_gradients_unaffected_by_compression() -> N
             grid_spacing,  # type: ignore[arg-type]
             dt,  # type: ignore[arg-type]
             wavefield_0=wavefield_0,
+            origin=[0, 0],
             storage_compression=compress,
             **kwargs,  # type: ignore[arg-type]
         )
@@ -536,7 +538,7 @@ def test_module_default_carries_no_policy() -> None:
 
 @pytest.mark.parametrize("name", ALL_PROPAGATORS)
 def test_every_module_forward_accepts_all_storage_arguments(name: str) -> None:
-    """All nine, not just the one the behavioural tests use."""
+    """All ten propagators, not just the one the behavioural tests use."""
     import inspect
 
     class_name = "".join(part.title() for part in name.split("_"))

@@ -7,10 +7,16 @@ another directory.
 The selected interpreter must import the candidate from a clean installation
 with its native library beside the Python package; editable/source-tree
 imports are rejected. Supply the exact installed wheel with ``--wheel``;
-the runner checks its Python and native bytes. Test dependencies must also be
-installed.
-Use ``--stage all`` for coverage accounting and every local stage. A CPU-only
-run reports the CUDA stage as failed; it never calls a CUDA skip a pass.
+the runner checks its Python and native bytes. Test, lint, and docs
+dependencies must also be installed.
+Use ``--stage all`` for the complete local release gate: static analysis
+(``ruff``, ``mypy``, ``codespell``, British dialect, SymPy physics headers,
+``clang-format``, version consistency, zero fatbin compression), strict
+``clang-tidy``, wheel hygiene and smoke checks, strict Sphinx docs and
+jupytext notebook sync, CPU smoke examples, full pytest stages under
+``-W error`` and ASCII locale (``LC_ALL=C PYTHONUTF8=0``) with the 92%
+statement coverage gate, GCC ASan+UBSan native checks, and CUDA GPU tests.
+A CPU-only run reports the CUDA stage as failed; it never calls a skip a pass.
 
 To include comparisons with the released 0.0.27 package, install it in a
 separate environment and set ``DEEPWAVE_V0027_PYTHON`` to that environment's
@@ -24,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +42,36 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "scripts._release_pytest_plugin"
+ASCII_LOCALE_ENV: dict[str, str] = {
+    "LC_ALL": "C",
+    "PYTHONUTF8": "0",
+    "PYTHONCOERCECLOCALE": "0",
+}
+WHEEL_SIZE_BUDGET_BYTES = 25 * 1024 * 1024  # 25 MiB (matches publish.yml)
+RUFF_DIRS: tuple[str, ...] = (
+    "src/deepwave/",
+    "tests/",
+    "docs/",
+    "scripts/",
+    "benchmarks/",
+)
+CODESPELL_PATHS: tuple[str, ...] = (
+    "src/",
+    "docs/",
+    "tests/",
+    "scripts/",
+    "benchmarks/",
+    "README.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+)
+PAIRED_NOTEBOOK_SCRIPTS: tuple[str, ...] = (
+    "docs/example_generated_model.py",
+    "docs/example_elastic.py",
+    "docs/example_photoacoustic.py",
+    "docs/example_fwi_recipes.py",
+)
 SOURCE_PATHS = (
     "src",
     "tests",
@@ -45,16 +82,19 @@ SOURCE_PATHS = (
     "CMakeLists.txt",
     "pyproject.toml",
     "README.md",
+    "AGENTS.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "LICENSE",
     "CITATION.cff",
-    "SECURITY.md",
     "ruff.toml",
     ".clang-format",
     ".clang-tidy",
 )
 PHYSICS_FILES = (
+    "tests/test_physics_analytical.py",
+    "tests/test_physics_conservation_and_convergence.py",
+    "tests/test_extreme_stability.py",
     "tests/test_convergence.py",
     "tests/test_adjoint_dot_product.py",
     "tests/test_gradient_exactness.py",
@@ -72,36 +112,182 @@ PHYSICS_FILES = (
     "tests/test_heterogeneous_cfl.py",
 )
 STAGES: dict[str, tuple[str, ...]] = {
-    "fast": ("tests", "-m", "not slow and not gpu", "-k", "not compile"),
+    "fast": (
+        "tests",
+        "-m",
+        "not slow and not gpu",
+        "-k",
+        "not torch_compile and not test_compile and not python_backend",
+    ),
     "physics": (*PHYSICS_FILES, "-m", "not slow and not gpu"),
-    "heavy": ("tests", "-m", "slow and not manual_gradcheck_anchor"),
+    "heavy": ("tests", "-m", "slow and not gpu"),
     "compile": (
         "tests",
         "-k",
-        "compile",
+        "torch_compile or test_compile or python_backend",
         "-m",
-        "not gpu and not manual_gradcheck_anchor",
+        "not gpu",
     ),
-    "anchors": ("tests", "-m", "manual_gradcheck_anchor"),
+    "anchors": (
+        "tests/test_adjoint_symbolic.py",
+        "tests/test_combinatorial_oracle.py",
+        "tests/test_stress_edge_cases.py",
+        "-m",
+        "not gpu and not slow",
+    ),
     "gpu": ("tests", "-m", "gpu"),
 }
+NON_PYTEST_STAGES: tuple[str, ...] = (
+    "static",
+    "tidy",
+    "wheel",
+    "docs",
+    "examples",
+    "sanitize",
+)
+ALL_STAGE_ORDER: tuple[str, ...] = (
+    "static",
+    "tidy",
+    "wheel",
+    "docs",
+    "examples",
+    "fast",
+    "physics",
+    "heavy",
+    "compile",
+    "anchors",
+    "sanitize",
+    "gpu",
+)
 
 
 def _run(
     command: list[str],
     *,
     env: dict[str, str] | None = None,
+    cwd: Path = ROOT,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - explicit argv, never a shell
         command,
-        cwd=ROOT,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         timeout=timeout,
     )
+
+
+def _find_executable(*names: str, python: str | None = None) -> str | None:
+    """Locate the first available executable in ``python``'s bin dir or PATH."""
+    search_dirs: list[Path] = []
+    if python is not None:
+        search_dirs.append(Path(python).absolute().parent)
+    for name in names:
+        for directory in search_dirs:
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    return None
+
+
+def _run_logged(
+    command: list[str],
+    out: Path,
+    label: str,
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path = ROOT,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Run ``command`` and record combined stdout/stderr into ``out/<label>.log``."""
+    out = out.resolve()
+    log_path = out / f"{label}.log"
+    start = time.monotonic()
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.run(  # noqa: S603 - explicit argv, never a shell
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=timeout,
+        )
+    duration = time.monotonic() - start
+    return {
+        "command": command,
+        "exit_code": proc.returncode,
+        "duration_seconds": round(duration, 3),
+        "valid": proc.returncode == 0,
+        "log": str(log_path),
+    }
+
+
+def _check_no_fatbin_compression(root: Path = ROOT) -> tuple[bool, str]:
+    """Reject forbidden NVCC fatbin compression flags in CMakeLists.txt and src/."""
+    targets = [root / "CMakeLists.txt", *(root / "src").rglob("*")]
+    for path in targets:
+        if not path.is_file() or path.suffix in {".so", ".dwfb", ".pyc", ".o"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.name == "CMakeLists.txt":
+            text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+        else:
+            text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+            text = re.sub(r"//.*", "", text)
+        if "compress-all" in text or "compress-mode" in text:
+            return (
+                False,
+                f"NVCC fatbin compression flag found in {path} "
+                "(forbidden: breaks older CUDA drivers).",
+            )
+    return True, "no NVCC fatbin compression flags found"
+
+
+def _check_version_consistency(
+    installed_version: str, root: Path = ROOT
+) -> tuple[bool, str]:
+    """Verify ``src/deepwave/_version.py``, ``CITATION.cff``, and installed version."""
+    ver_text = (root / "src" / "deepwave" / "_version.py").read_text(encoding="utf-8")
+    m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_text)
+    if not m:
+        return False, "could not parse __version__ from src/deepwave/_version.py"
+    src_version = m.group(1)
+    cff_text = (root / "CITATION.cff").read_text(encoding="utf-8")
+    cm = re.search(r"^version:\s*(\S+)", cff_text, re.MULTILINE)
+    cff_version = cm.group(1) if cm else None
+    if cff_version != src_version:
+        return False, f"CITATION.cff version {cff_version!r} != {src_version!r}"
+    if installed_version != src_version:
+        return (
+            False,
+            f"installed deepwave version {installed_version!r} != {src_version!r}",
+        )
+    return (
+        True,
+        f"version consistent across _version.py, CITATION.cff, wheel ({src_version})",
+    )
+
+
+def _check_wheel_size(
+    wheel: Path, budget_bytes: int = WHEEL_SIZE_BUDGET_BYTES
+) -> tuple[bool, str]:
+    """Verify wheel fits under the 25 MiB release size budget."""
+    size = wheel.stat().st_size
+    if size <= 0 or size > budget_bytes:
+        return (
+            False,
+            f"wheel {wheel.name} ({size} bytes) outside (0, {budget_bytes}] budget",
+        )
+    return True, f"{wheel.name}: {size} bytes (budget {budget_bytes})"
 
 
 def _source_identity() -> dict[str, str]:
@@ -137,14 +323,23 @@ def _source_identity() -> dict[str, str]:
 def _interpreter_info(python: str) -> dict[str, Any]:
     code = """import hashlib, importlib.util, json, pathlib, platform, sys
 import torch, deepwave
-path = str(pathlib.Path(deepwave._backend_utils.dll._name).resolve())
-modules = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-           for p in pathlib.Path(deepwave.__file__).parent.glob('*.py')}
+from deepwave._engine import native as _dw_native
+path = str(pathlib.Path(_dw_native.dll._name).resolve())
+fatbin = pathlib.Path(path).parent / 'deepwave_cuda.dwfb'
+pkg_root = pathlib.Path(deepwave.__file__).parent
+modules = {
+    p.relative_to(pkg_root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+    for p in pkg_root.rglob('*.py')
+    if 'native' not in p.relative_to(pkg_root).parts
+}
 print(json.dumps(dict(python=sys.executable, python_version=sys.version,
  torch=torch.__version__, deepwave=deepwave.__version__, python_modules=modules,
  package=deepwave.__file__, library=path,
  library_sha256=(hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
                  if path else None),
+ fatbin=(str(fatbin.resolve()) if fatbin.is_file() else None),
+ fatbin_sha256=(hashlib.sha256(fatbin.read_bytes()).hexdigest()
+                if fatbin.is_file() else None),
  platform=platform.platform(), cuda_available=torch.cuda.is_available(),
  cuda_devices=[dict(index=i, name=torch.cuda.get_device_name(i),
  memory=torch.cuda.get_device_properties(i).total_memory)
@@ -158,9 +353,13 @@ print(json.dumps(dict(python=sys.executable, python_version=sys.version,
     if not info.get("library_sha256"):
         raise RuntimeError("selected interpreter did not resolve a native library")
     _validate_installed_paths(info)
+    pkg_src = ROOT / "src" / "deepwave"
     expected_modules = {
-        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (ROOT / "src" / "deepwave").glob("*.py")
+        path.relative_to(pkg_src).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for path in pkg_src.rglob("*.py")
+        if "native" not in path.relative_to(pkg_src).parts
     }
     if info.get("python_modules") != expected_modules:
         raise RuntimeError(
@@ -203,13 +402,15 @@ def _wheel_identity(wheel: Path, info: dict[str, Any]) -> dict[str, str]:
             members = {
                 name
                 for name in archive.namelist()
-                if Path(name).parent == Path("deepwave")
+                if name.startswith("deepwave/") and not name.endswith("/")
             }
             expected = {
                 f"deepwave/{name}": digest
                 for name, digest in info["python_modules"].items()
             }
             expected[f"deepwave/{Path(info['library']).name}"] = info["library_sha256"]
+            if info.get("fatbin_sha256"):
+                expected["deepwave/deepwave_cuda.dwfb"] = info["fatbin_sha256"]
             packaged_python = {name for name in members if name.endswith(".py")}
             if packaged_python != {name for name in expected if name.endswith(".py")}:
                 raise RuntimeError(
@@ -274,6 +475,31 @@ print(json.dumps(dict(python=sys.executable, python_version=sys.version,
     return info
 
 
+def _base_child_env(
+    out: Path,
+    *,
+    ascii_locale: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    out = out.resolve()
+    env = os.environ.copy()
+    if ascii_locale:
+        env.update(ASCII_LOCALE_ENV)
+    env.update(extra_env or {})
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("TMPDIR", str(out))
+    (out / "cache" / "torch" / "kernels").mkdir(parents=True, exist_ok=True)
+    env.setdefault("XDG_CACHE_HOME", str(out / "cache"))
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(out / "inductor"))
+    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")
+    env.setdefault("PIP_CACHE_DIR", str(out / "pip"))
+    env.setdefault("CCACHE_DIR", str(out / "ccache"))
+    env.setdefault("MYPY_CACHE_DIR", str(out / "mypy"))
+    env.setdefault("RUFF_CACHE_DIR", str(out / "ruff"))
+    env.setdefault("COVERAGE_FILE", str(out / ".coverage"))
+    return env
+
+
 def _pytest(
     python: str,
     args: tuple[str, ...],
@@ -283,6 +509,9 @@ def _pytest(
     collect_only: bool = False,
     extra_env: dict[str, str] | None = None,
     workers: int = 0,
+    strict_warnings: bool = True,
+    ascii_locale: bool = True,
+    cov_append: bool = False,
 ) -> dict[str, Any]:
     # Children always run from ROOT, even when the caller supplied --out
     # relative to another working directory. Both processes must use the
@@ -294,24 +523,18 @@ def _pytest(
     # starts a pytest session (for example --help in PYTEST_ADDOPTS) into a
     # pass by reading the previous invocation's report.
     result_path.unlink(missing_ok=True)
-    env = os.environ.copy()
-    env.update(extra_env or {})
+    env = _base_child_env(out, ascii_locale=ascii_locale, extra_env=extra_env)
     env["DEEPWAVE_RELEASE_RESULT"] = str(result_path)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env.setdefault("TMPDIR", str(out))
-    env.setdefault("XDG_CACHE_HOME", str(out / "cache"))
-    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(out / "inductor"))
-    env.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")
     if workers > 1:
         env["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
-    env.setdefault("PIP_CACHE_DIR", str(out / "pip"))
-    env.setdefault("CCACHE_DIR", str(out / "ccache"))
-    env.setdefault("MYPY_CACHE_DIR", str(out / "mypy"))
-    env.setdefault("RUFF_CACHE_DIR", str(out / "ruff"))
-    env.setdefault("COVERAGE_FILE", str(out / ".coverage"))
-    command = [python, "-m", "pytest", "-q", "-rs", "-p", PLUGIN, *args]
+    command = [python, "-m", "pytest", "-q", "-rs", "-p", PLUGIN]
+    if strict_warnings and not collect_only:
+        command.extend(("-W", "error"))
+    if cov_append and not collect_only:
+        command.extend(("--cov=deepwave", "--cov-branch", "--cov-append"))
+    command.extend(args)
     if workers > 1 and not collect_only:
-        command.extend(("-n", str(workers)))
+        command.extend(("-n", str(workers), "--dist=loadgroup"))
     if collect_only:
         command.append("--collect-only")
     start = time.monotonic()
@@ -323,6 +546,7 @@ def _pytest(
             stdout=log,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
             check=False,
         )
     duration = time.monotonic() - start
@@ -370,20 +594,463 @@ def _pytest(
         "collection_errors": data.get("collection_errors"),
         "valid": bool(valid),
         "log": str(log_path),
-        "environment_overrides": extra_env or {},
+        "environment_overrides": {
+            **(ASCII_LOCALE_ENV if ascii_locale else {}),
+            **(extra_env or {}),
+        },
         "selected_ids": selected if isinstance(selected, list) else [],
     }
 
 
+def _stage_static(
+    python: str, interpreter: dict[str, Any], out: Path
+) -> dict[str, Any]:
+    """Run all CI lint, type, spelling, dialect, SymPy, format, and metadata gates."""
+    env = _base_child_env(out, ascii_locale=True)
+    checks: dict[str, dict[str, Any]] = {}
+
+    ruff = _find_executable("ruff", python=python)
+    if ruff is None:
+        checks["ruff_format"] = {"valid": False, "reason": "ruff executable not found"}
+        checks["ruff_check"] = {"valid": False, "reason": "ruff executable not found"}
+    else:
+        checks["ruff_format"] = _run_logged(
+            [ruff, "format", "--check", *RUFF_DIRS],
+            out,
+            "static_ruff_format",
+            env=env,
+        )
+        checks["ruff_check"] = _run_logged(
+            [ruff, "check", *RUFF_DIRS],
+            out,
+            "static_ruff_check",
+            env=env,
+        )
+
+    checks["mypy"] = _run_logged(
+        [python, "-m", "mypy", "src/"],
+        out,
+        "static_mypy",
+        env=env,
+    )
+
+    codespell = _find_executable("codespell", python=python)
+    if codespell is None:
+        checks["codespell"] = {
+            "valid": False,
+            "reason": "codespell executable not found",
+        }
+    else:
+        checks["codespell"] = _run_logged(
+            [codespell, *CODESPELL_PATHS],
+            out,
+            "static_codespell",
+            env=env,
+        )
+
+    checks["dialect"] = _run_logged(
+        [python, str(ROOT / "scripts" / "check_dialect.py")],
+        out,
+        "static_dialect",
+        env=env,
+    )
+    checks["physics_headers"] = _run_logged(
+        [python, str(ROOT / "scripts" / "generate_physics.py"), "--check"],
+        out,
+        "static_physics_headers",
+        env=env,
+    )
+
+    clang_fmt = _find_executable(
+        "clang-format", "clang-format-22", "clang-format-21", python=python
+    )
+    native_files = sorted(
+        str(p)
+        for p in (ROOT / "src" / "deepwave" / "native").rglob("*")
+        if p.is_file() and p.suffix in {".c", ".cu", ".cpp", ".h"}
+    )
+    if clang_fmt is None:
+        checks["clang_format"] = {
+            "valid": False,
+            "reason": "clang-format executable not found",
+        }
+    else:
+        checks["clang_format"] = _run_logged(
+            [clang_fmt, "--dry-run", "--Werror", *native_files],
+            out,
+            "static_clang_format",
+            env=env,
+        )
+
+    no_comp_ok, no_comp_msg = _check_no_fatbin_compression(ROOT)
+    checks["no_fatbin_compression"] = {"valid": no_comp_ok, "detail": no_comp_msg}
+
+    ver_ok, ver_msg = _check_version_consistency(interpreter["deepwave"], ROOT)
+    checks["version_consistency"] = {"valid": ver_ok, "detail": ver_msg}
+
+    return {
+        "valid": all(item["valid"] for item in checks.values()),
+        "checks": checks,
+    }
+
+
+def _stage_tidy(python: str, out: Path) -> dict[str, Any]:
+    """Configure a temp CPU build tree and run strict clang-tidy on all C/C++/CUDA."""
+    env = _base_child_env(out, ascii_locale=True)
+    cmake = _find_executable("cmake", python=python)
+    ninja = _find_executable("ninja", python=python)
+    clang_tidy = _find_executable(
+        "clang-tidy", "clang-tidy-22", "clang-tidy-21", "clang-tidy-20", python=python
+    )
+    missing = [
+        name
+        for name, found in (
+            ("cmake", cmake),
+            ("ninja", ninja),
+            ("clang-tidy", clang_tidy),
+        )
+        if found is None
+    ]
+    if missing:
+        return {
+            "valid": False,
+            "reason": f"missing required tool(s) for tidy stage: {', '.join(missing)}",
+        }
+    if cmake is None or clang_tidy is None:
+        return {"valid": False, "reason": "missing cmake or clang-tidy"}
+    build_dir = out / "build-tidy"
+    configure = _run_logged(
+        [
+            cmake,
+            "-S",
+            str(ROOT),
+            "-B",
+            str(build_dir),
+            "-G",
+            "Ninja",
+            "-DDW_SKIP_CUDA=ON",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ],
+        out,
+        "tidy_configure",
+        env=env,
+    )
+    if not configure["valid"]:
+        return {"valid": False, "configure": configure}
+    jobs = str(min(4, os.cpu_count() or 2))
+    tidy = _run_logged(
+        [
+            python,
+            str(ROOT / "scripts" / "run_clang_tidy.py"),
+            "--build-dir",
+            str(build_dir),
+            "--clang-tidy",
+            clang_tidy,
+            "-j",
+            jobs,
+        ],
+        out,
+        "tidy_run",
+        env=env,
+    )
+    return {
+        "valid": bool(configure["valid"] and tidy["valid"]),
+        "configure": configure,
+        "tidy": tidy,
+    }
+
+
+def _stage_wheel(
+    python: str, wheel: Path, interpreter: dict[str, Any], out: Path
+) -> dict[str, Any]:
+    """Validate wheel size, twine metadata, and installed-wheel ABI/propagator smoke."""
+    env = _base_child_env(out, ascii_locale=True)
+    checks: dict[str, dict[str, Any]] = {}
+
+    size_ok, size_msg = _check_wheel_size(wheel)
+    checks["wheel_size"] = {"valid": size_ok, "detail": size_msg}
+
+    twine = _find_executable("twine", python=python)
+    if twine is None:
+        checks["twine_check"] = {
+            "valid": False,
+            "reason": "twine executable not found",
+        }
+    else:
+        checks["twine_check"] = _run_logged(
+            [twine, "check", str(wheel.resolve())],
+            out,
+            "wheel_twine_check",
+            env=env,
+        )
+
+    smoke_cwd = out / "wheel_smoke_cwd"
+    smoke_cwd.mkdir(parents=True, exist_ok=True)
+    smoke_cmd = [python, str(ROOT / "scripts" / "platform_wheel_smoke.py")]
+    if interpreter.get("fatbin_sha256") or interpreter.get("cuda_available"):
+        smoke_cmd.append("--require-cuda")
+    checks["platform_wheel_smoke"] = _run_logged(
+        smoke_cmd,
+        out,
+        "wheel_smoke",
+        env=env,
+        cwd=smoke_cwd,
+    )
+
+    return {
+        "valid": all(item["valid"] for item in checks.values()),
+        "checks": checks,
+    }
+
+
+def _stage_docs(python: str, out: Path) -> dict[str, Any]:
+    """Run docs tests, strict Sphinx (-W) HTML build, and jupytext sync checks."""
+    env = _base_child_env(out, ascii_locale=True)
+    checks: dict[str, dict[str, Any]] = {}
+
+    docs_tests = _pytest(
+        python,
+        ("tests/test_docs_build_setup.py", "tests/test_geoazur.py"),
+        out,
+        "docs_tests",
+    )
+    checks["docs_tests"] = {
+        key: value for key, value in docs_tests.items() if key != "selected_ids"
+    }
+
+    html_dir = out / "docs_html"
+    checks["sphinx_build"] = _run_logged(
+        [
+            python,
+            "-m",
+            "sphinx",
+            "-b",
+            "html",
+            "-W",
+            "--keep-going",
+            str(ROOT / "docs"),
+            str(html_dir),
+        ],
+        out,
+        "docs_sphinx",
+        env=env,
+    )
+
+    jupytext = _find_executable("jupytext", python=python)
+    if jupytext is None:
+        checks["jupytext_sync"] = {
+            "valid": False,
+            "reason": "jupytext executable not found",
+        }
+    else:
+        drifts: list[str] = []
+        jupytext_log = out / "docs_jupytext.log"
+        log_chunks: list[str] = []
+        start = time.monotonic()
+        for py_rel in PAIRED_NOTEBOOK_SCRIPTS:
+            py_path = ROOT / py_rel
+            ipynb_path = py_path.with_suffix(".ipynb")
+            proc = _run([jupytext, "--diff", str(py_path), str(ipynb_path)], env=env)
+            output = (proc.stdout + proc.stderr).strip()
+            if proc.returncode != 0 or output:
+                drifts.append(py_rel)
+                log_chunks.append(f"=== {py_rel} (rc={proc.returncode}) ===\n{output}")
+        jupytext_log.write_text("\n\n".join(log_chunks) + "\n", encoding="utf-8")
+        checks["jupytext_sync"] = {
+            "valid": not drifts,
+            "drifted": drifts,
+            "duration_seconds": round(time.monotonic() - start, 3),
+            "log": str(jupytext_log),
+        }
+
+    return {
+        "valid": all(item["valid"] for item in checks.values()),
+        "checks": checks,
+    }
+
+
+def _stage_examples(python: str, out: Path) -> dict[str, Any]:
+    """Run all CPU smoke examples via ``scripts/run_examples_smoke.py``."""
+    env = _base_child_env(out, ascii_locale=True, extra_env={"MPLBACKEND": "Agg"})
+    return _run_logged(
+        [python, str(ROOT / "scripts" / "run_examples_smoke.py"), "--timeout", "600"],
+        out,
+        "examples_smoke",
+        env=env,
+    )
+
+
+def _stage_sanitize(python: str, out: Path) -> dict[str, Any]:
+    """Build an isolated ASan+UBSan native library and run sanitizer & ABI checks."""
+    if not sys.platform.startswith("linux"):
+        return {
+            "valid": False,
+            "reason": "GCC ASan+UBSan native sanitizer stage requires Linux",
+        }
+    cmake = _find_executable("cmake", python=python)
+    ninja = _find_executable("ninja", python=python)
+    gcc = _find_executable("gcc")
+    missing = [
+        name
+        for name, found in (("cmake", cmake), ("ninja", ninja), ("gcc", gcc))
+        if found is None
+    ]
+    if missing:
+        return {
+            "valid": False,
+            "reason": (
+                f"missing required tool(s) for sanitize stage: {', '.join(missing)}"
+            ),
+        }
+    if cmake is None or gcc is None:
+        return {"valid": False, "reason": "missing cmake or gcc"}
+    asan_lib = _run([gcc, "-print-file-name=libasan.so"]).stdout.strip()
+    stdcxx_lib = _run([gcc, "-print-file-name=libstdc++.so.6"]).stdout.strip()
+    if not asan_lib or not Path(asan_lib).is_file():
+        return {"valid": False, "reason": f"could not locate libasan.so ({asan_lib!r})"}
+
+    build_dir = out / "build-asan"
+    base_env = _base_child_env(out, ascii_locale=True)
+    configure = _run_logged(
+        [
+            cmake,
+            "-S",
+            str(ROOT),
+            "-B",
+            str(build_dir),
+            "-G",
+            "Ninja",
+            "-DDW_SANITIZE=ON",
+            "-DDW_SKIP_CUDA=ON",
+        ],
+        out,
+        "sanitize_configure",
+        env=base_env,
+    )
+    if not configure["valid"]:
+        return {"valid": False, "configure": configure}
+
+    jobs = str(min(4, os.cpu_count() or 2))
+    build = _run_logged(
+        [cmake, "--build", str(build_dir), "-j", jobs],
+        out,
+        "sanitize_build",
+        env=base_env,
+    )
+    if not build["valid"]:
+        return {"valid": False, "configure": configure, "build": build}
+
+    so_path = build_dir / "libdeepwave_C.so"
+    if not so_path.is_file():
+        return {
+            "valid": False,
+            "reason": f"sanitized library not found at {so_path}",
+            "configure": configure,
+            "build": build,
+        }
+
+    preload = (
+        f"{asan_lib} {stdcxx_lib}"
+        if stdcxx_lib and Path(stdcxx_lib).is_file()
+        else asan_lib
+    )
+    san_extra = {
+        "LD_PRELOAD": preload,
+        "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_DYNAMIC": "true",
+        "DEEPWAVE_NATIVE_LIBRARY": str(so_path),
+    }
+    san_env = _base_child_env(out, ascii_locale=True, extra_env=san_extra)
+    matrix = _run_logged(
+        [
+            python,
+            str(ROOT / "scripts" / "native_sanitizer_check.py"),
+            "--out",
+            str(out / "native-sanitizer.json"),
+        ],
+        out,
+        "sanitize_matrix",
+        env=san_env,
+    )
+    abi_tests = _pytest(
+        python,
+        (
+            "tests/test_native_abi.py",
+            "tests/test_storage_bf16.py",
+            "tests/test_pml_slabs.py",
+            "-m",
+            "not slow",
+        ),
+        out,
+        "sanitize_abi_tests",
+        extra_env=san_extra,
+    )
+    abi_summary = {
+        key: value for key, value in abi_tests.items() if key != "selected_ids"
+    }
+    return {
+        "valid": bool(
+            configure["valid"]
+            and build["valid"]
+            and matrix["valid"]
+            and abi_summary["valid"]
+        ),
+        "configure": configure,
+        "build": build,
+        "matrix": matrix,
+        "abi_tests": abi_summary,
+    }
+
+
+def _check_line_coverage_gate(python: str, out: Path) -> dict[str, Any]:
+    """Export accumulated coverage data to JSON and enforce the 92% line gate."""
+    env = _base_child_env(out, ascii_locale=True)
+    cov_json = out / "coverage.json"
+    export = _run_logged(
+        [python, "-m", "coverage", "json", "-o", str(cov_json)],
+        out,
+        "coverage_export",
+        env=env,
+    )
+    if not export["valid"] or not cov_json.is_file():
+        return {"valid": False, "export": export}
+    gate = _run_logged(
+        [python, str(ROOT / "scripts" / "check_line_coverage.py"), str(cov_json)],
+        out,
+        "coverage_gate",
+        env=env,
+    )
+    return {
+        "valid": bool(export["valid"] and gate["valid"]),
+        "export": export,
+        "gate": gate,
+        "report": str(cov_json),
+    }
+
+
 def _self_test(out: Path) -> bool:
-    """A failed pytest child stays failed when a later child succeeds."""
+    """Verify release-check controls fail closed on errors, warnings, and bad wheels."""
     fake = out / "test_fake_release_child.py"
     fake.write_text(
-        "def test_bad():\n    assert False\n\ndef test_good():\n    assert True\n",
+        "import os\n"
+        "import warnings\n\n"
+        "def test_bad():\n    assert False\n\n"
+        "def test_good():\n    assert True\n\n"
+        "def test_warns():\n"
+        "    warnings.warn('unexpected', UserWarning, stacklevel=1)\n\n"
+        "def test_ascii_locale():\n"
+        "    assert os.environ.get('LC_ALL') == 'C'\n"
+        "    assert os.environ.get('PYTHONUTF8') == '0'\n",
         encoding="utf-8",
     )
     bad = _pytest(sys.executable, (str(fake), "-k", "test_bad"), out, "fake_bad")
     good = _pytest(sys.executable, (str(fake), "-k", "test_good"), out, "fake_good")
+    warns = _pytest(sys.executable, (str(fake), "-k", "test_warns"), out, "fake_warns")
+    locale = _pytest(
+        sys.executable, (str(fake), "-k", "test_ascii_locale"), out, "fake_locale"
+    )
     aggregate = bad["valid"] and good["valid"]
     identity_controls = {}
     for label, package, library in (
@@ -421,12 +1088,16 @@ def _self_test(out: Path) -> bool:
     wheel_controls = {}
     wheel = out / "fake.whl"
     fake_info = {
-        "python_modules": {"__init__.py": hashlib.sha256(b"new").hexdigest()},
+        "python_modules": {
+            "__init__.py": hashlib.sha256(b"new").hexdigest(),
+            "_engine/runner.py": hashlib.sha256(b"runner").hexdigest(),
+        },
         "library": str(installed_package / "libdeepwave_C.so"),
         "library_sha256": hashlib.sha256(b"native").hexdigest(),
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("deepwave/__init__.py", b"old")
+        archive.writestr("deepwave/_engine/runner.py", b"runner")
         archive.writestr("deepwave/libdeepwave_C.so", b"native")
     try:
         _wheel_identity(wheel, fake_info)
@@ -446,11 +1117,17 @@ def _self_test(out: Path) -> bool:
     wheel_controls["matching_payload"] = bool(
         _wheel_identity(wheel, fake_info)["sha256"]
     )
+    size_ok, _ = _check_wheel_size(wheel, budget_bytes=1024 * 1024)
+    size_over, _ = _check_wheel_size(wheel, budget_bytes=1)
+    wheel_controls["size_budget"] = size_ok and not size_over
     result = (
         bad["exit_code"] != 0
         and bad["failed"] == 1
         and not bad["valid"]
         and good["valid"]
+        and not warns["valid"]
+        and warns["failed"] == 1
+        and locale["valid"]
         and not aggregate
         and all(identity_controls.values())
         and all(wheel_controls.values())
@@ -493,6 +1170,8 @@ def _self_test(out: Path) -> bool:
             {
                 "bad": bad,
                 "good": good,
+                "warns": warns,
+                "locale": locale,
                 "aggregate": aggregate,
                 "identity_controls": identity_controls,
                 "wheel_controls": wheel_controls,
@@ -509,7 +1188,9 @@ def main() -> int:
     """Collect a complete plan, then run the selected release stages."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=[*STAGES, "all", "plan", "self-test"], default="all"
+        "--stage",
+        choices=[*NON_PYTEST_STAGES, *STAGES, "all", "plan", "self-test"],
+        default="all",
     )
     parser.add_argument(
         "--python", default=sys.executable, help="interpreter with installed Deepwave"
@@ -561,7 +1242,8 @@ def main() -> int:
         f"torch {interpreter['torch']})",
         flush=True,
     )
-    names = list(STAGES) if args.stage in ("all", "plan") else [args.stage]
+    pytest_names = list(STAGES)
+    names = list(ALL_STAGE_ORDER) if args.stage == "all" else [args.stage]
     summary: dict[str, Any] = {
         "source": identity,
         "interpreter": interpreter,
@@ -569,18 +1251,26 @@ def main() -> int:
         "reference_interpreter": reference,
         "stages": {},
         "coverage": None,
+        "line_coverage": None,
+        "external_ci_required": [
+            "GitHub Actions matrix: Python 3.10 + torch==2.4.0",
+            "GitHub Actions matrix: Python 3.13 + torch latest",
+            "GitHub Actions cross-platform wheel smoke: "
+            "ubuntu-22.04, macos-15, windows-2022",
+            "GitHub Actions publish.yml: manylinux/Windows/macOS CUDA wheels",
+        ],
     }
     if args.stage in ("all", "plan"):
         universe = _pytest(
             python,
-            ("tests", "-m", "manual_gradcheck_anchor or not manual_gradcheck_anchor"),
+            ("tests",),
             out,
             "collection_all",
             collect_only=True,
         )
         plans = {
             name: _pytest(python, STAGES[name], out, f"plan_{name}", collect_only=True)
-            for name in names
+            for name in pytest_names
         }
         planned = set().union(*(set(plan["selected_ids"]) for plan in plans.values()))
         missing = sorted(set(universe["selected_ids"]) - planned)
@@ -594,10 +1284,66 @@ def main() -> int:
         }
     if args.stage == "plan":
         summary["valid"] = bool(summary["coverage"]["valid"])
-        (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
+        (out / "summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
+        )
         print(f"plan: {'passed' if summary['valid'] else 'FAILED'}; {out}")
         return 0 if summary["valid"] else 1
+
+    collect_line_cov = args.stage == "all"
+    if collect_line_cov:
+        (out / ".coverage").unlink(missing_ok=True)
+
     for name in names:
+        if name == "static":
+            res = _stage_static(python, interpreter, out)
+            summary["stages"][name] = res
+            failed_checks = [k for k, v in res["checks"].items() if not v["valid"]]
+            print(
+                f"static: {'passed' if res['valid'] else 'FAILED'}"
+                + (f"; failed={failed_checks}" if failed_checks else ""),
+                flush=True,
+            )
+            continue
+        if name == "tidy":
+            res = _stage_tidy(python, out)
+            summary["stages"][name] = res
+            print(f"tidy: {'passed' if res['valid'] else 'FAILED'}", flush=True)
+            continue
+        if name == "wheel":
+            res = _stage_wheel(python, args.wheel, interpreter, out)
+            summary["stages"][name] = res
+            failed_checks = [k for k, v in res["checks"].items() if not v["valid"]]
+            print(
+                f"wheel: {'passed' if res['valid'] else 'FAILED'}"
+                + (f"; failed={failed_checks}" if failed_checks else ""),
+                flush=True,
+            )
+            continue
+        if name == "docs":
+            res = _stage_docs(python, out)
+            summary["stages"][name] = res
+            failed_checks = [k for k, v in res["checks"].items() if not v["valid"]]
+            print(
+                f"docs: {'passed' if res['valid'] else 'FAILED'}"
+                + (f"; failed={failed_checks}" if failed_checks else ""),
+                flush=True,
+            )
+            continue
+        if name == "examples":
+            res = _stage_examples(python, out)
+            summary["stages"][name] = res
+            print(
+                f"examples: {'passed' if res['valid'] else 'FAILED'} "
+                f"({res['duration_seconds']}s)",
+                flush=True,
+            )
+            continue
+        if name == "sanitize":
+            res = _stage_sanitize(python, out)
+            summary["stages"][name] = res
+            print(f"sanitize: {'passed' if res['valid'] else 'FAILED'}", flush=True)
+            continue
         if name == "gpu" and not interpreter["cuda_available"]:
             summary["stages"][name] = {
                 "valid": False,
@@ -651,7 +1397,13 @@ def main() -> int:
             if len(distinct_indices) >= 2:
                 multi_result = _pytest(
                     python,
-                    ("tests/test_native_cuda_device_scope.py", "-m", "gpu"),
+                    (
+                        "tests/test_multi_gpu.py",
+                        "-k",
+                        "test_native_forward_backward_restore_current_device",
+                        "-m",
+                        "gpu",
+                    ),
                     out,
                     "gpu_multi",
                     extra_env={
@@ -671,6 +1423,15 @@ def main() -> int:
                     for key, value in multi_result.items()
                     if key != "selected_ids"
                 }
+                multi_status = "passed" if multi_result["valid"] else "FAILED"
+                print(
+                    f"gpu_multi: {multi_status}; "
+                    f"selected={multi_result['selected']} "
+                    f"passed={multi_result['passed']} "
+                    f"failed={multi_result['failed']} "
+                    f"skipped={multi_result['skipped']}",
+                    flush=True,
+                )
             else:
                 summary["stages"]["gpu_multi"] = {
                     "valid": False,
@@ -690,6 +1451,7 @@ def main() -> int:
             out,
             name,
             workers=args.fast_workers if name == "fast" else 0,
+            cov_append=collect_line_cov and name in ("fast", "compile"),
         )
         summary["stages"][name] = {
             key: value for key, value in result.items() if key != "selected_ids"
@@ -701,12 +1463,33 @@ def main() -> int:
             f"skipped={result['skipped']}",
             flush=True,
         )
-    valid = all(stage["valid"] for stage in summary["stages"].values()) and (
-        summary["coverage"] is None or summary["coverage"]["valid"]
+
+    if collect_line_cov:
+        cov_res = _check_line_coverage_gate(python, out)
+        summary["line_coverage"] = cov_res
+        print(
+            f"line_coverage: {'passed' if cov_res['valid'] else 'FAILED'}",
+            flush=True,
+        )
+
+    valid = (
+        all(stage["valid"] for stage in summary["stages"].values())
+        and (summary["coverage"] is None or summary["coverage"]["valid"])
+        and (summary["line_coverage"] is None or summary["line_coverage"]["valid"])
     )
     summary["valid"] = bool(valid)
-    (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True))
+    (out / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
+    )
     print(f"summary: {out / 'summary.json'}")
+    if valid:
+        print(
+            "note: local release_check passed for this host/interpreter only; "
+            "cross-platform wheels (Windows/macOS) and PyTorch version matrix "
+            "(3.10/2.4.0, 3.13/latest) still require green GitHub Actions CI."
+        )
+    else:
+        print("release_check FAILED; inspect summary and stage logs above.")
     return 0 if valid else 1
 
 

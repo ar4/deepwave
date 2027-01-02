@@ -18,7 +18,6 @@ import dataclasses
 import pickle
 import re
 import warnings
-from typing import Optional
 
 import pytest
 import torch
@@ -37,6 +36,7 @@ PROPS = (
     "acoustic_vti",
     "elastic_vti",
     "viscoacoustic",
+    "viscoelastic",
 )
 
 # The subset of ``PROPS`` that ``v0.0.27`` released (``status="stable"``).
@@ -44,7 +44,7 @@ PROPS = (
 # holds the auxiliary fields in the same slots, which is what keeps a
 # ``v0.0.27`` unpacking working. Neither the individual names as output
 # attributes nor the individual names as ``initial_state`` keys is accepted on
-# any of the nine -- neither spelling ever shipped.
+# any of the ten -- neither spelling ever shipped.
 RELEASED_PROPS = ("scalar", "acoustic", "scalar_born", "elastic")
 
 ALL_PROPS = (
@@ -57,6 +57,7 @@ ALL_PROPS = (
     "elastic",
     "elastic_born",
     "elastic_vti",
+    "viscoelastic",
 )
 
 DTYPE = torch.float64
@@ -75,7 +76,7 @@ def _spec_ndims(name: str) -> tuple[int, ...]:
     that combination. Every other propagator answers for 1, 2 and 3 -- note
     these are spec-level invariants and never start a simulation.
     """
-    return (2, 3) if name == "acoustic_vti" else (1, 2, 3)
+    return (2, 3) if name in ("acoustic_vti", "viscoelastic") else (1, 2, 3)
 
 
 _SPEC_CASES = [(name, ndim) for name in PROPS for ndim in _spec_ndims(name)]
@@ -106,6 +107,7 @@ _SOURCE_ARG = {
     "acoustic_vti": "source_amplitudes_sigma_h",
     "elastic_vti": "source_amplitudes_y",
     "viscoacoustic": "source_amplitudes_pressure_rate",
+    "viscoelastic": "source_amplitudes_y",
 }
 
 _RECEIVER_FIELD = {
@@ -118,6 +120,7 @@ _RECEIVER_FIELD = {
     "acoustic_vti": "receiver_amplitudes_sigma_h",
     "elastic_vti": "receiver_amplitudes_y",
     "viscoacoustic": "receiver_amplitudes_p",
+    "viscoelastic": "receiver_amplitudes_y",
 }
 
 
@@ -256,6 +259,20 @@ def _problem(name: str, ndim: int = 2) -> dict:
             "source_locations_pressure_rate": sources,
             "receiver_locations_p": receivers,
             # The frequency Q is specified at; it has no default.
+            "q_freq": 15.0,
+            **shared,
+        }
+    elif name == "viscoelastic":
+        models = [
+            2.25e9 * ones,
+            1.0e9 * ones,
+            (1 / 2200) * ones,
+            40.0 * ones,
+            30.0 * ones,
+        ]
+        kwargs = {
+            "source_locations_y": sources,
+            "receiver_locations_y": receivers,
             "q_freq": 15.0,
             **shared,
         }
@@ -411,7 +428,7 @@ def test_estimate_memory_wavefield_count_matches_the_spec(
 
 def test_boundary_condition_names_match_the_code_table() -> None:
     """The engine's face-code -> name table agrees with the parser's."""
-    from deepwave._common import _BOUNDARY_NAME_TO_CODE
+    from deepwave._engine.discretise import _BOUNDARY_NAME_TO_CODE
 
     for label, code in _BOUNDARY_NAME_TO_CODE.items():
         assert _engine.BOUNDARY_CONDITION_NAMES[code] == label
@@ -739,6 +756,33 @@ _EXPECTED_OUTPUT_NAMES = {
         "receiver_amplitudes_y",
         "receiver_amplitudes_x",
     ],
+    ("viscoelastic", 2): [
+        "vy_0",
+        "vx_0",
+        "sigmayy_0",
+        "sigmaxy_0",
+        "sigmaxx_0",
+        "auxiliary_state",
+        "receiver_amplitudes_p",
+        "receiver_amplitudes_y",
+        "receiver_amplitudes_x",
+    ],
+    ("viscoelastic", 3): [
+        "vz_0",
+        "vy_0",
+        "vx_0",
+        "sigmazz_0",
+        "sigmayz_0",
+        "sigmaxz_0",
+        "sigmayy_0",
+        "sigmaxy_0",
+        "sigmaxx_0",
+        "auxiliary_state",
+        "receiver_amplitudes_p",
+        "receiver_amplitudes_z",
+        "receiver_amplitudes_y",
+        "receiver_amplitudes_x",
+    ],
 }
 
 
@@ -831,6 +875,7 @@ def test_auxiliary_state_to_is_a_no_op_without_arguments(name: str) -> None:
     assert state.to() is state
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("name", PROPS)
 def test_auxiliary_state_to_device_roundtrip_restarts_bit_exactly(name: str) -> None:
@@ -1022,7 +1067,7 @@ def _assert_chained_restart_is_bit_exact(
     name: str,
     ndim: int,
     device: str = "cpu",
-    backend: Optional[str] = None,
+    backend: str | None = None,
 ) -> None:
     """Two segments equal one call, field by field, for one configuration."""
     problem = _problem(name, ndim)
@@ -1076,6 +1121,7 @@ def test_chained_restart_is_bit_exact(name: str, ndim: int) -> None:
 
 @pytest.mark.parametrize("name", ["scalar", "acoustic", "elastic"])
 @pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_chained_restart_is_bit_exact_on_cuda(name: str, ndim: int) -> None:
     """The same restart, on the GPU: a different backend threads the state."""
@@ -1417,9 +1463,20 @@ def _attenuating(name: str) -> deepwave.PropagatorOutput:
         "pml_width": 3,
         "q_freq": 15.0,
     }
-    assert name == "viscoacoustic"
-    return deepwave.viscoacoustic(
-        1500.0 * ones, 2200.0 * ones, 20.0 * ones, 5.0, 0.001, **kwargs
+    if name == "viscoacoustic":
+        return deepwave.viscoacoustic(
+            1500.0 * ones, 2200.0 * ones, 20.0 * ones, 5.0, 0.001, **kwargs
+        )
+    assert name == "viscoelastic"
+    return deepwave.viscoelastic(
+        2.25e9 * ones,
+        1.0e9 * ones,
+        (1 / 2200) * ones,
+        30.0 * ones,
+        20.0 * ones,
+        5.0,
+        0.001,
+        **kwargs,
     )
 
 
@@ -1427,6 +1484,7 @@ def _attenuating(name: str) -> deepwave.PropagatorOutput:
     "name",
     [
         "viscoacoustic",
+        "viscoelastic",
     ],
 )
 def test_attenuating_outputs_record_their_state_names(name: str) -> None:
@@ -1813,6 +1871,7 @@ def test_a_different_format_version_raises_naming_both(name: str) -> None:
     "name",
     [
         "viscoacoustic",
+        "viscoelastic",
     ],
 )
 @pytest.mark.parametrize("n_mechanisms", [1, 2])
@@ -1854,4 +1913,4 @@ def test_attenuation_memory_is_carried_in_the_auxiliary_state(
 
 def _is_gsls(field: str) -> bool:
     """Whether ``field`` names a GSLS attenuation memory variable."""
-    return field.startswith(("r_mech", "rp_mech", "rs_"))
+    return field.startswith(("r_", "rp_", "rs_"))

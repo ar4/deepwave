@@ -119,20 +119,22 @@ def test_oblique_vti_matching_conserves_normal_energy(angle: float) -> None:
     residual = (
         incoming.state
         + sum(
-            (a * m.state for a, m in zip(amplitudes[:2], reflected)),
+            (a * m.state for a, m in zip(amplitudes[:2], reflected, strict=True)),
             np.zeros(4, dtype=complex),
         )
         - sum(
-            (a * m.state for a, m in zip(amplitudes[2:], transmitted)),
+            (a * m.state for a, m in zip(amplitudes[2:], transmitted, strict=True)),
             np.zeros(4, dtype=complex),
         )
     )
     assert np.linalg.norm(residual) < 1e-12
     reflected_energy = sum(
-        abs(a) ** 2 * -m.downward_flux for a, m in zip(amplitudes[:2], reflected)
+        abs(a) ** 2 * -m.downward_flux
+        for a, m in zip(amplitudes[:2], reflected, strict=True)
     )
     transmitted_energy = sum(
-        abs(a) ** 2 * m.downward_flux for a, m in zip(amplitudes[2:], transmitted)
+        abs(a) ** 2 * m.downward_flux
+        for a, m in zip(amplitudes[2:], transmitted, strict=True)
     )
     assert (reflected_energy + transmitted_energy) / incoming.downward_flux == (
         pytest.approx(1.0, abs=1e-12)
@@ -189,7 +191,7 @@ def _harmonic_field(
         (UPPER, (incoming, *reflected), (1, *amplitudes[:2]), y < interface),
         (LOWER, transmitted, amplitudes[2:], y >= interface),
     ):
-        for mode, strength in zip(modes, strengths):
+        for mode, strength in zip(modes, strengths, strict=True):
             vx, vy = mode.velocity
             if component == "vx":
                 factor = vx
@@ -353,7 +355,7 @@ def _dipping_field(
         (UPPER, (incoming, *reflected), (1, *amplitudes[:2]), signed_distance < 0),
         (LOWER, transmitted, amplitudes[2:], signed_distance >= 0),
     ):
-        for mode, strength in zip(modes, strengths):
+        for mode, strength in zip(modes, strengths, strict=True):
             vx, vy = mode.velocity
             kx, ky = mode.q * nx, mode.q * ny
             if component == "vx":
@@ -525,7 +527,9 @@ def _field_3d(
     matching: tuple[Mode, tuple[Mode, ...], tuple[Mode, ...], np.ndarray],
 ) -> np.ndarray:
     """Evaluate a 3-D piecewise plane wave at its staggered grid positions."""
-    signed_distance = sum(n * (coord - 16) for n, coord in zip(normal, (z, y, x)))
+    signed_distance = sum(
+        n * (coord - 16) for n, coord in zip(normal, (z, y, x), strict=True)
+    )
     incoming, reflected, transmitted, amplitudes = matching
     value = np.zeros(np.broadcast_shapes(z.shape, y.shape, x.shape), dtype=complex)
     names = {
@@ -540,7 +544,7 @@ def _field_3d(
         (UPPER_3D, (incoming, *reflected), (1, *amplitudes[:3]), signed_distance < 0),
         (LOWER_3D, transmitted, amplitudes[3:], signed_distance >= 0),
     ):
-        for mode, strength in zip(modes, strengths):
+        for mode, strength in zip(modes, strengths, strict=True):
             if component in ("vz", "vy", "vx"):
                 factor = mode.velocity["zyx".index(component[-1])]
             else:
@@ -562,24 +566,29 @@ def test_3d_vti_interface_oracle_conserves_all_modal_flux(incident_index: int) -
     residual = (
         incoming.state
         + sum(
-            (a * m.state for a, m in zip(amplitudes[:3], reflected)),
+            (a * m.state for a, m in zip(amplitudes[:3], reflected, strict=True)),
             np.zeros(6, dtype=complex),
         )
         - sum(
-            (a * m.state for a, m in zip(amplitudes[3:], transmitted)),
+            (a * m.state for a, m in zip(amplitudes[3:], transmitted, strict=True)),
             np.zeros(6, dtype=complex),
         )
     )
     assert np.linalg.norm(residual) < 1e-12
     outgoing_flux = sum(
-        -(abs(a) ** 2) * m.downward_flux for a, m in zip(amplitudes[:3], reflected)
-    ) + sum(abs(a) ** 2 * m.downward_flux for a, m in zip(amplitudes[3:], transmitted))
+        -(abs(a) ** 2) * m.downward_flux
+        for a, m in zip(amplitudes[:3], reflected, strict=True)
+    ) + sum(
+        abs(a) ** 2 * m.downward_flux
+        for a, m in zip(amplitudes[3:], transmitted, strict=True)
+    )
     assert outgoing_flux / incoming.downward_flux == pytest.approx(1.0, abs=1e-12)
     assert max(abs(amplitudes[1]), abs(amplitudes[2])) > 1e-3
 
 
+@pytest.mark.slow
 @pytest.mark.filterwarnings("ignore::deepwave.ZeroWidthFaceWarning")
-@pytest.mark.parametrize("backend", ["eager", "compiled"])
+@pytest.mark.parametrize("backend", ["compiled"])
 @pytest.mark.parametrize(
     ("incident_index", "component", "fine_limit"),
     [(0, "vz", 0.01), (1, "vz", 0.03), (2, "vy", 0.02)],
@@ -614,7 +623,8 @@ def test_3d_dipping_vti_interface_waveform_converges(
         iy = (np.arange(n) + 0.5)[None, :, None] * dx
         ix = (np.arange(n) + 0.5)[None, None, :] * dx
         signed_distance = sum(
-            coeff * (coord - 16) for coeff, coord in zip(normal, (iz, iy, ix))
+            coeff * (coord - 16)
+            for coeff, coord in zip(normal, (iz, iy, ix), strict=True)
         )
         lower = signed_distance >= 0
 

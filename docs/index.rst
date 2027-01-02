@@ -1,70 +1,86 @@
 Deepwave
 ========
 
-Deepwave provides PyTorch-integrated wave propagators for forward modelling
-and backpropagation, for gradient calculation in inversion and optimisation
-tasks. It supports standard and :term:`Born` modelling of the scalar,
-variable-density acoustic, and elastic wave equations in 1D, 2D, and 3D,
-with viscoacoustic attenuation in 1D–3D and VTI anisotropy in 2D and 3D.
-The compiled backends support CPUs and CUDA GPUs. See the :doc:`capability matrix
-<capabilities>` for exactly which options each propagator supports. New to
-seismic/wave-equation terminology? The :doc:`glossary` defines the terms
-(PML, CFL, Born, FWI, and more) used throughout these docs.
+Deepwave provides differentiable wave propagators as PyTorch modules for
+forward modelling, imaging, inversion, and scientific machine learning. It
+includes ten compiled CPU/CUDA propagators across 1-D, 2-D, and 3-D — scalar,
+acoustic, elastic, Born, VTI anisotropic, viscoacoustic, and constant-Q
+viscoelastic — with native ``torch.compile(fullgraph=True)`` and
+``torch.func.vmap`` support, Revolve binomial checkpointing, one-line multi-GPU
+survey execution (:func:`deepwave.survey`), and composable :mod:`deepwave.ops`
+primitives for custom wave equations.
+
+Examples
+--------
+
+Start with :doc:`quickstart` (20 lines) or jump straight to an example below.
+Every example is a standalone Python script under ``docs/`` (see
+:doc:`examples` for running instructions and Colab links).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Category
+     - Examples
+   * - **Forward modelling & FWI**
+     - :doc:`example_fwi_generated`, :doc:`example_forward_model`,
+       :doc:`example_fwi`, :doc:`example_generated_model`,
+       :doc:`example_fwi_recipes`, :doc:`example_gsot`,
+       :doc:`example_parameterisation`, :doc:`example_source_encoding`
+   * - **Imaging (RTM / LSRTM / JMI)**
+     - :doc:`example_rtm`, :doc:`example_lsrtm`, :doc:`example_acoustic_born`,
+       :doc:`example_joint_migration_inversion`,
+       :doc:`example_custom_imaging_condition`
+   * - **Elastic, anisotropic & attenuating**
+     - :doc:`example_elastic`, :doc:`example_viscoelastic`,
+       :doc:`example_viscoacoustic`, :doc:`example_vti`,
+       :doc:`example_moment_tensor`, :doc:`example_topography`
+   * - **Custom PDEs (``deepwave.ops``)**
+     - :doc:`example_custom_pde`, :doc:`example_tti_ops`
+   * - **Ultrasound, photoacoustics & DAS**
+     - :doc:`ultrasound`, :doc:`example_photoacoustic`, :doc:`das`
+   * - **Scaling, memory & PyTorch transforms**
+     - :doc:`example_distributed`, :doc:`example_checkpointing`,
+       :doc:`example_storage`, :doc:`example_flagship_3d`,
+       :doc:`example_torch_func`, :doc:`example_hessian`,
+       :doc:`example_batched_models`
+   * - **Boundaries, interpolation & callbacks**
+     - :doc:`example_boundary_faces`, :doc:`example_location_interpolation`,
+       :doc:`example_time_dispersion`, :doc:`example_taper_and_pad`,
+       :doc:`example_large_edge_gradient`, :doc:`example_callback_animation`,
+       :doc:`example_target_wavefield`
 
 Installation
 ------------
 
-Deepwave requires Python 3.9 or later and PyTorch 2.4 or later. Install
-PyTorch for your CPU or CUDA device by following the instructions on the
-`PyTorch website <https://pytorch.org>`_, then install Deepwave:
+Deepwave requires Python 3.10+ and PyTorch 2.4+. Install PyTorch for your CPU
+or CUDA device from `pytorch.org <https://pytorch.org>`_, then install Deepwave:
 
 .. code-block:: bash
 
     python -m pip install deepwave
 
-This method should work for most users. However, if you have an unusual system configuration, you might need to build Deepwave from source. Instructions for building from source are provided below.
+PyTorch is Deepwave's only dependency. Prebuilt wheels cover Linux (x86-64 with
+runtime AVX2/AVX-512 dispatch and CUDA), macOS (Apple Silicon), and Windows
+(x86-64 and CUDA). Install optional example dependencies with
+``pip install 'deepwave[examples]'``.
 
-macOS wheels support Apple Silicon. Intel Mac wheels are no longer built,
-because PyTorch 2.4 and newer do not provide Intel macOS wheels.
-
-PyTorch is Deepwave's only dependency. Nothing else is needed to use it. The
-example scripts under ``docs/`` do import a few other packages --
-``matplotlib`` to draw their figures, and, in some of them, ``scipy``
-(smoothing and filter design) and ``torchaudio`` (applying those filters) --
-but those are needed only to run the examples, never by Deepwave itself.
-See :ref:`running-the-examples`.
-
-Deepwave is built on PyTorch, so understanding PyTorch well makes it easier to use. The `PyTorch website <https://pytorch.org>`_ offers many helpful tutorials, and the :doc:`pytorch` page here covers the specific parts that matter most for Deepwave.
-
-Building from source
---------------------
-
-Deepwave uses `cibuildwheel` and `scikit-build-core` for its build process. When you run `pip install deepwave`, pip will first attempt to download a precompiled wheel if one is available for your system. If a suitable precompiled wheel is not found, pip will automatically download the source distribution and attempt to compile it on your system. You will need to have a C compiler and CMake available, and a CUDA compiler if you wish to have CUDA support.
-
-If you wish to force building from source rather than using a wheel, you can use the following command:
+To build from source instead of using a wheel (requires a C/C++ compiler, plus
+NVCC for CUDA):
 
 .. code-block:: bash
 
     python -m pip install --force-reinstall --no-deps --no-binary deepwave deepwave
 
-This replaces an existing installation with a source build, leaving your
-chosen PyTorch installation in place. It is the recommended fix if a
-precompiled wheel does not run on your CPU (see Installation troubleshooting
-below).
-
-Installation troubleshooting
-----------------------------
-
-Prebuilt x86 wheels require AVX2. On a CPU without it, current wheels report
-the missing instruction set; older wheels may crash with
-``Illegal instruction (core dumped)``. A source build uses a portable CPU
-baseline by default. See
-:doc:`troubleshooting` for this and other installation and runtime problems.
+See :doc:`capabilities` for per-propagator support, :doc:`glossary` for seismic
+terms, and :doc:`troubleshooting` for diagnostics.
 
 Citing
 ------
 
-Deepwave is archived on Zenodo with the DOI `10.5281/zenodo.3829886 <https://doi.org/10.5281/zenodo.3829886>`_ (this DOI always resolves to the latest release). The following BibTeX entry can be used to cite Deepwave:
+Deepwave is archived on Zenodo at DOI `10.5281/zenodo.3829886
+<https://doi.org/10.5281/zenodo.3829886>`_:
 
 .. parsed-literal::
 
@@ -81,50 +97,97 @@ Deepwave is archived on Zenodo with the DOI `10.5281/zenodo.3829886 <https://doi
 Support
 -------
 
-If you encounter any issues (e.g., typos, broken links, unexpected behaviour, examples that don't work), or have suggestions for improvement, please `file an issue on GitHub <https://github.com/ar4/deepwave/issues>`_ or `send an email <mailto:alan@ausargeo.com>`_.
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Getting started
-
-   quickstart
-   glossary
-   pytorch
-   examples
-   upgrading
-
-.. toctree::
-   :maxdepth: 2
-   :caption: User guide
-
-   stability
-   usage
-   wavefields
-   backends
-   capabilities
-   callback_names
-   accuracy
-   boundaries
-   units
-   materials
-   time_dispersion
-   troubleshooting
-   scaling
+Report bugs or request features on `GitHub
+<https://github.com/ar4/deepwave/issues>`_ or via
+`email <mailto:alan@ausargeo.com>`_.
 
 .. toctree::
    :maxdepth: 1
-   :caption: API reference
+   :caption: Getting started
+
+   quickstart
+   examples
+   usage
+   pytorch
+   glossary
+   upgrading
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Examples (self-contained)
+
+   example_fwi_generated
+   example_generated_model
+   example_elastic
+   example_viscoelastic
+   example_viscoacoustic
+   example_vti
+   example_acoustic_born
+   example_moment_tensor
+   example_photoacoustic
+   example_custom_pde
+   example_tti_ops
+   example_storage
+   example_checkpointing
+   example_distributed
+   example_flagship_3d
+   example_batched_models
+   example_callback_animation
+   example_target_wavefield
+   example_location_interpolation
+   example_taper_and_pad
+   example_time_dispersion
+   example_boundary_faces
+   example_topography
+   example_large_edge_gradient
+   example_gsot
+   example_hessian
+   example_parameterisation
+   example_fwi_recipes
+   example_source_encoding
+   example_torch_func
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Examples (Marmousi model)
+
+   example_forward_model
+   example_fwi
+   example_rtm
+   example_lsrtm
+   example_joint_migration_inversion
+   example_custom_imaging_condition
+
+.. toctree::
+   :maxdepth: 1
+   :caption: User guide
+
+   capabilities
+   backends
+   ops
+   boundaries
+   wavefields
+   accuracy
+   units
+   materials
+   time_dispersion
+   callback_names
+   scaling
+   troubleshooting
+   stability
+   ultrasound
+   das
+   comparison
+
+.. toctree::
+   :maxdepth: 1
+   :caption: API & propagator reference
 
    reference_scalar
    reference_acoustic
    reference_elastic
    reference_utilities
    reference_errors
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Propagator reference
-
    scalar
    scalar_born
    acoustic
@@ -133,41 +196,19 @@ If you encounter any issues (e.g., typos, broken links, unexpected behaviour, ex
    elastic
    elastic_born
    elastic_vti
+   viscoelastic
    acoustic_vti
 
 .. toctree::
-   :maxdepth: 2
-   :caption: Theory and guarantees
+   :maxdepth: 1
+   :caption: Theory & developer notes
 
    what_deepwave_calculates
    discretisation
    operator_contract
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Derivations (developer reference)
-
    acoustic_born_derivation
    acoustic_vti_derivation
    elastic_born_derivation
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Design notes (developer reference)
-
    design/index
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Applications and alternatives
-
-   ultrasound
-   das
-   comparison
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Release reference (maintainer)
-
    dev/release_validation
    dev/releasing

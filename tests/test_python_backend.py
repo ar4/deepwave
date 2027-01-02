@@ -45,8 +45,8 @@ import pytest
 import torch
 
 import deepwave
-import deepwave._backend_utils
 import deepwave._engine
+from deepwave._engine import native as _dw_native
 
 # ---------------------------------------------------------------------------
 # _coerce_backend unit tests
@@ -54,7 +54,7 @@ import deepwave._engine
 
 
 def test_coerce_backend_only_no_warning() -> None:
-    """Passing only ``backend`` (no ``python_backend``) never warns.
+    """Passing non-deprecated ``backend`` values never warns; ``torch_compile`` does.
 
     Also pins the internal mode each canonical value resolves to: the
     vocabulary every helper downstream of this function has always spoken.
@@ -64,6 +64,13 @@ def test_coerce_backend_only_no_warning() -> None:
         assert deepwave._engine._coerce_backend("auto").mode is None
         assert deepwave._engine._coerce_backend("compiled").mode is None
         assert deepwave._engine._coerce_backend("eager").mode == "eager"
+    with pytest.warns(
+        deepwave.DeepwaveFutureWarning,
+        match=(
+            r'backend="torch_compile" is deprecated and will be removed in '
+            r"Deepwave 0\.4\.0"
+        ),
+    ):
         assert deepwave._engine._coerce_backend("torch_compile").mode == "compile"
 
 
@@ -74,6 +81,21 @@ def test_coerce_backend_rejects_the_jit_spellings(spelling: str) -> None:
         deepwave._engine._coerce_backend(spelling)
 
 
+def _coerce_compat_backend(
+    backend: object = None, *, python_backend: object = None
+) -> deepwave._engine.BackendRequest:
+    """Run ``_compat.normalize_propagator_kwargs`` then ``_engine._coerce_backend``."""
+    from deepwave import _compat
+
+    kw: dict[str, object] = {}
+    if backend is not None:
+        kw["backend"] = backend
+    if python_backend is not None:
+        kw["python_backend"] = python_backend
+    _compat.normalize_propagator_kwargs("scalar", kw)
+    return deepwave._engine._coerce_backend(kw.get("backend", "auto"))
+
+
 def test_coerce_backend_rejects_compile_as_a_backend_value() -> None:
     """``"compile"`` is a ``python_backend`` value only, never a ``backend`` one."""
     with pytest.raises(deepwave.DeepwaveValueError, match=r"got 'compile'\."):
@@ -81,7 +103,7 @@ def test_coerce_backend_rejects_compile_as_a_backend_value() -> None:
     # Under the deprecated argument that shipped it, it still maps.
     with pytest.warns(FutureWarning):
         assert (
-            deepwave._engine._coerce_backend("auto", python_backend="compile").canonical
+            _coerce_compat_backend(python_backend="compile").canonical
             == "torch_compile"
         )
 
@@ -119,7 +141,7 @@ def test_coerce_python_backend_alias_mapping(
         FutureWarning,
         match="python_backend is deprecated and will be removed in Deepwave 0.4.0",
     ):
-        result = deepwave._engine._coerce_backend("auto", python_backend=python_backend)
+        result = _coerce_compat_backend(python_backend=python_backend)
     assert result.canonical == expected
 
 
@@ -136,14 +158,22 @@ def test_python_backend_true_maps_to_openmp_dependent_mode() -> None:
     ``USE_OPENMP`` (this box's build has it enabled).
     """
     for use_openmp, expected in ((True, "torch_compile"), (False, "eager")):
-        saved = deepwave._backend_utils.USE_OPENMP
-        deepwave._backend_utils.USE_OPENMP = use_openmp
+        saved = _dw_native.USE_OPENMP
+        _dw_native.USE_OPENMP = use_openmp
         try:
-            with pytest.warns(FutureWarning, match="python_backend is deprecated"):
-                result = deepwave._engine._coerce_backend("auto", python_backend=True)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = _coerce_compat_backend(python_backend=True)
         finally:
-            deepwave._backend_utils.USE_OPENMP = saved
+            _dw_native.USE_OPENMP = saved
         assert result.canonical == expected, use_openmp
+        dep_msgs = [
+            str(w.message)
+            for w in caught
+            if issubclass(w.category, deepwave.DeepwaveFutureWarning)
+        ]
+        assert len(dep_msgs) == 1, dep_msgs
+        assert "python_backend is deprecated" in dep_msgs[0]
 
 
 @pytest.mark.parametrize("backend", ["auto", "compiled", "eager", "torch_compile"])
@@ -151,7 +181,9 @@ def test_coerce_python_backend_none_means_not_given(backend: str) -> None:
     """``python_backend=None`` neither warns nor overrides ``backend``."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert deepwave._engine._coerce_backend(
+        if backend == "torch_compile":
+            warnings.filterwarnings("ignore", category=deepwave.DeepwaveFutureWarning)
+        assert _coerce_compat_backend(
             backend, python_backend=None
         ) == deepwave._engine._coerce_backend(backend)
 
@@ -168,7 +200,7 @@ def test_coerce_python_backend_invalid_value_raises_value_error() -> None:
             ),
         ),
     ):
-        deepwave._engine._coerce_backend("auto", python_backend="bogus")
+        _coerce_compat_backend(python_backend="bogus")
 
 
 def test_coerce_both_backend_and_python_backend_raises_value_error() -> None:
@@ -187,7 +219,7 @@ def test_coerce_both_backend_and_python_backend_raises_value_error() -> None:
             ),
         ),
     ):
-        deepwave._engine._coerce_backend("eager", python_backend="jit")
+        _coerce_compat_backend("eager", python_backend="jit")
 
 
 def test_coerce_backend_default_and_python_backend_default_does_not_raise() -> None:
@@ -230,7 +262,7 @@ def test_scalar_python_backend_true_deprecated_runs_a_python_backend() -> None:
 
     with pytest.warns(FutureWarning, match="python_backend is deprecated"):
         out_true = deepwave.scalar(v, python_backend=True, **kwargs)
-    expected = "torch_compile" if deepwave._backend_utils.USE_OPENMP else "eager"
+    expected = "torch_compile" if _dw_native.USE_OPENMP else "eager"
     assert out_true.info.backend == expected
     out_eager = deepwave.scalar(v, backend="eager", **kwargs)
     assert torch.equal(out_true[-1], out_eager[-1])
@@ -292,14 +324,16 @@ def test_scalar_python_backend_none_does_not_override_backend() -> None:
 
 def test_python_backend_only_on_released_signatures() -> None:
     """The alias remains only on the four propagators shipped in v0.0.27."""
-    import inspect
-
-    import deepwave._capabilities
+    from deepwave import _compat
 
     released = {"scalar", "scalar_born", "acoustic", "elastic"}
-    for name in deepwave._capabilities.PROPAGATOR_NAMES:
-        params = inspect.signature(getattr(deepwave, name)).parameters
-        assert ("python_backend" in params) == (name in released)
+    assert set(_compat._PYTHON_BACKEND_PROPAGATORS) == released
+    for name in deepwave._engine.PROPAGATOR_NAMES:
+        kw = {"python_backend": "eager"}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", deepwave.DeepwaveFutureWarning)
+            _compat.normalize_propagator_kwargs(name, kw)
+        assert ("python_backend" not in kw) == (name in released)
 
 
 def test_python_backend_rejected_on_a_new_propagator() -> None:
@@ -315,7 +349,7 @@ def test_python_backend_rejected_on_a_new_propagator() -> None:
 def test_python_backend_warning_names_removal_version() -> None:
     """The deprecation warning states the release that removes the alias."""
     with pytest.warns(FutureWarning, match="python_backend is deprecated") as record:
-        deepwave._engine._coerce_backend("auto", python_backend=False)
+        _coerce_compat_backend(python_backend=False)
     assert "0.4.0" in str(record[0].message)
 
 
@@ -351,11 +385,14 @@ def test_scalar_python_backend_invalid_value_raises_value_error() -> None:
     """An invalid ``python_backend`` string raises ``ValueError`` (exact message)."""
     kwargs = _tiny_scalar_kwargs()
     v = kwargs.pop("v")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"python_backend must be None, a bool, 'eager', 'jit', or "
-            r"'compile', got 'bogus'\."
+    with (
+        pytest.warns(deepwave.DeepwaveFutureWarning, match="python_backend"),
+        pytest.raises(
+            ValueError,
+            match=(
+                r"python_backend must be None, a bool, 'eager', 'jit', or "
+                r"'compile', got 'bogus'\."
+            ),
         ),
     ):
         deepwave.scalar(v, python_backend="bogus", **kwargs)
@@ -365,11 +402,14 @@ def test_scalar_both_backend_and_python_backend_raises_value_error() -> None:
     """Passing both ``backend`` and ``python_backend`` to a real propagator raises."""
     kwargs = _tiny_scalar_kwargs()
     v = kwargs.pop("v")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"Pass only backend, not both backend and the deprecated "
-            r"python_backend\."
+    with (
+        pytest.warns(deepwave.DeepwaveFutureWarning, match="python_backend"),
+        pytest.raises(
+            ValueError,
+            match=(
+                r"Pass only backend, not both backend and the deprecated "
+                r"python_backend\."
+            ),
         ),
     ):
         deepwave.scalar(v, backend="torch_compile", python_backend="eager", **kwargs)
@@ -385,7 +425,7 @@ def test_scalar_module_forward_python_backend_true_deprecated() -> None:
 
     with pytest.warns(FutureWarning, match="python_backend is deprecated"):
         out_true = module(dt, python_backend=True, **kwargs)
-    expected = "torch_compile" if deepwave._backend_utils.USE_OPENMP else "eager"
+    expected = "torch_compile" if _dw_native.USE_OPENMP else "eager"
     assert out_true.info.backend == expected
     out_eager = module(dt, backend="eager", **kwargs)
     assert torch.equal(out_true[-1], out_eager[-1])
@@ -420,7 +460,7 @@ def test_step_cache_uses_one_wrapper_without_changing_torch_config(monkeypatch) 
 
 def test_compile_backend_runs_distinct_shapes_with_default_cache() -> None:
     """Real compiled calls work without a library override of PyTorch limits."""
-    if not deepwave._backend_utils.USE_OPENMP:
+    if not _dw_native.USE_OPENMP:
         pytest.skip("compile backend requires the OpenMP-enabled build")
     limit = torch._dynamo.config.cache_size_limit
     torch._dynamo.reset()
@@ -433,18 +473,21 @@ def test_compile_backend_runs_distinct_shapes_with_default_cache() -> None:
             source = torch.zeros(1, 1, 8, dtype=dtype)
             source[0, 0, 2] = 1.0
             locations = torch.full((1, 1, ndim), 10, dtype=torch.long)
-            out = deepwave.scalar(
-                model,
-                5.0,
-                0.0002,
-                source_amplitudes=source,
-                source_locations=locations,
-                receiver_locations=locations,
-                pml_freq=25.0,
-                pml_width=3,
-                accuracy=accuracy,
-                backend="torch_compile",
-            )
+            with pytest.warns(
+                deepwave.DeepwaveFutureWarning, match='backend="torch_compile"'
+            ):
+                out = deepwave.scalar(
+                    model,
+                    5.0,
+                    0.0002,
+                    source_amplitudes=source,
+                    source_locations=locations,
+                    receiver_locations=locations,
+                    pml_freq=25.0,
+                    pml_width=3,
+                    accuracy=accuracy,
+                    backend="torch_compile",
+                )
             assert torch.isfinite(out.receiver_amplitudes).all()
             assert out.info.backend == "torch_compile"
         assert torch._dynamo.config.cache_size_limit == limit
@@ -455,7 +498,7 @@ def test_compile_backend_runs_distinct_shapes_with_default_cache() -> None:
 @pytest.mark.slow
 def test_compile_backend_sweep_respects_pytorch_recompile_limit() -> None:
     """A long configuration sweep follows PyTorch defaults without failing."""
-    if not deepwave._backend_utils.USE_OPENMP:
+    if not _dw_native.USE_OPENMP:
         pytest.skip("compile backend requires the OpenMP-enabled build")
     limit = torch._dynamo.config.cache_size_limit
     torch._dynamo.reset()
@@ -478,9 +521,12 @@ def test_compile_backend_sweep_respects_pytorch_recompile_limit() -> None:
                 "pml_width": 3,
                 "accuracy": accuracy,
             }
-            compiled = deepwave.scalar(
-                model, 5.0, 0.0002, backend="torch_compile", **kwargs
-            )
+            with pytest.warns(
+                deepwave.DeepwaveFutureWarning, match='backend="torch_compile"'
+            ):
+                compiled = deepwave.scalar(
+                    model, 5.0, 0.0002, backend="torch_compile", **kwargs
+                )
             eager = deepwave.scalar(model, 5.0, 0.0002, backend="eager", **kwargs)
             torch.testing.assert_close(
                 compiled.receiver_amplitudes,
@@ -494,12 +540,9 @@ def test_compile_backend_sweep_respects_pytorch_recompile_limit() -> None:
 
 
 # ---------------------------------------------------------------------------
-# CUDA stream safety: the compiled backend's kernel configuration lives in
-# ``__constant__`` device globals rewritten by a synchronous
-# cudaMemcpyToSymbol before each call, which is not stream-safe. Running the
-# compiled backend outside the default CUDA stream must raise rather than
-# risk a race with a concurrent call on another stream silently corrupting
-# the configuration.
+# CUDA stream safety: all kernel parameters are passed by value (no
+# ``__constant__`` device globals), so the compiled backend runs safely on
+# non-default CUDA streams without cross-stream races.
 # ---------------------------------------------------------------------------
 
 
@@ -518,20 +561,17 @@ def _tiny_scalar_cuda_kwargs(device: torch.device) -> dict:
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_compiled_backend_raises_on_non_default_cuda_stream() -> None:
-    """The compiled CUDA backend refuses to run outside the default stream."""
+def test_compiled_backend_works_on_non_default_cuda_stream() -> None:
+    """The compiled CUDA backend runs stream-safely on non-default streams."""
     device = torch.device("cuda:0")
     kwargs = _tiny_scalar_cuda_kwargs(device)
     v = kwargs.pop("v")
+    ref = deepwave.scalar(v, **kwargs).receiver_amplitudes.clone()
     stream = torch.cuda.Stream(device)
-    with (
-        torch.cuda.stream(stream),
-        pytest.raises(
-            RuntimeError,
-            match=r"Deepwave's compiled CUDA backend requires the default CUDA stream",
-        ),
-    ):
-        deepwave.scalar(v, **kwargs)
+    with torch.cuda.stream(stream):
+        out = deepwave.scalar(v, **kwargs).receiver_amplitudes
+    stream.synchronize()
+    assert torch.equal(out, ref)
 
 
 @pytest.mark.gpu

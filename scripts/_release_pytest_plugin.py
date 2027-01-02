@@ -60,7 +60,9 @@ class ReleaseResult:
                 # only that controller writes the append-only failure log.
                 try:
                     with (
-                        Path(destination).with_suffix(".failures.log").open("a") as log
+                        Path(destination)
+                        .with_suffix(".failures.log")
+                        .open("a", encoding="utf-8") as log
                     ):
                         log.write(f"{report.nodeid}\n{report.longrepr}\n\n")
                 except OSError as exc:
@@ -90,7 +92,9 @@ class ReleaseResult:
             "properties": self.properties,
             "pytest_exit_code": int(exitstatus),
         }
-        Path(destination).write_text(json.dumps(payload, sort_keys=True))
+        Path(destination).write_text(
+            json.dumps(payload, sort_keys=True), encoding="utf-8"
+        )
 
 
 def pytest_configure(config: pytest.Config) -> None:

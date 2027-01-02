@@ -12,15 +12,15 @@ here, as do ``test_acoustic.py``, ``test_elastic.py``, ``test_scalar.py``,
 """
 
 import math
-from collections.abc import Sequence
-from typing import Any, Callable, Optional, Union
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import scipy.special
 import torch
 
 import deepwave
-import deepwave._backend_utils
-from deepwave.wavelets import ricker
+import deepwave._engine.native as _dw_native
+import deepwave._engine.spec as _dw_spec
 
 
 def element_tensors(value: Any) -> list[torch.Tensor]:
@@ -45,24 +45,406 @@ def output_tensors(out: Sequence[Any]) -> list[torch.Tensor]:
     return tensors
 
 
-def auxiliary_state_arg(
-    **tensors: Optional[torch.Tensor],
-) -> Optional[dict[str, Any]]:
-    """An ``initial_state`` mapping carrying the given auxiliary tensors.
+def receiver_tensors(out: Any, *, allow_empty: bool = False) -> list[torch.Tensor]:
+    """Return every active receiver tensor from a propagator output.
 
-    ``None`` when none of them was supplied, so the call starts that part of
-    the state from rest. The fingerprint is left unrecorded: a hand-built
-    auxiliary state has no run behind it, so there is nothing to check it
-    against, and the existing device/dtype/shape checks still fire.
-
-    The keys are the internal flat names, which is what
-    ``AuxiliaryState._from_flat`` takes; passing those same names as top-level
-    ``initial_state`` keys is the deprecated per-field path instead.
+    A receiver channel is considered active when its receiver-count axis
+    (``shape[-2]``) is non-zero; this keeps zero-batch ``vmap`` outputs
+    (``shape == (0, n_rec, nt)``) intact while rejecting unrequested channels
+    such as ``receiver_amplitudes_x`` when only ``receiver_locations_p`` was
+    passed. Raises ``AssertionError`` if no active receiver channel exists
+    unless ``allow_empty=True``.
     """
-    supplied = {name: t for name, t in tensors.items() if t is not None}
-    if not supplied:
-        return None
-    return {"auxiliary_state": deepwave.AuxiliaryState._from_flat(supplied)}
+    fields = getattr(out, "_names", None) or getattr(out, "_fields", None)
+    recs: list[torch.Tensor] = []
+    if fields is not None:
+        for name, val in zip(fields, out, strict=True):
+            if (
+                "receiver_amplitudes" in name
+                and isinstance(val, torch.Tensor)
+                and val.ndim >= 2
+                and val.shape[-2] > 0
+            ):
+                recs.append(val)
+    elif isinstance(out, torch.Tensor):
+        if out.ndim >= 2 and out.shape[-2] > 0:
+            recs.append(out)
+    else:
+        recs.extend(
+            val
+            for val in out
+            if isinstance(val, torch.Tensor) and val.ndim >= 2 and val.shape[-2] > 0
+        )
+    if not recs and not allow_empty:
+        raise AssertionError(
+            "Vacuous test: propagator output has no active receiver channel "
+            f"(fields={fields})."
+        )
+    return recs
+
+
+def primary_receiver(out: Any) -> torch.Tensor:
+    """Return the primary active receiver tensor (preferring scattered on Born).
+
+    Never silently returns an empty trailing ``receiver_amplitudes_x`` tensor;
+    raises ``AssertionError`` when no receiver channel is active.
+    """
+    fields = getattr(out, "_names", None) or getattr(out, "_fields", None)
+    if fields is not None:
+        for prefix in ("sc_receiver_amplitudes", "receiver_amplitudes"):
+            for name, val in zip(fields, out, strict=True):
+                if (
+                    name.startswith(prefix)
+                    and isinstance(val, torch.Tensor)
+                    and val.ndim >= 2
+                    and val.shape[-2] > 0
+                ):
+                    return val
+    return receiver_tensors(out)[0]
+
+
+def all_zones_shape(
+    ndim: int, accuracy: int, *, core: str | _dw_spec.CoreFamily = "any"
+) -> tuple[int, ...]:
+    """Minimum user-grid shape activating interior, all stencil zones, and PML slabs."""
+    if isinstance(core, _dw_spec.CoreFamily):
+        core_name = core.name.lower()
+    elif isinstance(core, str):
+        core_name = core
+    else:
+        raise TypeError(
+            f"core must be a CoreFamily or str, got {type(core).__name__} ({core!r})."
+        )
+    pad = accuracy // 2
+    if core_name == "elastic":
+        base = 2 * pad + 3
+    elif core_name == "staggered_scalar":
+        base = 4 * pad + 2
+    else:
+        base = 6 * pad + 1
+    return tuple(base + d for d in range(ndim))
+
+
+def build_propagator_problem(
+    prop: str,
+    ndim: int,
+    device: str | torch.device = "cpu",
+    *,
+    shape: tuple[int, ...] | None = None,
+    nt: int = 4,
+    n_shots: int = 2,
+    n_src: int = 1,
+    n_rec: int = 1,
+    accuracy: int = 4,
+    dtype: torch.dtype = torch.float64,
+    pml_width: int | list[int] = 2,
+    pml_freq: float = 10.0,
+    boundary: str | list[str] | None = None,
+    mpml_fraction: float | None = None,
+    batched_mask: tuple[bool, ...] | None = None,
+    max_vel: float | None = None,
+    q_value: float | None = None,
+    q_n_mechanisms: int = 1,
+    q_band: tuple[float, float] = (5.0, 40.0),
+    q_freq: float | None = None,
+    channel_mode: str = "pressure",
+    uniform_models: bool = False,
+    amp_scale: float = 1.0,
+    src_mode: str = "randn",
+    requires_grad: bool = False,
+    seed: int = 1000,
+) -> tuple[list[torch.Tensor], dict[str, torch.Tensor], dict[str, Any]]:
+    """Build deterministic models, sources, and kwargs for any of the 10 propagators.
+
+    Shared factory used by combinatorial, storage, PML-slab, negative-``dt``,
+    non-physical, and Revolve test suites to avoid duplicating per-propagator
+    parameter boilerplate.
+
+    Returns ``(pos_models, kw_models, call_kw)`` where ``kw_models`` holds
+    optional keyword model tensors (Born perturbations and 3-D ``c66``) and
+    ``call_kw`` holds source/receiver tensors, ``pml_width``, ``pml_freq``,
+    ``accuracy``, and any requested ``boundary``/``mpml_fraction``/``q_*``
+    arguments. Born perturbations are zeroed on the outer boundary rim so
+    default runs emit no ``MigrationWarning``.
+    """
+    spec = _dw_spec.get_propagator_spec(prop)
+    if shape is None:
+        shape = all_zones_shape(ndim, accuracy, core=spec.core)
+
+    g = torch.Generator(device="cpu").manual_seed(seed + 17 * ndim + len(prop))
+
+    def _model(idx: int, base: float, spread: float) -> torch.Tensor:
+        is_b = batched_mask[idx] if batched_mask and idx < len(batched_mask) else False
+        mshape = (n_shots, *shape) if is_b else shape
+        if uniform_models:
+            t = torch.full(mshape, base, dtype=dtype)
+        else:
+            t = base + spread * torch.rand(mshape, generator=g, dtype=dtype)
+        t = t.to(device)
+        return t.requires_grad_(True) if requires_grad else t
+
+    def _pert(idx: int, amp: float) -> torch.Tensor:
+        is_b = batched_mask[idx] if batched_mask and idx < len(batched_mask) else False
+        mshape = (n_shots, *shape) if is_b else shape
+        t = torch.zeros(mshape, dtype=dtype)
+        # Keep non-zero strictly in interior so Born calls emit no MigrationWarning.
+        sl_in = (..., *(slice(1, max(2, s - 1)) for s in shape))
+        if uniform_models:
+            t[sl_in] = amp
+        else:
+            t[sl_in] = amp * torch.randn(t[sl_in].shape, generator=g, dtype=dtype)
+        t = t.to(device)
+        return t.requires_grad_(True) if requires_grad else t
+
+    center = [s // 2 for s in shape]
+    rec_base = [min(s - 2, s // 2 + 1) for s in shape]
+    sl_rows = [
+        [
+            [max(1, c - 1) for c in center]
+            if (s_idx % 2 == 1 and n_shots >= 2)
+            else center
+            for _ in range(n_src)
+        ]
+        for s_idx in range(n_shots)
+    ]
+    rl_rows = [
+        [
+            [
+                min(shape[d] - 2, rec_base[d] + (r_idx if d == ndim - 1 else 0))
+                for d in range(ndim)
+            ]
+            for r_idx in range(n_rec)
+        ]
+        for _ in range(n_shots)
+    ]
+    sl = (
+        torch.tensor(sl_rows, dtype=torch.long, device=device)
+        if n_shots > 0 and n_src > 0
+        else torch.empty((n_shots, n_src, ndim), dtype=torch.long, device=device)
+    )
+    rl = (
+        torch.tensor(rl_rows, dtype=torch.long, device=device)
+        if n_shots > 0 and n_rec > 0
+        else torch.empty((n_shots, n_rec, ndim), dtype=torch.long, device=device)
+    )
+
+    if src_mode == "ones":
+        src = torch.full((n_shots, n_src, nt), amp_scale, dtype=dtype, device=device)
+    else:
+        src = (
+            torch.randn((n_shots, n_src, nt), generator=g, dtype=dtype) * amp_scale
+        ).to(device)
+    if requires_grad:
+        src = src.requires_grad_(True)
+
+    kw: dict[str, Any] = {
+        "pml_width": pml_width,
+        "pml_freq": pml_freq,
+        "accuracy": accuracy,
+    }
+    if boundary is not None:
+        kw["boundary"] = boundary
+    if mpml_fraction is not None:
+        kw["mpml_fraction"] = mpml_fraction
+    if max_vel is not None:
+        kw["max_vel"] = max_vel
+
+    pos_models: list[torch.Tensor] = []
+    kw_models: dict[str, torch.Tensor] = {}
+
+    # Choose source/receiver channels
+    if channel_mode == "axis":
+        elastic_ch = "x" if ndim == 1 else "y"
+    else:
+        elastic_ch = "pressure_rate"
+
+    if prop == "scalar":
+        pos_models = [_model(0, 1500.0, 200.0)]
+        kw.update(source_amplitudes=src, source_locations=sl, receiver_locations=rl)
+    elif prop == "scalar_born":
+        pos_models = [_model(0, 1500.0, 200.0)]
+        kw_models["dv"] = _pert(1, 50.0)
+        kw.update(
+            source_amplitudes=src,
+            source_locations=sl,
+            bg_receiver_locations=rl,
+            sc_receiver_locations=rl,
+        )
+    elif prop == "acoustic":
+        pos_models = [_model(0, 1500.0, 200.0), _model(1, 2000.0, 250.0)]
+        kw.update(
+            source_amplitudes_volume_rate=src,
+            source_locations_volume_rate=sl,
+            receiver_locations_p=rl,
+        )
+    elif prop == "acoustic_born":
+        pos_models = [_model(0, 1500.0, 200.0), _model(1, 2000.0, 250.0)]
+        kw_models["dv"] = _pert(2, 40.0)
+        kw_models["drho"] = _pert(3, 50.0)
+        kw.update(
+            source_amplitudes_volume_rate=src,
+            source_locations_volume_rate=sl,
+            bg_receiver_locations_p=rl,
+            sc_receiver_locations_p=rl,
+        )
+    elif prop == "viscoacoustic":
+        q_t = (
+            torch.full(shape, q_value, dtype=dtype, device=device)
+            if q_value is not None
+            else _model(2, 25.0, 15.0)
+        )
+        if q_value is not None and requires_grad:
+            q_t = q_t.requires_grad_(True)
+        pos_models = [_model(0, 1500.0, 200.0), _model(1, 2000.0, 250.0), q_t]
+        if q_n_mechanisms == 1:
+            kw["q_freq"] = q_freq if q_freq is not None else pml_freq
+        else:
+            kw["q_n_mechanisms"] = q_n_mechanisms
+            kw["q_band"] = q_band
+        kw.update(
+            source_amplitudes_pressure_rate=src,
+            source_locations_pressure_rate=sl,
+            receiver_locations_p=rl,
+        )
+    elif prop == "acoustic_vti":
+        pos_models = [
+            _model(0, 4.5e9, 4.0e8),
+            _model(1, 1.5e9, 2.0e8),
+            _model(2, 3.8e9, 3.0e8),
+            _model(3, 4.5e-4, 5.0e-5),
+        ]
+        kw.update(
+            source_amplitudes_pressure_rate=src,
+            source_locations_pressure_rate=sl,
+            receiver_locations_p=rl,
+        )
+    elif prop == "elastic":
+        pos_models = [
+            _model(0, 2.0e9, 3.0e8),
+            _model(1, 1.0e9, 2.0e8),
+            _model(2, 4.5e-4, 5.0e-5),
+        ]
+        rec_ch = "p" if elastic_ch == "pressure_rate" else elastic_ch
+        kw[f"source_amplitudes_{elastic_ch}"] = src
+        kw[f"source_locations_{elastic_ch}"] = sl
+        kw[f"receiver_locations_{rec_ch}"] = rl
+    elif prop == "elastic_born":
+        pos_models = [
+            _model(0, 2.0e9, 3.0e8),
+            _model(1, 1.0e9, 2.0e8),
+            _model(2, 4.5e-4, 5.0e-5),
+        ]
+        kw_models["dlamb"] = _pert(3, 1.0e8)
+        kw_models["dmu"] = _pert(4, 5.0e7)
+        kw_models["dbuoyancy"] = _pert(5, 2.0e-5)
+        rec_ch = "p" if elastic_ch == "pressure_rate" else elastic_ch
+        kw[f"source_amplitudes_{elastic_ch}"] = src
+        kw[f"source_locations_{elastic_ch}"] = sl
+        kw[f"bg_receiver_locations_{rec_ch}"] = rl
+        kw[f"sc_receiver_locations_{rec_ch}"] = rl
+    elif prop == "elastic_vti":
+        pos_models = [
+            _model(0, 4.5e9, 4.0e8),
+            _model(1, 1.5e9, 2.0e8),
+            _model(2, 3.8e9, 3.0e8),
+            _model(3, 1.1e9, 1.5e8),
+            _model(4, 4.5e-4, 5.0e-5),
+        ]
+        if ndim == 3:
+            kw_models["c66"] = _model(5, 1.3e9, 1.5e8)
+        rec_ch = "p" if elastic_ch == "pressure_rate" else elastic_ch
+        kw[f"source_amplitudes_{elastic_ch}"] = src
+        kw[f"source_locations_{elastic_ch}"] = sl
+        kw[f"receiver_locations_{rec_ch}"] = rl
+    elif prop == "viscoelastic":
+        qk_t = (
+            torch.full(shape, q_value, dtype=dtype, device=device)
+            if q_value is not None
+            else _model(3, 30.0, 15.0)
+        )
+        qs_t = (
+            torch.full(shape, q_value, dtype=dtype, device=device)
+            if q_value is not None
+            else _model(4, 22.0, 12.0)
+        )
+        if q_value is not None and requires_grad:
+            qk_t = qk_t.requires_grad_(True)
+            qs_t = qs_t.requires_grad_(True)
+        pos_models = [
+            _model(0, 2.0e9, 3.0e8),
+            _model(1, 1.0e9, 2.0e8),
+            _model(2, 4.5e-4, 5.0e-5),
+            qk_t,
+            qs_t,
+        ]
+        if q_n_mechanisms == 1:
+            kw["q_freq"] = q_freq if q_freq is not None else pml_freq
+        else:
+            kw["q_n_mechanisms"] = q_n_mechanisms
+            kw["q_band"] = q_band
+        rec_ch = "p" if elastic_ch == "pressure_rate" else elastic_ch
+        kw[f"source_amplitudes_{elastic_ch}"] = src
+        kw[f"source_locations_{elastic_ch}"] = sl
+        kw[f"receiver_locations_{rec_ch}"] = rl
+    else:
+        raise ValueError(prop)
+
+    return pos_models, kw_models, kw
+
+
+def assert_strict_parity(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    rtol: float = 1e-11,
+    zero_atol: float = 0.0,
+    require_nonzero: bool = False,
+    min_nonzero_fraction: float | None = None,
+    label: str = "",
+) -> None:
+    """Assert strict relative parity with no unscaled ``1.0`` floor or ``atol``.
+
+    Elastic/VTI/viscoelastic stiffness moduli are O(1e9..1e10 Pa) while test
+    sources are O(1), so exact stiffness gradients have magnitudes O(1e-14..1e-33)
+    and buoyancy gradients O(1e-12..1e-19). Comparing against
+    ``max(|ref|, 1.0) * 1e-11`` or a fixed ``atol=1e-11`` makes those checks
+    completely vacuous (an all-zero or sign-flipped gradient would pass).
+
+    Here the tolerance is strictly ``rtol * max(|expected|)`` whenever
+    ``expected`` is non-zero, and ``zero_atol`` (default ``0.0``) when
+    ``expected`` is identically zero.
+    """
+    prefix = f"{label}: " if label else ""
+    assert actual.shape == expected.shape, (
+        f"{prefix}shape mismatch {tuple(actual.shape)} != {tuple(expected.shape)}"
+    )
+    if expected.numel() == 0:
+        return
+    assert bool(torch.isfinite(actual).all()), f"{prefix}actual contains NaN/Inf"
+    assert bool(torch.isfinite(expected).all()), f"{prefix}expected contains NaN/Inf"
+    ref_max = float(expected.abs().max().item())
+    diff = float((actual - expected).abs().max().item())
+    if require_nonzero:
+        assert ref_max > 0.0, (
+            f"{prefix}vacuous parity check: expected tensor is identically zero"
+        )
+    if min_nonzero_fraction is not None:
+        nz_frac = float((expected != 0).sum().item()) / expected.numel()
+        assert nz_frac >= min_nonzero_fraction, (
+            f"{prefix}only {nz_frac:.1%} of expected entries are non-zero "
+            f"(required >= {min_nonzero_fraction:.1%})"
+        )
+    if ref_max == 0.0:
+        assert diff <= zero_atol, (
+            f"{prefix}expected all zeros, got max(|actual|)={diff:.3e} "
+            f"> {zero_atol:.3e}"
+        )
+        return
+    rel = diff / ref_max
+    assert rel <= rtol, (
+        f"{prefix}max_diff={diff:.3e}, ref_max={ref_max:.3e}, "
+        f"rel_err={rel:.3e} > rtol={rtol:.3e}"
+    )
 
 
 def elements_equal(a: Any, b: Any) -> bool:
@@ -74,7 +456,7 @@ def elements_equal(a: Any, b: Any) -> bool:
     if isinstance(a, deepwave.AuxiliaryState) and a.names != b.names:
         return False
     return len(tensors_a) == len(tensors_b) and all(
-        torch.equal(x, y) for x, y in zip(tensors_a, tensors_b)
+        torch.equal(x, y) for x, y in zip(tensors_a, tensors_b, strict=True)
     )
 
 
@@ -84,7 +466,7 @@ def c_backend_available(
     direction: str = "forward",
     accuracy: int = 2,
     dtype: torch.dtype = torch.float64,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> bool:
     """Whether the compiled ``propagator`` symbols exist in the loaded DLL.
 
@@ -92,110 +474,15 @@ def c_backend_available(
     helper that ``test_elastic_vti.py`` and ``test_viscoacoustic.py`` each used
     to define separately (identical except for the propagator name).
     """
+    del direction
     if device is None:
         device = torch.device("cpu")
     try:
-        deepwave._backend_utils.get_backend_function(
-            propagator, ndim, direction, accuracy, dtype, device
-        )
-    except AttributeError:
+        spec = _dw_spec.get_propagator_spec(propagator)
+        _dw_native.validate_compiled_target(spec, ndim, accuracy, dtype, device)
+    except (AttributeError, KeyError, ValueError, RuntimeError):
         return False
-    return True
-
-
-def _set_sources(
-    x_s: torch.Tensor,
-    freq: Union[int, float],
-    dt: Union[int, float],
-    nt: int,
-    dtype: Optional[torch.dtype] = None,
-    dpeak_time: float = 0.3,
-) -> dict[str, torch.Tensor]:
-    """Create sources with amplitudes that have randomly shifted start times."""
-    if not isinstance(x_s, torch.Tensor):
-        raise TypeError("x_s must be a torch.Tensor.")
-    if x_s.ndim != 3:
-        raise RuntimeError("x_s must have three dimensions.")
-    if not isinstance(freq, (int, float)):
-        raise TypeError("freq must be a number.")
-    if freq <= 0:
-        raise ValueError("freq must be positive.")
-    if not isinstance(dt, (int, float)):
-        raise TypeError("dt must be a number.")
-    if dt <= 0:
-        raise ValueError("dt must be positive.")
-    if not isinstance(nt, int):
-        raise TypeError("nt must be an int.")
-    if nt <= 0:
-        raise ValueError("nt must be positive.")
-    if dtype is not None and not isinstance(dtype, torch.dtype):
-        raise TypeError("dtype must be a torch.dtype.")
-    if dpeak_time < 0:
-        raise ValueError("dpeak_time must be non-negative.")
-
-    num_shots, num_sources_per_shot = x_s.shape[:2]
-    sources = {}
-    sources["amplitude"] = torch.zeros(num_shots, num_sources_per_shot, nt, dtype=dtype)
-
-    sources["locations"] = x_s
-
-    for shot in range(num_shots):
-        for source in range(num_sources_per_shot):
-            peak_time = 0.05 + torch.rand(1).item() * dpeak_time
-            sources["amplitude"][shot, source, :] = ricker(
-                freq,
-                nt,
-                dt,
-                peak_time,
-                dtype=dtype,
-            )
-    return sources
-
-
-def _set_coords(
-    num_shots: int,
-    num_per_shot: int,
-    nx: tuple[int, ...],
-    location: str = "top",
-) -> torch.Tensor:
-    """Create an array of coordinates at the specified location."""
-    if not isinstance(num_shots, int):
-        raise TypeError("num_shots must be an int.")
-    if num_shots <= 0:
-        raise ValueError("num_shots must be positive.")
-    if not isinstance(num_per_shot, int):
-        raise TypeError("num_per_shot must be an int.")
-    if num_per_shot <= 0:
-        raise ValueError("num_per_shot must be positive.")
-    if not isinstance(nx, (list, tuple)):
-        raise TypeError("nx must be a list or tuple.")
-    if not nx:
-        raise ValueError("nx must not be empty.")
-    for dim_size in nx:
-        if not isinstance(dim_size, int):
-            raise TypeError("nx elements must be integers.")
-        if dim_size <= 0:
-            raise ValueError("nx elements must be positive.")
-
-    ndim = len(nx)
-    coords = torch.zeros(num_shots, num_per_shot, ndim)
-    coords[..., 0] = torch.arange(num_shots * num_per_shot).reshape(
-        num_shots,
-        num_per_shot,
-    )
-    if location == "top":
-        pass
-    elif location == "bottom":
-        coords[..., 0] = float(nx[0] - 2) - coords[..., 0]
-    elif location == "middle":
-        coords[..., 0] += int(float(nx[0]) / 2)
-    else:
-        raise ValueError("unsupported location")
-
-    for dim in range(1, ndim):
-        coords[..., dim] = torch.round(torch.tensor(float(nx[dim]) / 2))
-
-    return coords.long()
+    return bool(spec.has_compiled_backend)
 
 
 def _shift(f: torch.Tensor, t_shift: float) -> torch.Tensor:
@@ -211,8 +498,8 @@ def direct_1d(
     x: torch.Tensor,
     x_s: torch.Tensor,
     dx: torch.Tensor,
-    dt: Union[int, float],
-    c: Union[int, float],
+    dt: int | float,
+    c: int | float,
     f: torch.Tensor,
 ) -> torch.Tensor:
     """Calculate receiver data using the 1D Green's function."""
@@ -229,8 +516,8 @@ def direct_2d_approx(
     x: torch.Tensor,
     x_s: torch.Tensor,
     dx: torch.Tensor,
-    dt: Union[int, float],
-    c: Union[int, float],
+    dt: int | float,
+    c: int | float,
     f: torch.Tensor,
 ) -> torch.Tensor:
     """Calculates the 2D Green's function approximation for wavefield at a location.
@@ -293,9 +580,9 @@ def scattered(
     x_s: torch.Tensor,
     x_p: torch.Tensor,
     dx: torch.Tensor,
-    dt: Union[int, float],
-    c: Union[int, float],
-    dc: Union[int, float],
+    dt: int | float,
+    c: int | float,
+    dc: int | float,
     f: torch.Tensor,
     ndim: int,
 ) -> torch.Tensor:
@@ -347,7 +634,7 @@ def scattered(
     return 2 * dc / c**3 * direct(x, x_p, dx, dt, c, du_pdt2)
 
 
-def _second_deriv(arr: torch.Tensor, dt: Union[int, float]) -> torch.Tensor:
+def _second_deriv(arr: torch.Tensor, dt: int | float) -> torch.Tensor:
     """Calculate the second derivative."""
     if not isinstance(arr, torch.Tensor):
         raise TypeError("arr must be a torch.Tensor.")
@@ -369,269 +656,16 @@ def _second_deriv(arr: torch.Tensor, dt: Union[int, float]) -> torch.Tensor:
     return d2dt2
 
 
-def compute_backend_parity_nt(nx, dx, min_speed, freq, dt, nt_add=0):
-    """Number of time steps for a backend-parity fixture.
-
-    Long enough for two round trips across the model at ``min_speed`` plus
-    a peak-time/frequency margin; falls back to 1500 m/s if ``min_speed``
-    is exactly zero (e.g. an all-zero velocity perturbation).
-    """
-    speed = min_speed if min_speed != 0 else 1500
-    nt = int((2 * torch.norm(nx.float() * dx) / speed + 0.1 + 2 / freq) / dt)
-    return nt + nt_add
-
-
-def _normalize_pml_width(pml_width: Union[int, list[int]], ndim: int) -> list[int]:
-    """Expand a scalar PML width into the ``2 * ndim`` per-side list expected."""
-    if isinstance(pml_width, int):
-        return [pml_width for _ in range(2 * ndim)]
-    return pml_width
-
-
-def _default_wavefield_size(
-    nx: torch.Tensor, pml_width: list[int], ndim: int
-) -> tuple[int, ...]:
-    """Default wavefield shape (excluding the shot dimension): model size plus PML."""
-    return tuple(nx[i] + pml_width[2 * i] + pml_width[2 * i + 1] for i in range(ndim))
-
-
-def _requires_grad_if_present(
-    tensors: Sequence[Optional[torch.Tensor]], requires_grad: bool
-) -> None:
-    """Set ``requires_grad`` in place on every non-``None`` tensor in ``tensors``."""
-    for t in tensors:
-        if t is not None:
-            t.requires_grad_(requires_grad)
-
-
-def _zero_scalar_style_wavefields(
-    provide_wavefields: bool,
-    wavefield_size: Optional[tuple[int, ...]],
-    num_shots: int,
-    ndim: int,
-    dtype: Optional[torch.dtype],
-    device: Optional[torch.device],
-    wavefield_0_requires_grad: bool,
-    wavefield_m1_requires_grad: bool,
-    psi_m1_requires_grad: bool,
-    zeta_m1_requires_grad: bool,
-) -> tuple[
-    Optional[torch.Tensor],
-    Optional[torch.Tensor],
-    list[Optional[torch.Tensor]],
-    list[Optional[torch.Tensor]],
-]:
-    """Build the zero wavefield_0/wavefield_m1/psi_m1/zeta_m1 set.
-
-    Shared by the scalar and scalar_born propagators' backend-parity tests.
-    scalar_born calls this twice per test (once for the background field, once
-    for the scattered field, with independent ``requires_grad`` flags and
-    variable names at the call site). ``psi_m1``/``zeta_m1`` are always
-    returned left-padded with ``None`` to length 3, matching the propagators'
-    fixed 3-slot (z, y, x) PML-memory-variable argument convention regardless
-    of ``ndim``.
-    """
-    if provide_wavefields:
-        assert wavefield_size is not None
-        wavefield_0 = torch.zeros(
-            num_shots, *wavefield_size, dtype=dtype, device=device
-        )
-        wavefield_m1 = torch.zeros_like(wavefield_0)
-        psi_m1: list[Optional[torch.Tensor]] = [
-            torch.zeros_like(wavefield_0) for _ in range(ndim)
-        ]
-        zeta_m1: list[Optional[torch.Tensor]] = [
-            torch.zeros_like(wavefield_0) for _ in range(ndim)
-        ]
-        wavefield_0.requires_grad_(wavefield_0_requires_grad)
-        wavefield_m1.requires_grad_(wavefield_m1_requires_grad)
-        for i in range(ndim):
-            psi_m1[i].requires_grad_(psi_m1_requires_grad)  # type: ignore[union-attr]
-            zeta_m1[i].requires_grad_(zeta_m1_requires_grad)  # type: ignore[union-attr]
-    else:
-        wavefield_0 = None
-        wavefield_m1 = None
-        psi_m1 = []
-        zeta_m1 = []
-
-    psi_m1 = [None] * (3 - len(psi_m1)) + psi_m1
-    zeta_m1 = [None] * (3 - len(zeta_m1)) + zeta_m1
-    return wavefield_0, wavefield_m1, psi_m1, zeta_m1
-
-
-def _build_multicomponent_sources(
-    key_order: list[str],
-    x_s: torch.Tensor,
-    freq: Union[int, float],
-    dt: Union[int, float],
-    nt: int,
-    dtype: Optional[torch.dtype],
-    device: Optional[torch.device],
-    ndim: int,
-    source_requires_grad: bool,
-) -> tuple[dict[str, Optional[torch.Tensor]], dict[str, Optional[torch.Tensor]]]:
-    """Build the per-component source amplitude/location dicts.
-
-    Shared by the acoustic and elastic velocity-stress propagators'
-    backend-parity tests. ``key_order`` fixes the returned dicts' key order --
-    which must match each propagator's keyword-argument order -- and
-    pre-populates every key with ``None``. A source is always created for the
-    "x" and "p" components; "y" is added when ``ndim >= 2`` and "z" when
-    ``ndim >= 3``.
-    """
-    source_amplitudes: dict[str, Optional[torch.Tensor]] = {
-        f"source_amplitudes_{k}": None for k in key_order
-    }
-    source_locations: dict[str, Optional[torch.Tensor]] = {
-        f"source_locations_{k}": None for k in key_order
-    }
-
-    def _add(component: str) -> None:
-        s = _set_sources(x_s, freq, dt, nt, dtype, dpeak_time=0.05)
-        s["amplitude"] = s["amplitude"].to(device)
-        s["amplitude"].requires_grad_(source_requires_grad)
-        source_amplitudes[f"source_amplitudes_{component}"] = s["amplitude"]
-        source_locations[f"source_locations_{component}"] = s["locations"]
-
-    _add("x")
-    _add("p")
-    if ndim >= 2:
-        _add("y")
-    if ndim >= 3:
-        _add("z")
-    return source_amplitudes, source_locations
-
-
-def _build_multicomponent_receivers(
-    key_order: list[str], x_r: Optional[torch.Tensor], ndim: int
-) -> dict[str, Optional[torch.Tensor]]:
-    """Build the per-component receiver-location dict.
-
-    Shared by the acoustic and elastic velocity-stress propagators'
-    backend-parity tests. Companion to :func:`_build_multicomponent_sources`:
-    same "x"/"p" always, "y" if ``ndim >= 2``, "z" if ``ndim >= 3``
-    convention, all pointed at the same ``x_r`` coordinates.
-    """
-    receiver_locations: dict[str, Optional[torch.Tensor]] = {
-        f"receiver_locations_{k}": None for k in key_order
-    }
-    receiver_locations["receiver_locations_x"] = x_r
-    receiver_locations["receiver_locations_p"] = x_r
-    if ndim >= 2:
-        receiver_locations["receiver_locations_y"] = x_r
-    if ndim >= 3:
-        receiver_locations["receiver_locations_z"] = x_r
-    return receiver_locations
-
-
-def _differentiate_with_zeros(
-    outputs: Sequence[torch.Tensor],
-    leaves: Sequence[torch.Tensor],
-    *,
-    create_graph: bool = False,
-) -> tuple[torch.Tensor, ...]:
-    """Differentiate fixed cotangents, representing disconnected derivatives as zero.
-
-    Draw for every output before selecting graph-connected ones. A custom
-    autograd Function may mark a mathematically constant output requires_grad,
-    while the eager expression has no graph for it; both must receive the
-    same cotangents for the outputs that actually depend on the inputs.
-    """
-    cotangents = [torch.randn_like(value.contiguous()) for value in outputs]
-    selected = [
-        (value, cotangent)
-        for value, cotangent in zip(outputs, cotangents)
-        if value.requires_grad
-    ]
-    if not selected:
-        return tuple(torch.zeros_like(leaf) for leaf in leaves)
-    active_outputs, active_cotangents = zip(*selected)
-    gradients = torch.autograd.grad(
-        active_outputs,
-        leaves,
-        grad_outputs=active_cotangents,
-        create_graph=create_graph,
-        allow_unused=True,
-    )
-    return tuple(
-        torch.zeros_like(leaf) if value is None else value
-        for leaf, value in zip(leaves, gradients)
-    )
-
-
-def compute_backend_parity_grad(
-    out: Sequence[torch.Tensor],
-    inputs: Sequence[Any],
-) -> tuple[torch.Tensor, ...]:
-    """Compare every primal output and every requested first derivative."""
-    return compute_backend_parity_grad_and_gradgrad(out, inputs, gradgrad=False)
-
-
-def compute_backend_parity_grad_and_gradgrad(
-    out: Sequence[torch.Tensor],
-    inputs: Sequence[Any],
-    gradgrad: bool,
-) -> tuple[torch.Tensor, ...]:
-    """Return all outputs, first derivatives, and optional second derivatives.
-
-    Graph connectivity is an implementation detail, not an equality condition.
-    Compare numerical derivatives, including exact zeros, so neither a detached
-    nonconstant output nor a constant-output offset escapes the comparison.
-    """
-    leaves = [p for p in inputs if isinstance(p, torch.Tensor) and p.requires_grad]
-    assert leaves, "no differentiable inputs tested"
-    grads = _differentiate_with_zeros(out, leaves, create_graph=gradgrad)
-    if not gradgrad:
-        return tuple(out) + grads
-    second = _differentiate_with_zeros(grads, leaves)
-    return tuple(out) + grads + second
-
-
-def run_python_vs_compiled_backend_parity(wrap, python_flag, atol=1e-8, rtol=1e-5):
-    """Run ``wrap`` under the Python and compiled backends and compare.
-
-    ``wrap`` must accept a single ``backend`` argument (the value to set
-    ``backend`` to, e.g. ``"eager"``) and return a tuple of tensors to compare
-    elementwise. Seeds are reset before each call so both backends draw the
-    same ``torch.randn_like`` cotangents.
-    """
-    torch.manual_seed(1)
-    out_python = wrap(python_flag)
-    torch.manual_seed(1)
-    out_compiled = wrap("compiled")
-    assert any(t.numel() for t in out_python), "no nonempty reference tensors compared"
-    torch.testing.assert_close(
-        tuple(out_compiled), tuple(out_python), atol=atol, rtol=rtol
-    )
-
-
-def assert_compiled_matches_eager_grad(f, args, compiled_backend="compiled", tol=1e-6):
-    """Compare compiled- and eager-backend gradients of ``f`` at ``args``.
-
-    ``f`` must accept ``(*args, backend)`` and return a tensor to sum
-    before differentiating. ``compiled_backend`` is the value passed for the
-    non-eager side (usually the default ``"compiled"``; some call sites pass
-    an explicit non-default mode instead, so this is a parameter, not
-    hardcoded).
-    """
-    g_c = torch.autograd.grad(f(*args, compiled_backend).sum(), args)
-    args2 = tuple(a.detach().requires_grad_(True) for a in args)
-    g_e = torch.autograd.grad(f(*args2, "eager").sum(), args2)
-    for a, b in zip(g_c, g_e):
-        assert (a - b).abs().max() < tol
-
-
 def assert_compiled_matches_eager_forward_and_grad(
     f, args, compiled_backend="compiled", tol=1e-6
 ):
     """Compare compiled- vs eager-backend forward output and full gradient tuple.
 
-    Unlike :func:`assert_compiled_matches_eager_grad`, this also checks the
-    forward output (relative to the eager output's max magnitude, matching
-    the gradient check's own relative-tolerance formula) and returns the
-    compiled-side gradient tuple ``g_c`` so callers can reuse it for a
-    downstream finite-difference arbitration. ``f`` must accept ``(*args,
-    backend)`` and return a tensor to sum before differentiating.
+    Checks both the forward output and every input gradient using scale-free
+    ``assert_strict_parity(..., require_nonzero=True)`` (no fixed ``atol`` or
+    unscaled floor) and returns the compiled-side gradient tuple ``g_c`` so
+    callers can reuse it for a downstream check. ``f`` must accept
+    ``(*args, backend)`` and return a tensor to sum before differentiating.
     ``compiled_backend`` is the value passed for the non-eager side (usually
     the default ``"compiled"``; some call sites pass an explicit non-default
     mode instead, so this is a parameter, not hardcoded).
@@ -641,9 +675,17 @@ def assert_compiled_matches_eager_forward_and_grad(
     args2 = tuple(a.detach().requires_grad_(True) for a in args)
     out_e = f(*args2, "eager")
     g_e = torch.autograd.grad(out_e.sum(), args2)
-    assert (out_c - out_e).abs().max() <= tol * out_e.abs().max()
-    for a, b in zip(g_c, g_e):
-        assert (a - b).abs().max() <= tol * b.abs().max().clamp_min(1e-300)
+    assert_strict_parity(
+        out_c, out_e, rtol=tol, require_nonzero=True, label="compiled_vs_eager/fwd"
+    )
+    for idx, (a, b) in enumerate(zip(g_c, g_e, strict=True)):
+        assert_strict_parity(
+            a,
+            b,
+            rtol=tol,
+            require_nonzero=True,
+            label=f"compiled_vs_eager/grad[{idx}]",
+        )
     return g_c
 
 
@@ -656,83 +698,36 @@ def assert_compiled_matches_eager_forward_and_grad_on_device(
     side runs on ``device``; the eager side always runs on CPU, and
     compiled-side outputs/gradients are moved to CPU before comparison.
     Returns the (still ``device``-resident) compiled-side gradient tuple
-    ``g_c`` so callers can reuse it for a downstream finite-difference
-    arbitration.
+    ``g_c`` so callers can reuse it for a downstream check.
     """
     out_c = f(*args, compiled_backend, device)
     g_c = torch.autograd.grad(out_c.sum(), args)
     args2 = tuple(a.detach().requires_grad_(True) for a in args)
     out_e = f(*args2, "eager")
     g_e = torch.autograd.grad(out_e.sum(), args2)
-    assert (out_c.cpu() - out_e).abs().max() <= tol * out_e.abs().max()
-    for a, b in zip(g_c, g_e):
-        assert (a.cpu() - b).abs().max() <= tol * b.abs().max().clamp_min(1e-300)
+    assert_strict_parity(
+        out_c.cpu(),
+        out_e,
+        rtol=tol,
+        require_nonzero=True,
+        label=f"compiled_vs_eager({device})/fwd",
+    )
+    for idx, (a, b) in enumerate(zip(g_c, g_e, strict=True)):
+        assert_strict_parity(
+            a.cpu(),
+            b,
+            rtol=tol,
+            require_nonzero=True,
+            label=f"compiled_vs_eager({device})/grad[{idx}]",
+        )
     return g_c
-
-
-def run_reciprocity_check(
-    models,
-    dx,
-    dt,
-    source_amplitudes,
-    src_comp,
-    rec_comp,
-    src_idx,
-    rec_idx,
-    loc_a,
-    loc_b,
-    prop_kwargs,
-    propagator,
-    receiver_kwarg="receiver_locations",
-    atol=5e-3,
-    source_comps=None,
-):
-    """Helper for test_reciprocity.
-
-    ``receiver_kwarg`` is the receiver-locations keyword prefix (default
-    ``"receiver_locations"``; the Born propagators' scattered-field
-    reciprocity check instead reads the background receivers, passed as
-    ``"bg_receiver_locations"``).
-
-    ``source_comps`` is the ``(src_comp, rec_comp)`` pair as the *source*
-    keywords spell them, where that differs from the receiver spelling. It
-    does on the scalar channel of the nine multi-channel propagators, whose
-    source is named for the quantity it injects (``_volume_rate`` or
-    ``_pressure_rate``) while the receiver is named for the field it records
-    (``_p``). ``None`` (the default) means the two sides spell the channel
-    the same way, which is true of every velocity channel.
-    """
-    src_src_comp, src_rec_comp = source_comps or (src_comp, rec_comp)
-    # Run 1: src_comp at A, rec_comp at B
-    kwargs1 = {
-        f"source_amplitudes{src_src_comp}": source_amplitudes,
-        f"source_locations{src_src_comp}": loc_a,
-        f"{receiver_kwarg}{rec_comp}": loc_b,
-    }
-
-    outputs1 = propagator(*models, list(dx), dt, **kwargs1, prop_kwargs=prop_kwargs)
-
-    rec1 = outputs1[rec_idx]
-
-    # Run 2: rec_comp at B, src_comp at A
-    kwargs2 = {
-        f"source_amplitudes{src_rec_comp}": source_amplitudes,
-        f"source_locations{src_rec_comp}": loc_b,
-        f"{receiver_kwarg}{src_comp}": loc_a,
-    }
-
-    outputs2 = propagator(*models, list(dx), dt, **kwargs2, prop_kwargs=prop_kwargs)
-
-    rec2 = outputs2[src_idx]
-
-    assert torch.allclose(rec1, rec2, atol=atol)
 
 
 def run_checkpoint_equivalence(
     model: torch.Tensor,
     call: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
     use_reentrant: bool,
-    atol: float = 1e-6,
+    atol: float = 0.0,
     rtol: float = 1e-5,
 ) -> None:
     """Assert that ``torch.utils.checkpoint`` does not change a gradient.
@@ -787,6 +782,15 @@ def run_checkpoint_equivalence(
     checkpointed = grad(checkpointed=True)
     # A non-trivial reference gradient ensures the comparison is meaningful.
     assert reference.norm() > 0
+    if atol == 0.0:
+        assert_strict_parity(
+            checkpointed,
+            reference,
+            rtol=rtol,
+            require_nonzero=True,
+            label="checkpoint gradient",
+        )
+        return
     if not torch.allclose(reference, checkpointed, atol=atol, rtol=rtol):
         error = (reference - checkpointed).abs()
         limit = atol + rtol * reference.abs()

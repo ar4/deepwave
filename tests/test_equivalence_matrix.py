@@ -506,15 +506,136 @@ def _case_elastic_p_source_equals_scalar(backend) -> None:
     assert rel < 1e-3, rel
 
 
+def _case_viscoelastic_q_scaling(backend) -> None:
+    """Large-Q viscoelastic -> elastic residual scales as O(1/Q)."""
+    _require(backend, "elastic", "viscoelastic")
+    n, nt, dt, freq = 24, 40, 0.0005, 25.0
+    lamb, mu, buoyancy = _iso_media(n)
+    src, sl, rl = _survey(n, nt, dt, freq)
+    common = {
+        "pml_width": 4,
+        "pml_freq": freq,
+        "accuracy": 4,
+        "backend": backend,
+    }
+    el = deepwave.elastic(
+        lamb,
+        mu,
+        buoyancy,
+        DX,
+        dt,
+        source_amplitudes_y=src,
+        source_locations_y=sl,
+        receiver_locations_y=rl,
+        **common,
+    ).receiver_amplitudes_y
+    qs = [50.0, 100.0, 200.0, 400.0, 800.0]
+    res = []
+    for q_val in qs:
+        q = torch.full((n, n), q_val, dtype=DTYPE)
+        ve = deepwave.viscoelastic(
+            lamb,
+            mu,
+            buoyancy,
+            q,
+            q,
+            DX,
+            dt,
+            q_freq=freq,
+            source_amplitudes_y=src,
+            source_locations_y=sl,
+            receiver_locations_y=rl,
+            **common,
+        ).receiver_amplitudes_y
+        res.append(((ve - el).norm() / el.norm()).item())
+    assert all(res[i + 1] < res[i] for i in range(len(res) - 1)), res
+    slope = float(np.polyfit(np.log(qs), np.log(res), 1)[0])
+    assert -1.15 < slope < -0.85, slope
+
+
+def _case_acoustic_vti_isotropic_limit(backend) -> None:
+    """Isotropic ``acoustic_vti`` (c11 == c33 == c13 == rho * v**2) == ``acoustic``.
+
+    Checks both forward receiver traces and gradients w.r.t. ``v`` and ``rho``
+    (composed through ``c11 = c13 = c33 = rho * v**2``, ``buoyancy = 1 / rho``)
+    so the isotropic limit is locked to machine precision in both directions.
+    """
+    from helpers import assert_strict_parity
+
+    _require(backend, "acoustic", "acoustic_vti")
+    n, nt, dt, freq = 24, 36, 0.0005, 25.0
+    torch.manual_seed(11)
+    v0 = 1500.0 + 80.0 * torch.rand(n, n, dtype=DTYPE)
+    rho0 = 1800.0 + 120.0 * torch.rand(n, n, dtype=DTYPE)
+    src, sl, rl = _survey(n, nt, dt, freq)
+    common = {
+        "pml_width": 4,
+        "pml_freq": freq,
+        "accuracy": 4,
+        "backend": backend,
+    }
+
+    v_ac = v0.clone().requires_grad_(True)
+    r_ac = rho0.clone().requires_grad_(True)
+    out_ac = deepwave.acoustic(
+        v_ac,
+        r_ac,
+        DX,
+        dt,
+        source_amplitudes_y=src,
+        source_locations_y=sl,
+        receiver_locations_p=rl,
+        **common,
+    ).receiver_amplitudes_p
+    gv_ac, gr_ac = torch.autograd.grad(out_ac.pow(2).sum(), (v_ac, r_ac))
+
+    v_vti = v0.clone().requires_grad_(True)
+    r_vti = rho0.clone().requires_grad_(True)
+    k_mod = r_vti * v_vti.square()
+    out_vti = deepwave.acoustic_vti(
+        k_mod,
+        k_mod,
+        k_mod,
+        1.0 / r_vti,
+        DX,
+        dt,
+        source_amplitudes_y=src,
+        source_locations_y=sl,
+        receiver_locations_p=rl,
+        **common,
+    ).receiver_amplitudes_p
+    gv_vti, gr_vti = torch.autograd.grad(out_vti.pow(2).sum(), (v_vti, r_vti))
+
+    assert_strict_parity(
+        out_vti, out_ac, rtol=1e-11, require_nonzero=True, label=f"avti_iso/{backend}/p"
+    )
+    assert_strict_parity(
+        gv_vti, gv_ac, rtol=1e-10, require_nonzero=True, label=f"avti_iso/{backend}/gv"
+    )
+    assert_strict_parity(
+        gr_vti, gr_ac, rtol=1e-10, require_nonzero=True, label=f"avti_iso/{backend}/gr"
+    )
+
+
 _CASES = {
     "scalar_born_zero_scatter": _case_scalar_born_zero_scatter,
     "acoustic_born_zero_scatter": _case_acoustic_born_zero_scatter,
     "elastic_born_zero_scatter": _case_elastic_born_zero_scatter,
     "acoustic_const_rho_equals_scalar": _case_acoustic_const_rho_equals_scalar,
+    "acoustic_vti_isotropic_limit": _case_acoustic_vti_isotropic_limit,
     "elastic_p_source_equals_scalar": _case_elastic_p_source_equals_scalar,
     "viscoacoustic_q_scaling": _case_viscoacoustic_q_scaling,
+    "viscoelastic_q_scaling": _case_viscoelastic_q_scaling,
     "scalar_accuracy_convergence": _case_scalar_accuracy_convergence,
 }
+
+
+_COMPILED_ONLY_CONTINUUM_CASES = frozenset(
+    {
+        "elastic_p_source_equals_scalar",
+        "scalar_accuracy_convergence",
+    }
+)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -524,7 +645,12 @@ def test_equivalence(case, backend) -> None:
 
     Each case asserts that a propagator, in a stated parameter limit, reduces to
     a simpler independently-tested propagator (or to zero) at the documented
-    tolerance. See the per-case helper docstrings for the physics and the pinned
-    residual levels.
+    tolerance. Large-grid continuum physics reductions run on the compiled
+    backend (compiled-vs-eager parity is established to 1e-12 separately).
     """
+    if backend == "eager" and case in _COMPILED_ONLY_CONTINUUM_CASES:
+        pytest.skip(
+            "Large continuum reduction runs on compiled; eager==compiled is "
+            "tested separately"
+        )
     _CASES[case](backend)

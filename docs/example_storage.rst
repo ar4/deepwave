@@ -11,8 +11,8 @@ device (e.g. GPU).
 
 To address this, Deepwave allows you to offload the storage of these intermediate wavefields to CPU memory or to disk, and optionally compress them. This can drastically reduce the peak memory usage on the compute device, enabling the processing of much larger models.
 
-The storage policy has three parts. You can set them one at a time, as
-individual keyword arguments to the propagator:
+The storage policy has four parts. Three can be set individually as keyword
+arguments to the propagator:
 
     - ``storage_mode``: Where to store the intermediate data. Options are ``"device"`` (default), ``"cpu"``, ``"disk"``, or ``"none"``.
     - ``storage_path``: The directory to use for disk storage. The default is
@@ -22,15 +22,22 @@ individual keyword arguments to the propagator:
       directory is a RAM-backed ``tmpfs`` much smaller than the disk, so using
       the default with ``storage_mode="disk"`` emits a one-time warning naming
       the directory it picked.
-    - ``storage_compression``: Whether to apply a **lossy** compression to
-      the stored wavefield history (default ``False``). It changes the model
-      gradient, by about 0.2-4% in 2-D and 0.2-8% in 3-D in relative L2
-      error; the keyword's name does not say so, which is why this does.
+    - ``storage_compression``: Whether to apply a **lossy** 8-bit block
+      compression to the stored wavefield history (default ``False``). It
+      changes the model gradient, by about 0.2-4% in 2-D and 0.2-8% in 3-D in
+      relative L2 error; the keyword's name does not say so, which is why this
+      does.
 
-or as one :class:`deepwave.Storage` object through ``storage=``, which is
-what this example does::
+or all four can be passed as one :class:`deepwave.Storage` object through
+``storage=``, which also supports reduced-precision ``bfloat16`` snapshots::
 
     policy = deepwave.Storage(mode="cpu", lossy_compression=True)
+    # Or half-precision bfloat16 snapshots (halves FP32 memory, ~0.1-0.4% gradient change):
+    bf16_policy = deepwave.Storage(mode="device", dtype=torch.bfloat16)
+
+``dtype=torch.bfloat16`` is mutually exclusive with ``lossy_compression=True``
+and composes with ``"device"``, ``"cpu"``, and ``"disk"`` modes with fused
+native conversion inside the compiled engine.
 
 The two spellings are equivalent, and neither is going away. The object is
 worth reaching for when the policy is a thing in its own right -- shared
@@ -66,8 +73,8 @@ which for this example's sizes, on a machine with a CUDA device, prints::
     nt 150 at dt 0.004 s -> 300 internal steps at 0.002 s (step_ratio 2, courant 0.6)
     pml_width (0, 20, 20, 20, 20, 20) at 25 Hz, max_vel 1500.0
     backend 'compiled' (backward 'compiled') on cuda:0, torch.float32
-    storage Storage(mode='cpu', path=None (resolved at call time), lossy_compression=True), lossy_compression_used True
-    memory at least 146.4 MB = 23.8 MB wavefields + 119.6 MB history + 3.0 MB gradient scratch + 0 B auxiliary states
+    storage Storage(mode='cpu', path=None (resolved at call time), lossy_compression=True, dtype=None), lossy_compression_used True
+    memory at least 143.5 MB = 23.8 MB wavefields + 116.6 MB history + 3.0 MB gradient scratch + 0 B auxiliary states
     no warnings
 
 ``cost.memory`` is the same breakdown as a dict, so
@@ -91,7 +98,7 @@ forward-only without exception.
 model gradient. It is an 8-bit block max-abs quantisation of the stored
 wavefield history: 8 cells per spatial dimension per block, one
 full-precision scale per block (``BLOCK_SIZE=8`` in
-``src/deepwave/simple_compress.c``). Measured relative L2 error against an
+``src/deepwave/native/dw_storage.c``). Measured relative L2 error against an
 uncompressed run is about **0.2-4% for 2-D problems and 0.2-8% for 3-D**.
 For a matched geometry 3-D is two to five times the 2-D error -- a 3-D block
 shares one scale across 512 cells against 64 in 2-D -- but the spread across
@@ -178,6 +185,12 @@ The interface for 3D propagation is consistent with 2D, but input tensors and co
         loss = loss_fn(out.receiver_amplitudes, observed_data)
         loss.backward()
         optimizer.step()
+
+Comparing the gradient computed with ``mode="cpu", lossy_compression=True``
+against exact ``mode="device"`` storage on a mid-depth slice shows the velocity
+anomaly clearly in both, with < 1% relative L2 difference:
+
+.. image:: example_storage.jpg
 
 Using ``mode="disk"`` works similarly, but writes data to temporary files in the policy's ``path``. This is the most memory-efficient option but may be slower due to disk I/O. Leaving ``path`` unset means the system temporary directory, which on many machines is a RAM-backed ``tmpfs`` smaller than the disk -- hence the one-time warning naming the directory it chose. ``out.info.storage.path`` reports which directory was actually used.
 

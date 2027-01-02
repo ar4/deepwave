@@ -18,7 +18,14 @@ addition to the vacuum cells, the medium parameters at the solid cells
 lying on the discrete surface are modified once, before time stepping, so
 the stress-free condition is satisfied adaptively for any Poisson's
 ratio -- markedly more accurate than the default improved vacuum method
-(IVM) at large Poisson's ratio, at no extra per-time-step cost. See
+(``surface_method="ivm"``) at large Poisson's ratio, at no extra per-time-step
+cost. Both ``"ivm"`` and ``"pm"`` run on the default compiled CPU/CUDA backend
+(pass ``backend="eager"`` only when you need second-order differentiation
+``create_graph=True`` or ``torch.compile(fullgraph=True)`` with
+``surface_method="pm"``). Note that ``surface_method="pm"`` requires solid
+cells below the vacuum (fluid regions with ``mu == 0`` raise
+:exc:`deepwave.DeepwaveValueError`; use the default ``"ivm"`` for marine
+fluid-solid models), and elastic propagators reject ``boundary="free"``. See
 :doc:`elastic` and :doc:`boundaries` for the full derivation and accuracy
 comparison.
 
@@ -34,7 +41,6 @@ its moveout::
         source_locations_y=source_locations,
         receiver_locations_y=receiver_locations,
         surface_method="pm",
-        backend="eager",
         pml_freq=freq,
     )
 

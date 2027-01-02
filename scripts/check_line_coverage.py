@@ -12,7 +12,7 @@ from pathlib import Path
 
 def check_report(path: Path) -> None:
     """Print both measurements and reject empty or insufficient statement data."""
-    totals = json.loads(path.read_text())["totals"]
+    totals = json.loads(path.read_text(encoding="utf-8"))["totals"]
     covered = totals["covered_lines"]
     statements = totals["num_statements"]
     if not isinstance(covered, int) or not isinstance(statements, int):

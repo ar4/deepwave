@@ -1,7 +1,7 @@
 Capability matrix
 ==================
 
-Deepwave's nine propagators share a common calling convention but do not all
+Deepwave's ten propagators share a common calling convention but do not all
 support the same options: which dimensionalities, which ``backend``
 values, which boundary faces, ``mpml_fraction``, ``surface_method``, batching
 (``torch.func.vmap``), second-order differentiation (``create_graph``),
@@ -10,27 +10,24 @@ below answer "does propagator X support Y?" in one place. Use this page once
 you already know which propagator you want, to check whether a specific
 option is available on it before relying on the combination.
 
-**Every shared option is accepted on every propagator.** ``mpml_fraction``,
-``surface_method``, ``q_freq``, ``q_n_mechanisms`` and ``q_band`` appear in
-all nine signatures, at the same default, so that a wrapper can forward
-one uniform set of keyword arguments to whichever propagator it was handed
-without first asking which options that propagator implements. The one
-exception is that ``viscoacoustic`` **requires** ``q_freq``
-(unless ``q_n_mechanisms > 1``, which requires ``q_band`` and rejects
-``q_freq``): a quality factor without the frequency it was specified at is
-not an attenuation model, so there is no default for a wrapper to forward. What the
-columns below report is therefore whether a **non-default value** is
-*acted on*: a value the propagator cannot act on raises a
-``DeepwaveValueError`` naming the option, the propagator, and the
-propagators that do implement it. That is the distinction the "yes"/"no"
-cells make.
+**Physics options belong to the propagators that implement them.** Shared
+discretisation, boundary, storage, and callback keywords appear on all ten
+propagators with the same defaults. Physics-specific options
+(``mpml_fraction``, ``surface_method``, ``q_freq``, ``q_n_mechanisms``,
+``q_band``) are accepted only on the propagators whose physics use them, and
+``deepwave.spec(name).supported_options`` reports the exact set for any
+propagator programmatically. On :mod:`deepwave.viscoacoustic` and
+:mod:`deepwave.viscoelastic`, ``q_freq`` is required when
+``q_n_mechanisms == 1`` and ``q_band`` is required when
+``q_n_mechanisms > 1``. The "yes"/"no" cells in the table below reflect this
+per-propagator support directly.
 
 The cells are per-option answers, **not an unrestricted product of rows and
-columns**. The backend selected for one option can rule out another. For
-example, ``elastic_born(mpml_fraction>0)`` uses eager under ``backend="auto"``;
-adding ``storage_mode="disk"``, lossy compression or a backward callback is
-then rejected because eager does not implement those facilities. The runtime
-guards decide the full call and raise rather than silently dropping an option.
+columns**. The backend selected for one option can rule out another — for
+example, requesting ``backend="eager"`` for a ``torch.func`` transform rules
+out native disk storage and lossy compression because eager does not implement
+those facilities. The runtime guards decide the full call and raise rather than
+silently dropping an option.
 
 **How this page stays accurate.** The generated table reads declared support
 from ``PropagatorSpec`` and the finite set of family contracts in
@@ -49,38 +46,27 @@ Status
     policy. It is a documentation label: ``experimental`` propagators are
     exported, documented and tested exactly like the others, and the
     interface promise Deepwave makes is identical on all
-    nine -- no call emits a warning about its own maturity, and nothing on
-    any of the nine is renamed, removed or reordered after ``0.1.0``. What
-    the label means is that the propagator has never appeared in a release,
-    so ``0.1.0`` is the first time real use meets its
-    design. The five propagators that have never appeared
-    in a release -- ``acoustic_born``, ``acoustic_vti``, ``viscoacoustic``,
-    ``elastic_born`` and ``elastic_vti`` -- are ``experimental``; the four released in
+    ten -- no call emits a warning about its own maturity. The six newer
+    propagators -- ``acoustic_born``, ``acoustic_vti``, ``viscoacoustic``,
+    ``elastic_born``, ``elastic_vti`` and ``viscoelastic`` -- are
+    ``experimental``; the four released in
     ``v0.0.27`` (``scalar``, ``scalar_born``, ``acoustic``, ``elastic``) are
-    ``stable``. The :mod:`deepwave.transducers` module and the
-    ``elastic``/``Elastic`` ``surface_method="pm"`` option are
-    ``provisional`` -- their shape may still be corrected, and never
-    without a release's notice -- but are not rows in this table
-    (``transducers`` is not a propagator; ``surface_method="pm"`` is one
-    option of the stable ``elastic`` propagator, not the whole propagator)
-    -- see :doc:`stability` for the full per-name list.
+    ``stable``. The :mod:`deepwave.transducers` and :mod:`deepwave.ops`
+    modules and the ``elastic``/``Elastic`` ``surface_method="pm"`` option are
+    ``provisional`` -- see :doc:`stability` for the full per-name list.
 
 mpml_fraction
     Implemented only by the propagators whose physics can actually provoke
-    the CFS-C-PML corner instability M-PML cures: the elastic family and
+    the CFS-C-PML corner instability M-PML cures: the elastic family
+    (``elastic``, ``elastic_born``, ``elastic_vti``, ``viscoelastic``) and
     ``acoustic_vti`` (the pseudo-acoustic reduction of ``elastic_vti``). The
     isotropic scalar/acoustic propagators -- including ``acoustic_born`` and
     ``viscoacoustic`` -- have no shear waves and no free-surface waveguide
-    mode (see :doc:`boundaries`), so there is nothing for it to cure there:
-    they accept ``mpml_fraction=0.0`` and raise ``DeepwaveValueError`` on anything
-    else. Where it is implemented it is not
-    always backend-uniform: ``elastic_born`` accepts the keyword but its
-    compiled M-PML *forward* kernel is not implemented yet, so ``mpml_fraction >
-    0`` there runs on the eager backend. ``backend="auto"`` selects it for
-    you (``out.info.backend`` then reads ``"eager"``); only
-    ``backend="compiled"``, which asserts that the compiled kernel ran,
-    raises. Every other ``mpml_fraction``-supporting propagator accepts it on every
-    backend.
+    mode (see :doc:`boundaries`), so they do not take an ``mpml_fraction``
+    keyword argument. Starting in Deepwave
+    ``0.2.0``, every ``mpml_fraction``-supporting propagator — including
+    ``elastic_born`` and ``viscoelastic`` — supports M-PML natively on both
+    compiled (CPU/CUDA) and eager backends.
 
 Storage modes
     ``storage_mode`` controls where wavefield snapshots needed for the
@@ -93,33 +79,29 @@ Storage modes
     propagator. Use ``backend="compiled"`` to require offload or compression;
     ``"auto"`` also selects it where all requested options have compiled
     implementations. The two Born families additionally reject every
-    differentiable input under ``storage_mode="none"``.
+    differentiable input under ``storage_mode="none"`` when gradients are
+    enabled; inside ``torch.no_grad()``, ``storage_mode="none"`` succeeds on
+    all ten propagators even if leaf model tensors have ``requires_grad=True``.
 
 Backends
-    ``backend="auto"`` (the default) selects native C/CUDA execution with
-    the explicit elastic-Born M-PML fallback described below. It does not
-    search backends for arbitrary option combinations or autodiff transforms.
-    Request ``backend="eager"`` explicitly for a supported eager-only case.
+    ``backend="auto"`` (the default) selects native C/CUDA execution for all
+    ten propagators (including ``viscoelastic``, ``elastic_born`` with
+    ``mpml_fraction > 0``, and 2-D/3-D ``elastic(surface_method="pm")``). It
+    does not search backends for arbitrary autodiff transforms. Request
+    ``backend="eager"`` explicitly for eager-only transforms.
 
-    Two things make that choice visible rather than hidden.
-    ``out.info.backend`` reports the backend that actually ran (never
-    ``"auto"``), which is machine-checkable inside a training loop or a
-    distributed worker, where a warning would not be seen. And
-    ``backend="compiled"`` turns the assumption into an assertion.
-
-    ``elastic_born`` with
-    ``mpml_fraction > 0`` is the automatic fallback implemented today, so ``"auto"`` resolves
-    to ``"eager"`` for that call and to the compiled backend for every other
-    ``elastic_born`` call. The selected backend's restrictions still apply;
-    for example, eager M-PML cannot be combined with native disk storage.
+    ``out.info.backend`` reports the concrete backend that actually ran (never
+    ``"auto"``), and ``backend="compiled"`` asserts native execution.
 
     ``backend="compiled"`` raises
     ``deepwave.DeepwaveNotImplementedError``, naming the propagator, dtype,
     ndim, device and the option at fault, wherever the compiled kernel is
     unavailable, rather than resolving around it the way ``"auto"`` does.
-    ``"torch_compile"`` (``torch.compile`` over the same eager
-    reference implementation) is available for every propagator, since it
-    only needs the eager reference kernels themselves to be traceable.
+    ``"torch_compile"`` (``torch.compile`` over the eager reference
+    implementation) is deprecated in ``0.2.0`` and scheduled for removal in
+    ``0.4.0``; use outer ``torch.compile(..., fullgraph=True)`` with
+    ``backend="auto"`` (or ``backend="eager"`` for eager-only transforms)
+    instead.
     Batching (``vmap``) and
     forward-mode AD (``jvp``) behave differently again on the compiled
     backend -- see those columns below.
@@ -157,41 +139,20 @@ Boundary faces accepted
     ``benchmarks/boundary_energy.py``.
 
 Batching (vmap)
-    ``torch.func.vmap`` over a propagator's property models (velocity, Lamé
-    parameters, stiffnesses) works on the eager backend for every propagator
-    except ``acoustic_born`` and ``elastic_born``, which currently reject
-    ``vmap`` over any of their model tensors outright. This is a real gap
-    relative to their non-Born siblings and to ``scalar_born``, which does
-    support it (see ``deepwave._common.check_inputs_not_vmapped``'s call
-    sites). The compiled backend never supports ``vmap`` -- the ``ctypes`` C/CUDA call
-    cannot operate on the batched tensors a transform produces -- and raises
-    an actionable error pointing at the eager backend instead.
+    ``torch.func.vmap`` (and composed ``vmap(grad(...))``) works natively on
+    both the compiled C/CUDA backend and the eager backend for all ten
+    propagators. Models, source amplitudes, and initial wavefields can be
+    vmapped in any combination; the compiled backend lowers the batch axis
+    directly into its multi-shot ``B * S`` kernel without a Python loop.
+    Vmapping integer source or receiver locations is rejected with
+    :class:`deepwave.DeepwaveNotImplementedError` (batch varying geometries
+    over the shot dimension instead).
 
-    What that covers is one model argument at a time: every model argument of
-    every propagator has been measured, one batched and the rest ordinary
-    tensors, including the ones that reach only part of the time step -- such
-    as ``elastic_vti``'s ``c55``, which enters the shear stresses alone and no
-    normal stress. ``tests/test_vmap_models.py`` runs
-    that whole matrix and checks each batched result against the equivalent
-    loop over the same models, so the claim above is not an assumption made
-    from the first model of each propagator.
-
-    What is **not** supported on any propagator, on any backend, is ``vmap``
-    over an input that is not a property model: source amplitudes and initial
-    wavefields raise ``NotImplementedError``, and batched locations fail
-    inside PyTorch's own transform machinery. Batch those over the shot
-    dimension the propagators already take instead.
-
-    Batching is also what makes ``max_vel`` necessary. ``max_vel`` has to be
-    given when a model that the maximum wave speed is computed from is batched
-    by ``torch.func.vmap``: a batched tensor stands for one model per batch
-    entry, so it has no single maximum, while ``max_vel`` is one number for the
-    whole call. Omitting it then raises an error naming ``max_vel=``. The table
-    below is that set, per propagator; batching any other model does not
-    require ``max_vel``, and a call that runs today keeps running. Under every
-    other ``torch.func`` transform
-    (``grad``, ``jacrev``, ``jvp``) the values stay readable, so nothing has to
-    be supplied.
+    ``max_vel`` must be supplied whenever a model that the maximum wave speed
+    is computed from is batched by ``torch.func.vmap``: a batched tensor has
+    no single scalar maximum, whereas ``max_vel`` pins one upper bound for the
+    whole call. Under ``grad``, ``jacrev``, and ``jvp`` the values stay
+    readable, so ``max_vel`` remains optional.
 
     .. list-table:: Models the maximum wave speed is read from
        :header-rows: 1
@@ -208,21 +169,17 @@ Batching (vmap)
        * - ``acoustic_born``
          - ``v``
        * - ``viscoacoustic``
-         - ``v``
+         - ``v``, ``q``
        * - ``acoustic_vti``
-         - ``c11``, ``c33``, ``buoyancy``
+         - ``c11``, ``c13``, ``c33``, ``buoyancy``
        * - ``elastic``
          - ``lamb``, ``mu``, ``buoyancy``
        * - ``elastic_born``
          - ``lamb``, ``mu``, ``buoyancy``
        * - ``elastic_vti``
-         - ``c11``, ``c33``, ``c55``, ``buoyancy``, and ``c66`` in 3-D
-
-    The anisotropic rows read fewer models than they take: ``c13`` does not
-    raise the bound these propagators use. The two Born
-    propagators in the table reject ``vmap`` over any model outright, as above,
-    so their rows say which models the maximum comes from without ``max_vel``
-    ever being the thing that stops such a call.
+         - ``c11``, ``c13``, ``c33``, ``c55``, ``buoyancy``, and ``c66`` in 3-D
+       * - ``viscoelastic``
+         - ``lamb``, ``mu``, ``buoyancy``, ``q_k``, ``q_s``
 
 Second-order (create_graph)
     Double-backward: differentiating a gradient again, which is what
@@ -258,20 +215,22 @@ Second-order (create_graph)
         second-order support may be added in a future release.
 
     ``backend="eager"`` is the other way out, at the eager backend's usual
-    cost in speed. Two of ``elastic``'s options are exceptions within a
-    supported propagator: ``mpml_fraction > 0`` and ``surface_method="pm"`` each
-    raise a ``NotImplementedError`` for double-backward on the compiled
-    backend, both naming ``backend="eager"`` as the alternative.
+    cost in speed. On ``elastic``, ``mpml_fraction > 0`` supports compiled
+    double-backward natively, while ``surface_method="pm"`` raises
+    :class:`deepwave.DeepwaveNotImplementedError` for double-backward on the
+    compiled backend and points at ``backend="eager"``.
 
 jvp (forward-mode AD)
     Works generically on every propagator's eager backend (plain
     differentiable PyTorch operations support forward-mode AD without any
     special-casing). On the compiled backend (what ``"auto"``, the default,
-    resolves to), only ``scalar``,
-    ``acoustic``, and ``elastic`` have a hand-derived Born-based ``jvp``
-    rule; the other six compiled propagators raise an actionable
-    ``RuntimeError`` pointing at ``backend="eager"`` instead of
-    PyTorch's generic, unhelpful "implement the jvp function" error.
+    resolves to), only ``scalar``, ``acoustic``, and ``elastic`` (with
+    ``surface_method="ivm"``) have a hand-derived Born-based ``jvp`` rule;
+    ``elastic(surface_method="pm")``, nested forward-mode / ``vmap(jvp)``
+    transforms, and the other seven compiled propagators raise an actionable
+    :exc:`deepwave.DeepwaveNotImplementedError` or
+    :exc:`deepwave.DeepwaveRuntimeError` pointing at ``backend="eager"``
+    instead of PyTorch's generic "implement the jvp function" error.
 
 Callbacks
     ``forward_callback`` is supported by every propagator (it has no
@@ -285,32 +244,55 @@ Callbacks
     ``scalar``-only capability, on both of ``scalar``'s backends. Every
     other propagator's ``backward_callback`` can only see the adjoint
     wavefield, not the forward one; use a ``forward_callback`` to record the
-    forward field instead. The argument that opts into it,
-    ``backward_callback_needs_forward_wavefield``, is *accepted* on all
-    nine so that a wrapper can forward one uniform keyword set, but only
-    at its default of ``False`` where the capability is missing: passing
-    ``True`` there raises :exc:`deepwave.DeepwaveNotImplementedError`.
-    ``deepwave.spec(propagator).has_forward_wavefield`` reports which
-    propagators implement it, without making a call. A ``backward_callback``
+    forward field instead. ``backward_callback_needs_forward_wavefield`` is
+    accepted on :func:`deepwave.scalar`; check
+    ``deepwave.spec(propagator).has_forward_wavefield`` to query support
+    without making a call. A ``backward_callback``
     fires on its usual schedule on every backend even when the output
     being differentiated turns out to be unused and autograd has only an
     undefined (identically zero) gradient to propagate: the adjoint
     wavefield it is given is then a tensor of zeros, never ``None``. See
     :class:`deepwave.CallbackState`.
 
-Not supported: outer ``torch.compile``, ``torch.export`` and CUDA graphs
-------------------------------------------------------------------------
+Outer ``torch.compile``, ``torch.export`` and CUDA graphs
+---------------------------------------------------------
 
-**Outer** ``torch.compile``, ``torch.export`` **and CUDA graphs are not
-supported.** Deepwave's compiled backend enters C/CUDA through ``ctypes``,
-which is opaque to Dynamo's tracer, to ``torch.export``'s graph capture and to
-CUDA-graph capture. Wrapping a propagator in ``torch.compile`` will graph-break
-at the call (at best) and is untested; ``torch.export`` cannot serialise it
-(it fails while tracing, on a data-dependent guard); capturing a propagator
-call into a CUDA graph is not supported. The ``backend="torch_compile"``
-**option** is different and is supported: it compiles Deepwave's own eager
-reference implementation (see the Backends section above). If you need a
-traceable propagator, use ``backend="eager"`` and expect it to be
-substantially slower.
+**Outer** ``torch.compile`` **(including** ``fullgraph=True`` **) is supported
+natively across all ten compiled propagators and all eight differentiable**
+:mod:`deepwave.ops` **primitives.** Deepwave registers pure-Python
+``torch.library.custom_op`` wrappers (with exact ``register_fake`` and
+``register_autograd`` rules, keeping ``libdeepwave_C.so`` free of ``libtorch``
+linkage) so TorchDynamo and TorchInductor can fuse surrounding neural networks,
+parameterisations, and misfit functions with native C/CUDA propagation without
+graph breaks:
+
+* Pass an explicit ``max_vel=`` so velocity-bound checks do not perform
+  data-dependent host reads during tracing.
+* Use ``storage_mode="device"`` (default, including
+  ``Storage(dtype=torch.bfloat16)`` and ``lossy_compression=True``) or
+  ``storage_mode="none"``, without Python callbacks or
+  ``surface_method="pm"``; those options fall back cleanly through a graph
+  break when ``fullgraph=False``.
+* Out-of-bounds and duplicate source/receiver locations are still enforced at
+  runtime inside a non-eliminable ``deepwave::validate_locations`` custom op
+  (unless ``check_inputs=False`` is passed for zero-synchronisation execution).
+* The deprecated ``backend="torch_compile"`` **option** (removal in ``0.4.0``)
+  is distinct: it compiles Deepwave's eager PyTorch reference kernels instead
+  of calling the compiled C/CUDA engine.
+
+**CUDA Graph capture** (``torch.cuda.CUDAGraph``) is supported across all ten
+compiled propagators (forward and forward+backward) and all differentiable
+:mod:`deepwave.ops` primitives when host-synchronising checks are disabled:
+pass explicit ``max_vel=`` and ``pml_freq=``, ``check_inputs=False``,
+``check_output_finite=False``, **integer (``torch.long``) or pre-built
+:class:`~deepwave.Hicks` locations** (floating-point location tensors on CUDA
+sync to check node alignment even with ``location_interpolation="none"``), and
+``storage_mode="device"`` (uncompressed, ``dtype=torch.bfloat16``, or
+``lossy_compression=True``) or ``storage_mode="none"``. Offload modes
+(``"cpu"`` / ``"disk"``) and host-synchronising checks cannot be captured.
+See :doc:`usage` for a minimal capture snippet.
+
+``torch.export`` is not supported for compiled propagators (it cannot serialise
+the C/CUDA ``ctypes`` dispatch).
 
 .. include:: _generated/capabilities_table.rst

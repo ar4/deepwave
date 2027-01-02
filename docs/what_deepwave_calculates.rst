@@ -48,6 +48,27 @@ forward recurrence, not a separately discretised continuous adjoint. This
 section states precisely what that does and does not guarantee. (For the forward
 scheme these gradients are adjoint to, see :doc:`discretisation`.)
 
+**Checklist for an exact discrete model gradient.** To make ``v.grad`` (or any
+other model-parameter gradient) match the exact derivative of the forward call
+to floating-point roundoff (for example, when comparing against
+``backend="eager"`` or finite differences):
+
+* ``out.info.step_ratio == 1`` (choose ``dt`` within the CFL limit so no
+  internal sub-stepping occurs, as the compiled default samples model
+  gradients every ``step_ratio * model_gradient_sampling_interval`` internal
+  steps);
+* ``model_gradient_sampling_interval == 1`` (the default);
+* lossless snapshot storage: default ``storage_mode="device"`` (or ``"cpu"`` /
+  ``"disk"``) with ``storage_compression=False`` and no
+  ``Storage(dtype=torch.bfloat16)``;
+* fixed numerical parameters: pass ``max_vel=`` and ``pml_freq=`` explicitly
+  so perturbing the model does not change the internal time step or PML
+  profile;
+* use ``torch.float64`` when checking tight tolerances.
+
+Source and initial-wavefield gradients remain exact discrete adjoints even
+when ``step_ratio > 1`` or ``model_gradient_sampling_interval > 1``.
+
 **Source and initial-wavefield gradients follow every internal step.** The
 gradients of the outputs with respect to the source amplitudes and initial
 wavefields (``wavefield_0``/``wavefield_m1`` and the
@@ -141,21 +162,17 @@ accumulating ``wfc_t[i] * w_store_1_t[i] * stride``. Consequently:
   valid ``nt`` values for an incomplete block. When no model requires a gradient there is nothing to
   sample and the interval is ignored.
 
-If you are validating model gradients against finite differences, do so at
-``step_ratio = 1``; ``tests/test_scalar.py`` includes an absolute
-finite-difference gradcheck that measures quadrature error for selected
-``step_ratio`` values and its disappearance at 1.
+Setting ``step_ratio = 1`` removes this quadrature error completely (yielding
+the exact discrete adjoint to machine precision).
 
 Finite-record sampling measurements
 -----------------------------------
 
-``tests/test_gradient_sampling_characterisation.py`` compares the default
-compiled model gradient with full eager differentiation on fixed 16-by-16
-float64 models, with 5 m spacing, 1 ms user sampling, internal stride two,
-fixed ``max_vel=3000`` and ``pml_freq=25``, and a tapered receiver-energy
-objective. All nine families have nonzero sensitivities. The entries below
-are relative gradient-norm errors, in percent, measured on the Linux CPU
-candidate. They describe this experiment rather than a universal error bound.
+Comparing the default compiled model gradient with full eager differentiation
+on 16-by-16 float64 models (5 m spacing, 1 ms user sampling, internal stride 2,
+fixed ``max_vel=3000`` and ``pml_freq=25``, tapered receiver-energy objective)
+shows how small the Nyquist-sampling error is in practice across all ten
+propagator families (relative gradient-norm error in percent):
 
 .. list-table:: Finite-record quadrature error (%)
    :header-rows: 1
@@ -286,16 +303,22 @@ comparisons against finite differences at the fastest cell, a corner, an edge,
 a source cell and a receiver cell.
 
 **Determinism and reproducibility.** On the compiled C/CUDA backend
-(``backend="compiled"``), Deepwave uses **no CUDA atomics anywhere** (there is
-no ``atomicAdd`` in any ``.cu`` kernel); gradient accumulation on the GPU is
-done with a fixed, data-independent traversal. The same care is taken in the
+(``backend="compiled"``), model-gradient accumulation on the GPU avoids
+cross-shot atomic contention by accumulating into per-shot buffers and
+reducing across shots in a fixed, data-independent traversal order (atomic
+adds are used only for sparse co-located source scatter and 1-D scalar
+relaxation-coefficient reductions, so duplicate/Hicks indices remain
+race-free). The same care is taken in the
 PyTorch operations around the kernels: every propagator pads its models out
 to the PML before stepping, and that padding is built so that its backward
 sums each edge cell's contributions in a fixed order rather than scattering
-them back with atomic adds. For an identical build of
-``libdeepwave_C.so``, an identical call configuration, and the same device,
-repeated runs on the compiled backend give **bitwise-reproducible GPU
-gradients**. This guarantee is narrow: it is not a claim that two different
+them back with atomic adds. For an identical build of ``libdeepwave_C.so``, an identical call
+configuration, non-overlapping source/receiver scatter indices, and the same
+device (without 1-D scalar ``ar`` atomic reductions), repeated runs on the
+compiled backend give **bitwise-reproducible GPU gradients** (overlapping
+co-located/Hicks source stencils and 1-D ``ar`` reductions use GPU
+``atomicAdd``, whose floating-point summation order can vary at the last bit).
+This guarantee is narrow: it is not a claim that two different
 devices, two different builds (different CUDA toolkit/driver versions or GPU
 architectures), or the ``eager``/``torch_compile`` Python
 backends agree with each other, or with the compiled backend, bitwise. Floating-point
@@ -344,18 +367,17 @@ face does not weaken another. See :doc:`boundaries` for the formula and limits.
 composes correctly with the propagators after the issue #120 fix: the scalar
 propagator's single-backward gradient is verified identical to the
 non-checkpointed gradient under **both** ``use_reentrant=True`` and
-``use_reentrant=False`` (see ``tests/test_scalar.py::test_checkpoint_gradient``).
+``use_reentrant=False`` (see ``tests/test_propagator_contracts.py::test_checkpoint_gradient``).
 *Double* backprop through a checkpoint requires ``use_reentrant=False``
 (reentrant checkpoint does not support double backward). The recommended,
-first-class memory lever is the built-in ``storage_mode`` (``"device"`` /
-``"cpu"`` / ``"disk"``); for long propagations, segmenting the run and
-wrapping each segment in ``torch.utils.checkpoint.checkpoint`` (reentrant) is
-also available -- see :ref:`gradient-checkpointing` in :doc:`usage`. For structured
-Jacobians on the fast (compiled) backend, forward-mode ``jvp`` /
-Born gives Jacobian **columns** and reverse-mode ``vjp`` / ``backward`` gives
-Jacobian **rows**; ``vmap`` over rows is currently eager-only
-(``backend="eager"``). See the ``torch.func`` example
-(:doc:`example_torch_func`) for the recipes.
+first-class memory levers are ``storage_mode`` (``"device"`` / ``"cpu"`` /
+``"disk"``) and Revolve binomial checkpointing (:func:`deepwave.checkpointing.revolve`);
+segmenting the run and wrapping each segment in ``torch.utils.checkpoint.checkpoint``
+is also available -- see :ref:`gradient-checkpointing` in :doc:`usage`. For structured
+Jacobians on the fast compiled backend, forward-mode ``jvp`` / Born gives
+Jacobian **columns**, reverse-mode ``vjp`` / ``backward`` gives Jacobian
+**rows**, and ``torch.func.vmap`` batches compiled propagators natively. See
+the ``torch.func`` example (:doc:`example_torch_func`) for the recipes.
 
 CPU threading and performance
 ------------------------------

@@ -1,0 +1,118 @@
+name: Scheduled Checks (Sanitizers & Linkcheck)
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"  # Weekly on Sunday 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sanitizers:
+    name: ASan+UBSan (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install clang
+        if: matrix.compiler == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
+        with:
+          key: sanitize-${{ matrix.compiler }}
+
+      - name: Install dependencies and build with DW_SANITIZE=ON
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install 'scikit-build-core>=1.2' cmake ninja pytest scipy sympy
+          pip install -e . --no-build-isolation -Cbuild-dir=build-asan \
+            -Ccmake.define.DW_SANITIZE=ON \
+            -Ccmake.define.CMAKE_C_COMPILER=${{ matrix.cc }} \
+            -Ccmake.define.CMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -Cbuild.tool-args=-j2
+
+      - name: Resolve ASan runtime library
+        run: |
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            echo "ASAN_LIB=$(gcc -print-file-name=libasan.so)" >> "$GITHUB_ENV"
+          else
+            echo "ASAN_LIB=$(clang -print-resource-dir)/lib/linux/libclang_rt.asan-x86_64.so" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run 388-case native sanitizer matrix across all 10 propagators
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_DYNAMIC: "true"
+        run: |
+          LD_PRELOAD="$ASAN_LIB /lib/x86_64-linux-gnu/libstdc++.so.6" \
+            python scripts/native_sanitizer_check.py --out native-sanitizer.json
+
+      - name: Run native ABI, storage, PML slabs, ops, viscoelastic, and stress suites under ASan+UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_DYNAMIC: "true"
+        run: |
+          LD_PRELOAD="$ASAN_LIB /lib/x86_64-linux-gnu/libstdc++.so.6" \
+            python -m pytest \
+              tests/test_native_abi.py \
+              tests/test_storage_bf16.py \
+              tests/test_pml_slabs.py \
+              tests/test_ops.py \
+              tests/test_viscoelastic.py \
+              tests/test_stress_edge_cases.py \
+              -m "not slow"
+
+      - name: Smoke-test Release x86 multiversioning build (${{ matrix.compiler }})
+        run: |
+          cmake -S . -B build-release-mv -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDW_SKIP_CUDA=ON \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          cmake --build build-release-mv -j2
+          vfmadd=$(objdump -d build-release-mv/libdeepwave_C.so | grep -c 'vfmadd' || true)
+          echo "vfmadd instructions: $vfmadd"
+          test "$vfmadd" -gt 1000
+
+  linkcheck:
+    name: Docs external linkcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install docs dependencies and run linkcheck
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install 'scikit-build-core>=1.2' cmake ninja
+          pip install -e '.[docs]' --no-build-isolation -Ccmake.define.DW_SKIP_CUDA=ON
+          python -m sphinx -b linkcheck docs _build/linkcheck

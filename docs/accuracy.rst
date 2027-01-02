@@ -128,7 +128,13 @@ resamples the sources and receivers accordingly. Providing a ``dt`` that is
 already at or below the CFL limit simply avoids that internal upsampling. The
 ``max_vel`` argument lets you fix :math:`v_\mathrm{max}` explicitly (useful for
 consistency across runs, or when using batched/``vmap`` models where the
-maximum cannot be read from the model).
+maximum cannot be read from the model). The required stability speed bound can
+exceed pointwise ``vp.max()``: attenuating propagators (``viscoacoustic``,
+``viscoelastic``) bound the higher unrelaxed speed even on homogeneous models,
+heterogeneous staggered propagators include the density-weighted spatial
+stencil at sharp contrasts, and VTI propagators include anisotropic stiffness
+bounds. Omit ``max_vel`` or inspect ``deepwave.plan(...).info.max_vel`` to
+obtain a valid bound.
 
 Putting it together
 -------------------
@@ -146,8 +152,12 @@ A typical workflow is:
    ``accuracy``, or reduce the source's high-frequency content.
 
 The helper functions :func:`deepwave.discretisation.cfl_condition` and
-:func:`deepwave.discretisation.cfl_condition_n` implement the CFL calculation and can
-be called directly if you wish to compute a suitable time step.
+:func:`deepwave.discretisation.cfl_condition_n` implement the CFL calculation
+and can be called directly if you wish to compute a suitable time step;
+:func:`deepwave.discretisation.critical_courant_number` returns the stencil
+limit :math:`C_\mathrm{crit}` for a given ``accuracy`` and ``propagator=``
+(taking no ``ndim`` argument, because dimensionality enters only through
+:math:`\sqrt{\sum_i 1/\Delta x_i^2}`).
 
 Compiler floating-point flags
 ------------------------------

@@ -25,7 +25,11 @@ routinely far below unit scale -- particle-velocity or strain-rate traces of
 :math:`10^{-8}` or smaller are unremarkable. With the rescaling, such data is
 normalised and compared exactly like unit-scale data, all the way down to the
 point where a trace's own peak amplitude underflows to exactly 0 in the
-working dtype.
+working dtype. Note, however, that the exact mathematical derivative
+:math:`\partial\,\mathrm{NCC}/\partial p` scales inversely with
+:math:`\|p\|_2`, so in ``float32`` the analytical gradient overflows
+``FLT_MAX`` once a trace's norm falls into the subnormal range below roughly
+:math:`3 \times 10^{-39}` (even though the forward value remains exact).
 
 Why the zero branch is a branch, not an epsilon
 -----------------------------------------------

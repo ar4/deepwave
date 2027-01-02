@@ -40,14 +40,12 @@ import pathlib
 import re
 import warnings
 from collections.abc import Callable, Iterator
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 import torch
-from helpers import c_backend_available
 
 import deepwave
-import deepwave._common
 import deepwave._engine
 from deepwave.wavelets import ricker
 
@@ -61,13 +59,7 @@ _CODE_BLOCK = re.compile(r"^(\s*)\.\.\s+code-block::\s+text\s*$")
 
 
 def _normalise(text: str) -> str:
-    """Normalise wrapping and Python's constructor-name qualification.
-
-    Python 3.9 reports ``__init__()`` where newer interpreters report
-    ``ClassName.__init__()``. Keep the exception type, parameter names and
-    argument counts intact: those are the useful migration instructions.
-    """
-    text = re.sub(r"\b[A-Za-z_]\w*\.__init__\b", "__init__", text)
+    """Normalise whitespace wrapping for prose comparison."""
     return " ".join(text.split())
 
 
@@ -474,26 +466,6 @@ def _trigger_step_ratio_warning() -> None:
     )
 
 
-def _trigger_cuda_non_default_stream() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("no CUDA device")
-    if not c_backend_available(
-        "scalar", accuracy=4, dtype=torch.float32, device=torch.device("cuda")
-    ):
-        pytest.skip("installed Deepwave library has no scalar CUDA kernel")
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        deepwave.scalar(
-            _v().float().cuda(),
-            _DX,
-            _DT,
-            source_amplitudes=_source().float().cuda(),
-            source_locations=_source_locations().cuda(),
-            receiver_locations=_receiver_locations().cuda(),
-            pml_freq=25.0,
-        )
-
-
 def _trigger_max_vel_batched_model() -> None:
     torch.func.vmap(
         lambda model: (
@@ -521,7 +493,6 @@ _TRIGGERS: dict[str, Callable[[], None]] = {
     "callback_state_required_arguments": _trigger_callback_state_required_arguments,
     "cfl_condition_n_signature": _trigger_cfl_condition_n_signature,
     "common_shim": _trigger_common_shim,
-    "cuda_non_default_stream": _trigger_cuda_non_default_stream,
     "empty_model": _trigger_empty_model,
     "hicks_default_dtype": _trigger_hicks_default_dtype,
     "hicks_keyword_only": _trigger_hicks_keyword_only,
@@ -572,15 +543,11 @@ def _messages(trigger: Callable[..., None], *args: Any) -> Iterator[str]:
     in this worker, which could make a later test see a warning it asserts is
     absent. Clearing without restoring turns one flaky file into two.
     """
-    saved_common = set(deepwave._common._warned_once_causes)
     saved_engine = set(deepwave._engine._warned_once_causes)
-    deepwave._common._warned_once_causes.clear()
     deepwave._engine._warned_once_causes.clear()
     try:
         yield from _collect(trigger, *args)
     finally:
-        deepwave._common._warned_once_causes.clear()
-        deepwave._common._warned_once_causes.update(saved_common)
         deepwave._engine._warned_once_causes.clear()
         deepwave._engine._warned_once_causes.update(saved_engine)
 
@@ -589,7 +556,7 @@ def _collect(trigger: Callable[..., None], *args: Any) -> Iterator[str]:
     """Runs ``trigger`` and yields every warning and raise it produced."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        raised: Optional[BaseException] = None
+        raised: BaseException | None = None
         try:
             trigger(*args)
         except pytest.skip.Exception:
@@ -652,14 +619,7 @@ def test_no_provenance_language_on_the_page() -> None:
 
 
 def test_every_deprecated_name_in_the_table_still_resolves() -> None:
-    """The renamed/deprecated table's shim modules all still work.
-
-    The table promises that nothing ``v0.0.27`` shipped has been removed,
-    save the auxiliary-field input keywords its last row records (covered by
-    ``auxiliary_state_input_keyword`` above). These are the three
-    whole-module promises; the per-argument rows are covered by
-    ``tests/test_deprecation_removal_versions.py``.
-    """
+    """The renamed/deprecated table's shim modules all still work."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", deepwave.DeepwaveFutureWarning)
         assert deepwave.location_interpolation.Hicks is deepwave.Hicks

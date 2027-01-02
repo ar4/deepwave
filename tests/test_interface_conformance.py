@@ -54,8 +54,8 @@ import pathlib
 import re
 import types
 import warnings
-from collections.abc import Mapping, Sequence
-from typing import Any, Callable, Optional
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import pytest
 import torch
@@ -78,6 +78,7 @@ MODULES: dict[str, type] = {
     "elastic": deepwave.Elastic,
     "elastic_born": deepwave.ElasticBorn,
     "elastic_vti": deepwave.ElasticVti,
+    "viscoelastic": deepwave.Viscoelastic,
 }
 
 FORMS = ("function", "module")
@@ -99,6 +100,8 @@ _MODEL_VALUES: dict[str, float] = {
     "rho": 2200.0,
     "drho": 0.0,
     "q": 40.0,
+    "q_k": 40.0,
+    "q_s": 30.0,
     "qp": 40.0,
     "qs": 30.0,
     "lamb": 2.0e9,
@@ -197,8 +200,8 @@ def _call(
     form: str = "function",
     ndim: int = 2,
     *,
-    survey: Optional[str] = "flat",
-    models: Optional[Sequence[torch.Tensor]] = None,
+    survey: str | None = "flat",
+    models: Sequence[torch.Tensor] | None = None,
     **overrides: Any,
 ) -> Any:
     """Runs ``name`` in ``form`` on a tiny problem, with ``overrides`` applied.
@@ -231,7 +234,6 @@ def _forget_once_per_process_warnings() -> None:
     and in both call forms is exactly the case that suppression hides, so it
     clears the record first.
     """
-    deepwave._common._warned_once_causes.clear()
     deepwave._engine._warned_once_causes.clear()
 
 
@@ -429,7 +431,7 @@ def test_mapping_and_flat_survey_forms_are_the_same_call(name: str, form: str) -
     assert flat.names == mapped.names
     left, right = _tensors(flat), _tensors(mapped)
     assert len(left) == len(right)
-    for a, b in zip(left, right):
+    for a, b in zip(left, right, strict=True):
         assert torch.equal(a, b), name
 
 
@@ -520,7 +522,7 @@ def test_nt_with_source_amplitudes_pads_or_truncates(
     assert hand.info.nt == nt
     left, right = _tensors(with_nt), _tensors(hand)
     assert len(left) == len(right)
-    for a, b in zip(left, right):
+    for a, b in zip(left, right, strict=True):
         assert torch.equal(a, b), name
 
 
@@ -542,7 +544,7 @@ def test_invalid_nt_with_source_amplitudes_uses_deepwave_error() -> None:
 @pytest.mark.parametrize("nt", [8, 12])
 @pytest.mark.parametrize("segments", [None, 2])
 def test_explicit_nt_preserves_source_gradient_link(
-    nt: int, segments: Optional[int]
+    nt: int, segments: int | None
 ) -> None:
     """Padding and truncation agree with an explicit record, including grads."""
     base = torch.full((32, 32), 1500.0, dtype=torch.float64)
@@ -562,7 +564,7 @@ def test_explicit_nt_preserves_source_gradient_link(
     }
 
     def run(
-        source: torch.Tensor, explicit_nt: Optional[int]
+        source: torch.Tensor, explicit_nt: int | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         model = base.clone().requires_grad_()
         source = source.clone().requires_grad_()
@@ -1140,7 +1142,7 @@ def test_run_info_fields_are_identical_across_propagators(form: str) -> None:
     declared = tuple(f.name for f in dataclasses.fields(deepwave.RunInfo))
     physics = ("q_freq", "q_band")
     compared = tuple(f for f in declared if f not in physics)
-    reference: Optional[dict[str, str]] = None
+    reference: dict[str, str] | None = None
     for name in PROPAGATORS:
         info = _quiet_call(name, form).info
         assert isinstance(info, deepwave.RunInfo)
@@ -1183,7 +1185,7 @@ def test_output_pytree_registration_round_trips(name: str, form: str) -> None:
     assert rebuilt.info == out.info
     assert isinstance(rebuilt.auxiliary_state, deepwave.AuxiliaryState)
     assert rebuilt.auxiliary_state.names == out.auxiliary_state.names
-    for a, b in zip(_tensors(rebuilt), _tensors(out)):
+    for a, b in zip(_tensors(rebuilt), _tensors(out), strict=True):
         assert a is b
 
 
@@ -1217,7 +1219,9 @@ def test_mismatched_model_shapes_raise_one_error(name: str) -> None:
     assert positional[-1] in message
 
 
-@pytest.mark.parametrize("attribute", ["dtype", "device"])
+@pytest.mark.parametrize(
+    "attribute", ["dtype", pytest.param("device", marks=pytest.mark.gpu)]
+)
 def test_mismatched_model_dtype_or_device_raises_one_error(attribute: str) -> None:
     """One model unlike the others is Deepwave's error, named after the call.
 
@@ -1344,25 +1348,12 @@ def test_zero_width_pml_face_warns_one_category(name: str, form: str) -> None:
 @pytest.mark.parametrize("form", FORMS)
 def test_pml_freq_above_nyquist_warns_the_same_way(name: str, form: str) -> None:
     """A ``pml_freq`` the time step cannot represent warns, never silently runs."""
-    with pytest.warns(UserWarning, match="Nyquist") as record:
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
         _call(name, form, pml_freq=1.0e6)
     assert any("Nyquist" in str(w.message) for w in record), [
         str(w.message) for w in record
     ]
-
-
-@pytest.mark.parametrize("name", PROPAGATORS)
-@pytest.mark.parametrize("form", FORMS)
-def test_deprecated_backend_spelling_only_on_released_propagators(
-    name: str, form: str
-) -> None:
-    """The four released APIs retain their alias; new APIs use backend."""
-    if name in {"scalar", "scalar_born", "acoustic", "elastic"}:
-        with pytest.warns(deepwave.DeepwaveFutureWarning, match="python_backend"):
-            _call(name, form, python_backend="eager")
-    else:
-        with pytest.raises(TypeError, match="python_backend"):
-            _call(name, form, python_backend="eager")
 
 
 # ---------------------------------------------------------------------------
@@ -1493,7 +1484,7 @@ def test_module_and_functional_compute_the_same_thing(name: str) -> None:
     functional = _quiet_call(name, "function")
     module = _quiet_call(name, "module")
     assert functional.names == module.names
-    for a, b in zip(_tensors(functional), _tensors(module)):
+    for a, b in zip(_tensors(functional), _tensors(module), strict=True):
         assert torch.equal(a, b), name
 
 
@@ -1581,7 +1572,9 @@ _AUTODOC = re.compile(r"^\s*\.\.\s+auto\w+::\s+([\w\.]+)", re.MULTILINE)
 
 def _documented_targets() -> tuple[set[str], str]:
     """Every autodoc target in ``docs/``, and the concatenated source."""
-    blob = "\n".join(path.read_text() for path in sorted(_DOCS.rglob("*.rst")))
+    blob = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(_DOCS.rglob("*.rst"))
+    )
     return set(_AUTODOC.findall(blob)), blob
 
 

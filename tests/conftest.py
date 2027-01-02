@@ -19,10 +19,26 @@ that the libraries pick them up.
 """
 
 import os
+import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+_COMPILE_NODEID_RE = re.compile(
+    r"(?:test_compile|torch_compile|fullgraph|python_backend)"
+)
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+
+@pytest.fixture(scope="session")
+def shared_mypy_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Shared per-worker incremental mypy cache for typing tests."""
+    return tmp_path_factory.mktemp("mypy_cache")
 
 
 @pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
@@ -37,16 +53,19 @@ def numerics_device(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_torch_compile_cache() -> None:
-    """Give each test its own Dynamo variants without changing compiler limits.
+def _isolate_torch_compile_cache(request: pytest.FixtureRequest) -> None:
+    """Reset Dynamo only on tests that actually invoke ``torch.compile``.
 
-    Shape/dtype variants from earlier tests can exhaust the shared code object's
-    recompile limit and silently turn a compiled reference into slow eager work.
-    Variants within one test still exercise PyTorch's configured cache policy.
+    Calling ``torch._dynamo.reset()`` unconditionally—or matching the bare
+    substring ``"compile"``, which accidentally hits every native
+    ``"compiled"`` backend test—adds avoidable overhead and discards
+    TorchInductor caches between unrelated tests.
     """
-    import torch._dynamo
+    nodeid = request.node.nodeid.lower()
+    if _COMPILE_NODEID_RE.search(nodeid):
+        import torch._dynamo
 
-    torch._dynamo.reset()
+        torch._dynamo.reset()
 
 
 @pytest.fixture(autouse=True)
@@ -89,70 +108,51 @@ def _chdir_to_tmp_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
 
 
-MANUAL_GRADCHECK_ANCHOR_MARKER = "manual_gradcheck_anchor"
-
-
-def _explicitly_named_files(config: pytest.Config) -> "set[str]":
-    """Absolute paths of the test files named directly on the command line.
-
-    A bare directory argument (``pytest tests/``) contributes nothing; only an
-    argument that resolves to a file, with or without a ``::nodeid`` suffix,
-    counts as naming that file explicitly.
-    """
-    base = Path(str(config.invocation_params.dir))
-    named = set()
-    for arg in config.args:
-        path = Path(str(arg).split("::")[0])
-        if not path.is_absolute():
-            path = base / path
-        if path.is_file():
-            named.add(str(path.resolve()))
-    return named
-
-
 def pytest_collection_modifyitems(
     config: pytest.Config,
     items: "list[pytest.Item]",
 ) -> None:
-    """Auto-mark the gradcheck family ``slow``; deselect the manual anchors.
-
-    The remaining finite-difference gradcheck tests are per-element Jacobian
-    checks and are far more expensive per test than anything else in the
-    suite. Marking them ``slow`` here, rather than decorating each function
-    individually, provides a fast-subset lever::
-
-        pytest -m "not slow"
-
-    Tests marked ``manual_gradcheck_anchor`` are deselected outright rather
-    than merely marked. They independently check small-call derivatives,
-    including shared errors that backend agreement can miss, and are kept
-    out of every automatic selection
-    (a marker alone would not achieve that: pytest's ``-m`` is a single
-    overwriting option, so any invocation passing its own ``-m`` -- e.g.
-    ``-m "not slow"`` -- would replace a global filter and collect them
-    again). They still run when the marker name is passed to ``-m``, or when
-    their file or a nodeid inside it is named directly on the command line.
-
-    See the ``markers`` registered in pyproject.toml.
-    """
-    anchors_requested = MANUAL_GRADCHECK_ANCHOR_MARKER in (config.option.markexpr or "")
-    named_files = _explicitly_named_files(config)
-    kept: list[pytest.Item] = []
-    deselected: list[pytest.Item] = []
+    """Filter narrow upstream warnings emitted inside supported PyTorch APIs."""
+    del config
+    known_torch_warnings = (
+        # Torch 2.4's own torch.utils.checkpoint recompute path calls the
+        # deprecated torch.cpu.amp.autocast even when CPU autocast is disabled.
+        pytest.mark.filterwarnings(
+            "ignore:`torch\\.cpu\\.amp\\.autocast\\(args\\.\\.\\.\\)` is "
+            "deprecated.*:FutureWarning:torch\\."
+        ),
+        # Newer PyTorch releases call deprecated torch.jit.script internally
+        # inside torch._decomp.decompositions_for_jvp during torch.func.jvp.
+        pytest.mark.filterwarnings(
+            "ignore:`torch\\.jit\\.script` is deprecated\\..*:FutureWarning:torch\\."
+        ),
+        # Torch 2.4 warns on pickle.loads (via torch.storage._load_from_bytes)
+        # and on explicit torch.load(..., weights_only=False) in serialisation
+        # round-trip tests; deepwave itself never calls torch.load.
+        pytest.mark.filterwarnings(
+            "ignore:You are using `torch\\.load` with `weights_only=False`.*:"
+            "FutureWarning:torch\\."
+        ),
+        pytest.mark.filterwarnings(
+            "ignore:You are using `torch\\.load` with `weights_only=False`.*:"
+            "FutureWarning:(tests\\.)?test_"
+        ),
+        # Newer Dynamo's VariableBuilder and meta_utils.safe_grad probe ``.grad``
+        # on non-leaf tensors while wrapping graph inputs; scoped strictly to
+        # torch._dynamo / torch._subclasses so any real non-leaf .grad access
+        # in Deepwave or tests still fails -W error.
+        pytest.mark.filterwarnings(
+            "ignore:The \\.grad attribute of a Tensor that is not a leaf Tensor "
+            "is being accessed.*:UserWarning:torch\\.(_dynamo|_subclasses)\\."
+        ),
+        # Torch 2.6 Inductor serialisation warning.
+        pytest.mark.filterwarnings(
+            "ignore:.*skipfiles_inline_module_allowlist.*:UserWarning"
+        ),
+    )
     for item in items:
-        if "gradcheck" in item.nodeid:
-            item.add_marker(pytest.mark.slow)
-        if (
-            item.get_closest_marker(MANUAL_GRADCHECK_ANCHOR_MARKER) is not None
-            and not anchors_requested
-            and str(Path(str(item.path)).resolve()) not in named_files
-        ):
-            deselected.append(item)
-        else:
-            kept.append(item)
-    if deselected:
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = kept
+        for warning_filter in known_torch_warnings:
+            item.add_marker(warning_filter)
 
 
 _xdist_worker = bool(os.environ.get("PYTEST_XDIST_WORKER"))
@@ -165,6 +165,9 @@ if _xdist_worker:
         "TORCHINDUCTOR_COMPILE_THREADS",
     ):
         os.environ.setdefault(_var, "1")
+    # Avoid OpenMP active spin-wait contention across parallel xdist workers.
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    os.environ.setdefault("GOMP_SPINCOUNT", "0")
 
 
 def pytest_configure(config: pytest.Config) -> None:

@@ -68,7 +68,7 @@ def _targets() -> list[tuple[str, int, str]]:
     """``(file, line, target)`` for every Deepwave cross-reference found."""
     found = []
     for path in _source_files():
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         for match in _ROLE.finditer(text):
             raw = match.group(2)
             # Sphinx normalises whitespace inside a role, so a target split

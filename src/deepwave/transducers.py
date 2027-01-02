@@ -55,12 +55,28 @@ seconds.
 
 import math
 from collections.abc import Sequence
-from typing import Optional, Union
 
 import torch
 
 from deepwave import _windows
-from deepwave._exceptions import DeepwaveValueError as _DeepwaveValueError
+from deepwave._engine.validation import (
+    check_strict_float as _check_strict_float,
+)
+from deepwave._engine.validation import (
+    check_strict_int as _check_strict_int,
+)
+from deepwave._engine.validation import (
+    irfft_grad_safe as _irfft_grad_safe,
+)
+from deepwave._engine.validation import (
+    values_readable as _values_readable,
+)
+from deepwave._exceptions import (
+    DeepwaveTypeError as _DeepwaveTypeError,
+)
+from deepwave._exceptions import (
+    DeepwaveValueError as _DeepwaveValueError,
+)
 
 __all__ = [
     "apply_delays",
@@ -75,33 +91,37 @@ __all__ = [
 ]
 
 
+def _validate_float_dtype(dtype: torch.dtype | None) -> torch.dtype:
+    resolved = torch.get_default_dtype() if dtype is None else dtype
+    if not isinstance(resolved, torch.dtype) or not resolved.is_floating_point:
+        raise _DeepwaveTypeError(
+            f"dtype must be a floating-point torch.dtype or None, got {dtype!r}."
+        )
+    return resolved
+
+
 def _point_window(
     n: int,
     kind: str,
-    dtype: Optional[torch.dtype] = None,
-    device: Optional[torch.device] = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Per-point window weights for an ``n``-point element.
-
-    Shared by :func:`window_weights` and the element builders' ``window``
-    parameter.
-    """
+    n = _check_strict_int(n, "n")
     if n < 1:
         raise _DeepwaveValueError("n must be at least 1.")
+    resolved_dtype = _validate_float_dtype(dtype)
     if n == 1:
-        _windows.canonicalize(kind)  # validate even on the n=1 short-circuit
-        return torch.ones(1, dtype=dtype, device=device)
-
-    k = torch.arange(float(n), dtype=dtype, device=device)
-    x = 2 * k / (n - 1) - 1  # symmetric coordinate: 0 at centre, +-1 at edges
-    return _windows.weights(x, kind)
+        _windows.canonicalize(kind)
+        return torch.ones(1, dtype=resolved_dtype, device=device)
+    k = torch.arange(float(n), dtype=resolved_dtype, device=device)
+    return _windows.weights(2 * k / (n - 1) - 1, kind)
 
 
 def window_weights(
     n: int,
     kind: str = _windows.DEFAULT,
-    dtype: Optional[torch.dtype] = None,
-    device: Optional[torch.device] = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
     """Return per-point window (apodisation) weights for an ``n``-point element.
 
@@ -131,44 +151,128 @@ def window_weights(
     return _point_window(n, kind, dtype=dtype, device=device)
 
 
+_MAX_ELEMENT_POINTS = 10_000_000
+
+
 def _as_tensor(
-    x: Union[Sequence[float], torch.Tensor],
+    x: Sequence[float] | torch.Tensor,
     dtype: torch.dtype,
-    device: Optional[torch.device] = None,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
-    value = torch.as_tensor(x, dtype=dtype, device=device)
+    if isinstance(x, (str, bytes)):
+        raise _DeepwaveTypeError(
+            "geometry coordinates and directions must be a sequence of numbers "
+            "or a Tensor."
+        )
+    if isinstance(x, torch.Tensor):
+        if x.dtype is torch.bool or x.is_complex():
+            raise _DeepwaveTypeError(
+                "geometry coordinates and directions must be real numeric, "
+                f"got {x.dtype}."
+            )
+    elif isinstance(x, Sequence) and any(
+        isinstance(v, (bool, str, bytes, complex)) for v in x
+    ):
+        raise _DeepwaveTypeError(
+            "geometry coordinates and directions must be real numbers."
+        )
+    try:
+        value = torch.as_tensor(x, dtype=dtype, device=device)
+    except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+        raise _DeepwaveTypeError(
+            "geometry coordinates and directions must be a sequence of real numbers "
+            "or a real numeric torch.Tensor."
+        ) from exc
     if not bool(torch.isfinite(value).all()):
         raise _DeepwaveValueError("geometry coordinates and directions must be finite.")
     return value
 
 
-def _device_of(x: Union[Sequence[float], torch.Tensor]) -> Optional[torch.device]:
-    """The device of ``x`` if it is a tensor, else ``None`` (PyTorch default/CPU).
+def _safe_unit_vector(v: torch.Tensor, name: str) -> torch.Tensor:
+    """Scale-invariant normalisation safe against vector_norm over/underflow."""
+    scale = v.detach().abs().max()
+    if scale == 0:
+        raise _DeepwaveValueError(f"{name} must be non-zero.")
+    scaled = v / scale
+    unit: torch.Tensor = scaled / torch.linalg.vector_norm(scaled)
+    return unit
 
-    Element builders thread this device through every internally constructed
-    tensor so that, e.g., a ``centre`` given on CUDA yields locations on CUDA.
-    """
-    return x.device if isinstance(x, torch.Tensor) else None
+
+def _device_of(*xs: Sequence[float] | torch.Tensor) -> torch.device | None:
+    for x in xs:
+        if isinstance(x, torch.Tensor):
+            return x.device
+    return None
+
+
+def _validate_spacing(spacing: float) -> float:
+    return _check_strict_float(spacing, "spacing", positive=True)
+
+
+def _checked_count(ratio: float, label: str = "element point count") -> int:
+    if not math.isfinite(ratio) or ratio > _MAX_ELEMENT_POINTS:
+        raise _DeepwaveValueError(
+            f"{label} exceeds maximum supported tessellation size "
+            f"({_MAX_ELEMENT_POINTS}); increase spacing or reduce element size."
+        )
+    return math.ceil(ratio)
 
 
 def _n_points_for_length(length: float, spacing: float) -> int:
-    """Number of points so that consecutive spacing is <= ``spacing``."""
-    if not math.isfinite(spacing) or spacing <= 0:
-        raise _DeepwaveValueError("spacing must be positive and finite.")
-    if not math.isfinite(length) or length < 0:
-        raise _DeepwaveValueError("length must be finite and non-negative.")
-    if length <= 0:
-        return 1
-    return math.ceil(length / spacing) + 1
+    spacing = _validate_spacing(spacing)
+    length = _check_strict_float(length, "length", non_negative=True)
+    return 1 if length <= 0 else _checked_count(length / spacing) + 1
+
+
+def _radial_window(
+    fracs: Sequence[float],
+    kind: str,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    return _windows.weights(torch.as_tensor(fracs, dtype=dtype, device=device), kind)
+
+
+def _orthonormal_basis(normal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    ref = torch.zeros(3, dtype=normal.dtype, device=normal.device)
+    ref[int(normal.abs().argmin())] = 1.0
+    u = _safe_unit_vector(torch.linalg.cross(normal, ref), "normal")
+    w = _safe_unit_vector(torch.linalg.cross(normal, u), "normal")
+    return u, w
+
+
+def _ring_radii(max_radius: float, spacing: float) -> list[float]:
+    spacing = _validate_spacing(spacing)
+    n_rings = (
+        _checked_count(max_radius / spacing, "ring count") if max_radius > 0 else 0
+    )
+    if not n_rings:
+        return [0.0]
+    # Fast O(1) area upper bound before summing exact per-ring counts so huge
+    # radii cannot bypass _MAX_ELEMENT_POINTS or spend time iterating rings.
+    if (math.pi * (max_radius / spacing) ** 2) > _MAX_ELEMENT_POINTS:
+        raise _DeepwaveValueError(
+            f"element point count exceeds maximum supported tessellation size "
+            f"({_MAX_ELEMENT_POINTS}); increase spacing or reduce radius."
+        )
+    radii = [max_radius * i / n_rings for i in range(n_rings + 1)]
+    total = 1 + sum(max(3, math.ceil(2.0 * math.pi * r / spacing)) for r in radii[1:])
+    if total > _MAX_ELEMENT_POINTS:
+        raise _DeepwaveValueError(
+            f"element point count ({total}) exceeds maximum supported "
+            f"tessellation size ({_MAX_ELEMENT_POINTS}); increase spacing or "
+            "reduce radius."
+        )
+    return radii
 
 
 def line_element(
-    centre: Union[Sequence[float], torch.Tensor],
-    direction: Union[Sequence[float], torch.Tensor],
+    centre: Sequence[float] | torch.Tensor,
+    direction: Sequence[float] | torch.Tensor,
     length: float,
     spacing: float = 1.0,
     window: str = "rect",
-    dtype: Optional[torch.dtype] = None,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tessellate a straight line-segment aperture (2-D or 3-D).
 
@@ -200,36 +304,31 @@ def line_element(
         to apply ``weights`` silently changes the beam pattern.
 
     """
-    dtype = dtype or torch.get_default_dtype()
-    if length < 0:
-        raise _DeepwaveValueError(f"length must be non-negative, got {length}.")
-    device = _device_of(centre)
+    dtype = _validate_float_dtype(dtype)
+    length = _check_strict_float(length, "length", non_negative=True)
+    device = _device_of(centre, direction)
     centre_t = _as_tensor(centre, dtype, device)
     direction_t = _as_tensor(direction, dtype, device)
     if centre_t.shape != direction_t.shape or centre_t.dim() != 1:
         raise _DeepwaveValueError("centre and direction must be 1-D of equal length.")
-    norm = torch.linalg.vector_norm(direction_t)
-    if norm == 0:
-        raise _DeepwaveValueError("direction must be non-zero.")
-    unit = direction_t / norm
-
+    unit = _safe_unit_vector(direction_t, "direction")
     n = _n_points_for_length(length, spacing)
-    if n == 1:
-        offsets = torch.zeros(1, dtype=dtype, device=device)
-    else:
-        offsets = torch.linspace(-length / 2, length / 2, n, dtype=dtype, device=device)
+    offsets = (
+        torch.zeros(1, dtype=dtype, device=device)
+        if n == 1
+        else torch.linspace(-length / 2, length / 2, n, dtype=dtype, device=device)
+    )
     locations = centre_t.unsqueeze(0) + offsets.unsqueeze(1) * unit.unsqueeze(0)
-    weights_t = _point_window(n, window, dtype=dtype, device=device)
-    return locations, weights_t
+    return locations, _point_window(n, window, dtype=dtype, device=device)
 
 
 def arc_element(
-    centre_of_curvature: Union[Sequence[float], torch.Tensor],
+    centre_of_curvature: Sequence[float] | torch.Tensor,
     radius: float,
     angles: Sequence[float],
     spacing: float = 1.0,
     window: str = "rect",
-    dtype: Optional[torch.dtype] = None,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Tessellate a circular-arc aperture (2-D only).
 
@@ -244,9 +343,10 @@ def arc_element(
     A curved array focused at a point is obtained by placing an arc of the
     desired radius about that focal point.
 
-    For a *full* circle (an angular span that is an integer multiple of
-    :math:`2\pi`) the final sample would coincide with the first; the duplicated
-    seam point is dropped so every returned cell is distinct.
+    For a *full* circle (an angular span of :math:`2\pi`) the final sample
+    would coincide with the first; the duplicated seam point is dropped so
+    every returned cell is distinct. Spans greater than :math:`2\pi` are
+    rejected because multi-revolution arcs would overlap.
 
     Args:
         centre_of_curvature: The centre of the circle the arc lies on, shape
@@ -270,70 +370,45 @@ def arc_element(
         silently changes the beam pattern.
 
     """
-    dtype = dtype or torch.get_default_dtype()
+    dtype = _validate_float_dtype(dtype)
     device = _device_of(centre_of_curvature)
     centre_t = _as_tensor(centre_of_curvature, dtype, device)
     if centre_t.shape != (2,):
         raise _DeepwaveValueError(
-            "arc_element is 2-D: centre_of_curvature must have shape [2].",
+            "arc_element is 2-D: centre_of_curvature must have shape [2]."
         )
+    if not isinstance(angles, Sequence) or isinstance(angles, (str, bytes)):
+        raise _DeepwaveTypeError("angles must be a sequence (theta_start, theta_end).")
     if len(angles) != 2:
         raise _DeepwaveValueError("angles must be (theta_start, theta_end).")
-    if not math.isfinite(radius) or radius <= 0:
-        raise _DeepwaveValueError("radius must be positive and finite.")
-
-    theta0, theta1 = float(angles[0]), float(angles[1])
-    if not math.isfinite(theta0) or not math.isfinite(theta1):
-        raise _DeepwaveValueError("angles must be finite.")
-    arc_length = radius * abs(theta1 - theta0)
-    n = _n_points_for_length(arc_length, spacing)
-    # A full circle (angular span an integer multiple of 2*pi) closes on itself,
-    # so the last sample coincides with the first; drop the duplicated seam point
-    # to keep every cell distinct (a repeated source/receiver location).
-    span_mod = abs(theta1 - theta0) % (2 * math.pi)
-    full_circle = n > 1 and min(span_mod, 2 * math.pi - span_mod) < 1e-9
+    radius = _check_strict_float(radius, "radius", positive=True)
+    theta0 = _check_strict_float(angles[0], "angles[0]")
+    theta1 = _check_strict_float(angles[1], "angles[1]")
+    span = abs(theta1 - theta0)
+    if span > 2 * math.pi + 1e-9:
+        raise _DeepwaveValueError(
+            "arc_element angular span |theta_end - theta_start| must be <= "
+            f"2*pi (multi-revolution arcs would overlap), got {span}."
+        )
+    n = _n_points_for_length(radius * span, spacing)
+    full_circle = n > 1 and abs(span - 2 * math.pi) < 1e-9
     theta = torch.linspace(theta0, theta1, n, dtype=dtype, device=device)
     if full_circle:
         theta = theta[:-1]
         n -= 1
-    offsets = torch.stack(
-        [radius * torch.cos(theta), radius * torch.sin(theta)],
-        dim=1,
+    offsets = torch.stack([radius * torch.cos(theta), radius * torch.sin(theta)], dim=1)
+    return centre_t.unsqueeze(0) + offsets, _point_window(
+        n, window, dtype=dtype, device=device
     )
-    locations = centre_t.unsqueeze(0) + offsets
-    weights_t = _point_window(n, window, dtype=dtype, device=device)
-    return locations, weights_t
-
-
-def _orthonormal_basis(
-    normal: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Two unit vectors spanning the plane perpendicular to ``normal`` (3-D)."""
-    # Pick the axis least aligned with normal to avoid degeneracy.
-    ref = torch.zeros(3, dtype=normal.dtype, device=normal.device)
-    ref[int(normal.abs().argmin())] = 1.0
-    u = torch.linalg.cross(normal, ref)
-    u = u / torch.linalg.vector_norm(u)
-    w = torch.linalg.cross(normal, u)
-    w = w / torch.linalg.vector_norm(w)
-    return u, w
-
-
-def _ring_radii(max_radius: float, spacing: float) -> list[float]:
-    """Radii of concentric rings (including 0) covering a disc of radius R."""
-    if not math.isfinite(spacing) or spacing <= 0:
-        raise _DeepwaveValueError("spacing must be positive and finite.")
-    n_rings = math.ceil(max_radius / spacing) if max_radius > 0 else 0
-    return [max_radius * i / n_rings for i in range(n_rings + 1)] if n_rings else [0.0]
 
 
 def disc_element(
-    centre: Union[Sequence[float], torch.Tensor],
+    centre: Sequence[float] | torch.Tensor,
     radius: float,
-    normal: Union[Sequence[float], torch.Tensor],
+    normal: Sequence[float] | torch.Tensor,
     spacing: float = 1.0,
     window: str = "rect",
-    dtype: Optional[torch.dtype] = None,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tessellate a flat circular-disc aperture (3-D).
 
@@ -365,48 +440,43 @@ def disc_element(
         silently changes the beam pattern.
 
     """
-    dtype = dtype or torch.get_default_dtype()
-    device = _device_of(centre)
+    dtype = _validate_float_dtype(dtype)
+    device = _device_of(centre, normal)
     centre_t = _as_tensor(centre, dtype, device)
     normal_t = _as_tensor(normal, dtype, device)
     if centre_t.shape != (3,) or normal_t.shape != (3,):
         raise _DeepwaveValueError(
             "disc_element is 3-D: centre and normal need shape [3]."
         )
-    if not math.isfinite(radius) or radius <= 0:
-        raise _DeepwaveValueError("radius must be positive and finite.")
-    normal_norm = torch.linalg.vector_norm(normal_t)
-    if normal_norm == 0:
-        raise _DeepwaveValueError("normal must be non-zero.")
-    nrm = normal_t / normal_norm
-    u, w = _orthonormal_basis(nrm)
+    radius = _check_strict_float(radius, "radius", positive=True)
+    u, w = _orthonormal_basis(_safe_unit_vector(normal_t, "normal"))
 
-    points = []
-    radial_frac = []
+    points, radial_frac = [], []
     for r in _ring_radii(radius, spacing):
         if r == 0:
             points.append(centre_t)
             radial_frac.append(0.0)
             continue
-        n_on_ring = max(1, math.ceil(2 * math.pi * r / spacing))
+        # Require at least 3 evenly spaced points on any non-zero ring so both
+        # the centroid and the 2-D second-moment tensor remain axisymmetric.
+        n_on_ring = max(3, math.ceil(2 * math.pi * r / spacing))
         for j in range(n_on_ring):
             psi = 2 * math.pi * j / n_on_ring
-            offset = r * (math.cos(psi) * u + math.sin(psi) * w)
-            points.append(centre_t + offset)
+            points.append(centre_t + r * (math.cos(psi) * u + math.sin(psi) * w))
             radial_frac.append(r / radius)
-    locations = torch.stack(points, dim=0)
-    weights_t = _radial_window(radial_frac, window, dtype, device)
-    return locations, weights_t
+    return torch.stack(points, dim=0), _radial_window(
+        radial_frac, window, dtype, device
+    )
 
 
 def bowl_element(
-    apex: Union[Sequence[float], torch.Tensor],
+    apex: Sequence[float] | torch.Tensor,
     radius: float,
     diameter: float,
-    focus: Union[Sequence[float], torch.Tensor],
+    focus: Sequence[float] | torch.Tensor,
     spacing: float = 1.0,
     window: str = "rect",
-    dtype: Optional[torch.dtype] = None,
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tessellate an axisymmetric focused-bowl aperture (3-D).
 
@@ -449,78 +519,81 @@ def bowl_element(
         silently changes the beam pattern.
 
     """
-    dtype = dtype or torch.get_default_dtype()
-    device = _device_of(apex)
+    dtype = _validate_float_dtype(dtype)
+    device = _device_of(apex, focus)
     apex_t = _as_tensor(apex, dtype, device)
     focus_t = _as_tensor(focus, dtype, device)
     if apex_t.shape != (3,) or focus_t.shape != (3,):
         raise _DeepwaveValueError("bowl_element is 3-D: apex and focus need shape [3].")
-    if not math.isfinite(radius) or radius <= 0:
-        raise _DeepwaveValueError("radius must be positive and finite.")
-    if not math.isfinite(diameter) or diameter <= 0 or diameter > 2 * radius:
+    radius = _check_strict_float(radius, "radius", positive=True)
+    diameter = _check_strict_float(diameter, "diameter", positive=True)
+    if diameter > 2 * radius:
         raise _DeepwaveValueError("diameter must be in (0, 2*radius].")
-
-    axis = focus_t - apex_t
-    axis_norm = torch.linalg.vector_norm(axis)
-    if axis_norm == 0:
+    _validate_spacing(spacing)
+    axis_raw = focus_t - apex_t
+    if not bool(torch.isfinite(axis_raw).all()):
+        raise _DeepwaveValueError("focus - apex overflowed to a non-finite vector.")
+    if axis_raw.abs().max() == 0:
         raise _DeepwaveValueError(
             "focus must differ from apex (the axis is undefined)."
         )
-    axis = axis / axis_norm
+    axis = _safe_unit_vector(axis_raw, "focus - apex")
     u, w = _orthonormal_basis(axis)
-    # Centre of curvature.
     cc = apex_t + radius * axis
-    # Maximum polar angle (measured at the centre of curvature, from the
-    # apex direction -axis) set by the aperture radius.
     phi_max = math.asin(min(1.0, (diameter / 2) / radius))
-    surf_len = radius * phi_max  # arc length apex->rim along the surface
-    n_rings = math.ceil(surf_len / spacing) if surf_len > 0 else 0
-
-    points = []
-    polar_frac = []
+    n_rings = (
+        _checked_count(radius * phi_max / spacing, "ring count")
+        if radius * phi_max > 0
+        else 0
+    )
+    # Spherical-cap surface area 4*pi*R^2*sin^2(phi_max/2) gives an O(1)
+    # lower bound on total point count before summing per-ring counts.
+    cap_area_pts = (
+        4.0 * math.pi * (radius / spacing) ** 2 * (math.sin(0.5 * phi_max) ** 2)
+    )
+    if n_rings and (
+        not math.isfinite(cap_area_pts) or cap_area_pts > _MAX_ELEMENT_POINTS
+    ):
+        raise _DeepwaveValueError(
+            f"element point count exceeds maximum supported tessellation size "
+            f"({_MAX_ELEMENT_POINTS}); increase spacing or reduce element size."
+        )
     ring_phis = (
         [phi_max * i / n_rings for i in range(n_rings + 1)] if n_rings else [0.0]
     )
+    if n_rings:
+        total_bowl = 1 + sum(
+            max(3, math.ceil(2.0 * math.pi * radius * math.sin(phi) / spacing))
+            for phi in ring_phis[1:]
+        )
+        if total_bowl > _MAX_ELEMENT_POINTS:
+            raise _DeepwaveValueError(
+                f"element point count ({total_bowl}) exceeds maximum supported "
+                f"tessellation size ({_MAX_ELEMENT_POINTS}); increase spacing or "
+                "reduce element size."
+            )
+
+    points, polar_frac = [], []
     for phi in ring_phis:
-        # Direction from centre of curvature to the surface point:
-        # -cos(phi)*axis (toward apex) + sin(phi)*(in-plane).
         if phi == 0:
             points.append(cc - radius * axis)
             polar_frac.append(0.0)
             continue
-        ring_r = radius * math.sin(phi)  # off-axis radius of this ring
-        n_on_ring = max(1, math.ceil(2 * math.pi * ring_r / spacing))
+        # Require at least 3 evenly spaced points on any non-zero ring so both
+        # the centroid and the 2-D second-moment tensor remain axisymmetric.
+        n_on_ring = max(3, math.ceil(2 * math.pi * radius * math.sin(phi) / spacing))
         for j in range(n_on_ring):
             psi = 2 * math.pi * j / n_on_ring
             in_plane = math.cos(psi) * u + math.sin(psi) * w
             direction = -math.cos(phi) * axis + math.sin(phi) * in_plane
             points.append(cc + radius * direction)
             polar_frac.append(phi / phi_max if phi_max > 0 else 0.0)
-    locations = torch.stack(points, dim=0)
-    weights_t = _radial_window(polar_frac, window, dtype, device)
-    return locations, weights_t
-
-
-def _radial_window(
-    fracs: Sequence[float],
-    kind: str,
-    dtype: torch.dtype,
-    device: Optional[torch.device] = None,
-) -> torch.Tensor:
-    """Window weights as a function of radial fraction in [0, 1].
-
-    ``fracs[i]`` is 0 at the aperture centre and 1 at the rim; the tapered
-    windows are evaluated at these fractions (the ``x >= 0`` half of the
-    shared window's symmetric coordinate) so that concentric-ring
-    tessellations get a smooth, radially symmetric taper.
-    """
-    frac = torch.as_tensor(fracs, dtype=dtype, device=device)
-    return _windows.weights(frac, kind)
+    return torch.stack(points, dim=0), _radial_window(polar_frac, window, dtype, device)
 
 
 def delays_to_focus(
     locations: torch.Tensor,
-    focus: Union[Sequence[float], torch.Tensor],
+    focus: Sequence[float] | torch.Tensor,
     c: float,
 ) -> torch.Tensor:
     """Per-point transmit delays to focus/steer a beam at ``focus``.
@@ -552,31 +625,56 @@ def delays_to_focus(
         implied by ``c``.
 
     """
-    if not math.isfinite(c) or c <= 0:
-        raise _DeepwaveValueError("c must be positive and finite.")
+    c = _check_strict_float(c, "c", positive=True)
+    if not isinstance(locations, torch.Tensor):
+        raise _DeepwaveTypeError("locations must be a torch.Tensor.")
     if locations.dim() != 2:
         raise _DeepwaveValueError(
-            f"locations must have shape [n, ndim], got {list(locations.shape)}.",
+            f"locations must have shape [n, ndim], got {list(locations.shape)}."
         )
-    dtype = locations.dtype
-    ndim = locations.shape[-1]
-    focus_t = torch.as_tensor(focus, dtype=dtype, device=locations.device)
+    if locations.dtype is torch.bool or locations.is_complex():
+        raise _DeepwaveTypeError(
+            f"locations must be a real numeric tensor, got {locations.dtype}."
+        )
+    dtype = (
+        locations.dtype if locations.is_floating_point() else torch.get_default_dtype()
+    )
+    locations_f = locations.to(dtype=dtype)
+    ndim = locations_f.shape[-1]
+    focus_t = _as_tensor(focus, dtype=dtype, device=locations_f.device)
     if focus_t.shape != (ndim,):
         raise _DeepwaveValueError(
             f"focus must have shape [{ndim}] (locations.shape[-1]), got "
-            f"{list(focus_t.shape)}.",
+            f"{list(focus_t.shape)}."
         )
-    if not torch.isfinite(locations).all() or not torch.isfinite(focus_t).all():
+    if not torch.isfinite(locations_f).all() or not torch.isfinite(focus_t).all():
         raise _DeepwaveValueError("locations and focus must be finite.")
-    dist = torch.linalg.vector_norm(locations - focus_t, dim=1)  # [n], in cells
-    # Farthest point fires first (delay 0); nearest fires last.
+    if locations_f.shape[0] == 0:
+        return torch.empty(0, dtype=dtype, device=locations_f.device)
+    diff = locations_f - focus_t
+    if not bool(torch.isfinite(diff).all()):
+        raise _DeepwaveValueError(
+            "locations - focus overflowed to a non-finite displacement."
+        )
+    scale = diff.detach().abs().max()
+    if scale == 0:
+        dist = torch.zeros(locations_f.shape[0], dtype=dtype, device=locations_f.device)
+    else:
+        dist = torch.linalg.vector_norm(diff / scale, dim=1) * scale
     delays: torch.Tensor = (dist.max() - dist) / c
+    if not bool(torch.isfinite(delays).all()):
+        raise _DeepwaveValueError(
+            "delays_to_focus overflowed to non-finite delays in the input dtype."
+        )
     return delays
 
 
-def _resample_wavelet(wavelet: torch.Tensor, nt: Optional[int]) -> torch.Tensor:
-    """Zero-pad or truncate ``wavelet``'s trailing time axis to ``nt`` samples."""
-    if nt is None or nt == wavelet.shape[-1]:
+def _resample_wavelet(wavelet: torch.Tensor, nt: int | None) -> torch.Tensor:
+    if nt is None:
+        return wavelet
+    if isinstance(nt, bool) or not isinstance(nt, int) or nt < 1:
+        raise _DeepwaveValueError(f"nt must be a positive int, got {nt!r}.")
+    if nt == wavelet.shape[-1]:
         return wavelet
     if nt < wavelet.shape[-1]:
         return wavelet[..., :nt]
@@ -584,33 +682,40 @@ def _resample_wavelet(wavelet: torch.Tensor, nt: Optional[int]) -> torch.Tensor:
 
 
 def _fft_delay_shift(
-    wavelet: torch.Tensor,
-    delays: torch.Tensor,
-    dt: float,
+    wavelet: torch.Tensor, delays: torch.Tensor, dt: float
 ) -> torch.Tensor:
-    """Shift ``wavelet`` ``[..., nt]`` by each of ``delays`` ``[n]``.
-
-    Returns ``[..., n, nt]``. A positive delay shifts later in time.
-    """
     n_time = wavelet.shape[-1]
-    spectrum = torch.fft.rfft(wavelet)  # [..., nf]
-    # Angular frequency of each rfft bin. Build directly in the wavelet's dtype
-    # so high-index frequencies keep full precision (a float32 default dtype
-    # here would otherwise poison the fractional-delay phase).
-    freqs = torch.fft.rfftfreq(
-        n_time,
-        d=dt,
-        dtype=wavelet.dtype,
-        device=wavelet.device,
+    if delays.shape[0] == 0 or wavelet.numel() == 0:
+        # Avoid CPU MKL FFT failure on empty batch axes while preserving shape
+        # and autograd graph connectivity to both wavelet and delays.
+        out = wavelet.new_empty((*wavelet.shape[:-1], delays.shape[0], n_time))
+        if wavelet.requires_grad or delays.requires_grad:
+            out = out + (wavelet.sum() + delays.sum()) * 0
+        return out
+    # Contiguous input avoids Intel oneMKL DFTI errors on stride-0 expanded CPU tensors.
+    spectrum = torch.fft.rfft(wavelet.contiguous())
+    # Use dimensionless cycles-per-sample frequencies in float64 multiplied by
+    # (delays / dt) and wrap cycles modulo 1 via cycles - round(cycles) before
+    # casting to wavelet.dtype so large |delay / dt| never overflows float32
+    # phase to +/-inf -> NaN while preserving exact 1st/2nd-order autograd.
+    freqs_norm = torch.fft.rfftfreq(
+        n_time, d=1.0, dtype=torch.float64, device=wavelet.device
     )
-    omega = 2 * math.pi * freqs  # [nf]
-    # exp(-i omega delay) shifts a signal later in time by `delay`.
-    phase = -omega.unsqueeze(0) * delays.unsqueeze(1)  # [n, nf]
-    shifted = spectrum.unsqueeze(-2) * torch.polar(
-        torch.ones_like(phase),
-        phase,
-    )
-    result: torch.Tensor = torch.fft.irfft(shifted, n=n_time, dim=-1)
+    delay_samples = delays.to(torch.float64) / float(dt)
+    if (
+        not torch.compiler.is_compiling()
+        and _values_readable(delay_samples)
+        and not bool(torch.isfinite(delay_samples).all())
+    ):
+        raise _DeepwaveValueError(
+            "delays / dt overflowed to a non-finite sample delay in float64; "
+            "rescale time units."
+        )
+    cycles = freqs_norm.unsqueeze(0) * delay_samples.unsqueeze(1)
+    wrapped = cycles - torch.round(cycles)
+    phase = (-(2.0 * math.pi) * wrapped).to(wavelet.dtype)
+    shifted = spectrum.unsqueeze(-2) * torch.polar(torch.ones_like(phase), phase)
+    result: torch.Tensor = _irfft_grad_safe(shifted, n=n_time, dim=-1)
     return result
 
 
@@ -618,7 +723,7 @@ def apply_delays(
     wavelet: torch.Tensor,
     delays: torch.Tensor,
     dt: float,
-    nt: Optional[int] = None,
+    nt: int | None = None,
 ) -> torch.Tensor:
     """Build per-point amplitudes by fractional-delay-shifting a base wavelet.
 
@@ -655,17 +760,44 @@ def apply_delays(
         A tensor of shape ``[n, nt]`` of per-point amplitudes.
 
     """
-    if not math.isfinite(dt) or dt <= 0:
-        raise _DeepwaveValueError(f"dt must be positive and finite, got {dt}.")
+    dt = _check_strict_float(dt, "dt", positive=True)
+    if not isinstance(wavelet, torch.Tensor) or wavelet.dtype not in (
+        torch.float32,
+        torch.float64,
+    ):
+        got = (
+            type(wavelet).__name__
+            if not isinstance(wavelet, torch.Tensor)
+            else wavelet.dtype
+        )
+        raise _DeepwaveTypeError(
+            f"wavelet must be a float32 or float64 torch.Tensor, got {got}."
+        )
     if wavelet.dim() != 1:
         raise _DeepwaveValueError("wavelet must be 1-D of shape [nt].")
+    if nt is None and wavelet.shape[-1] < 1:
+        raise _DeepwaveValueError(
+            "wavelet must contain at least 1 sample when nt is omitted."
+        )
+    if not isinstance(delays, torch.Tensor) or (
+        delays.dtype is torch.bool or delays.is_complex()
+    ):
+        got = (
+            type(delays).__name__
+            if not isinstance(delays, torch.Tensor)
+            else delays.dtype
+        )
+        raise _DeepwaveTypeError(
+            f"delays must be a real numeric torch.Tensor, got {got}."
+        )
     if delays.dim() != 1:
         raise _DeepwaveValueError(
             f"delays must be 1-D of shape [n], got shape {list(delays.shape)}."
         )
     if not torch.isfinite(delays).all():
         raise _DeepwaveValueError("delays must be finite.")
-    return _fft_delay_shift(_resample_wavelet(wavelet, nt), delays, dt)
+    delays_t = delays.to(device=wavelet.device, dtype=wavelet.dtype)
+    return _fft_delay_shift(_resample_wavelet(wavelet, nt), delays_t, dt)
 
 
 def element_source(
@@ -673,10 +805,10 @@ def element_source(
     locations: torch.Tensor,
     weights: torch.Tensor,
     *,
-    delays: Optional[torch.Tensor] = None,
-    dt: Optional[float] = None,
-    nt: Optional[int] = None,
-    n_shots: Optional[int] = None,
+    delays: torch.Tensor | None = None,
+    dt: float | None = None,
+    nt: int | None = None,
+    n_shots: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Assemble an element into the source pair a propagator takes.
 
@@ -730,34 +862,63 @@ def element_source(
             wavelet's leading dimension.
 
     """
+    if not isinstance(locations, torch.Tensor):
+        raise _DeepwaveTypeError("locations must be a torch.Tensor.")
     if locations.dim() != 2:
         raise _DeepwaveValueError(
-            f"locations must have shape [n, ndim], got {list(locations.shape)}.",
+            f"locations must have shape [n, ndim], got {list(locations.shape)}."
+        )
+    if not isinstance(weights, torch.Tensor) or (
+        weights.dtype is torch.bool or weights.is_complex()
+    ):
+        got = (
+            type(weights).__name__
+            if not isinstance(weights, torch.Tensor)
+            else weights.dtype
+        )
+        raise _DeepwaveTypeError(
+            f"weights must be a real numeric torch.Tensor, got {got}."
         )
     if weights.dim() != 1:
         raise _DeepwaveValueError(
-            f"weights must have shape [n], got {list(weights.shape)}.",
+            f"weights must have shape [n], got {list(weights.shape)}."
         )
     if weights.shape[0] != locations.shape[0]:
         raise _DeepwaveValueError(
             f"weights and locations must describe the same number of points, "
             f"got weights {list(weights.shape)} and locations "
             f"{list(locations.shape)}; they should come from the same element "
-            f"builder call.",
+            f"builder call."
+        )
+    if not isinstance(wavelet, torch.Tensor) or not wavelet.is_floating_point():
+        got = (
+            type(wavelet).__name__
+            if not isinstance(wavelet, torch.Tensor)
+            else wavelet.dtype
+        )
+        raise _DeepwaveTypeError(
+            f"wavelet must be a floating-point torch.Tensor, got {got}."
         )
     if wavelet.dim() not in (1, 2):
         raise _DeepwaveValueError(
-            f"wavelet must have shape [nt] or [n_shots, nt], got "
-            f"{list(wavelet.shape)}.",
+            f"wavelet must have shape [nt] or [n_shots, nt], got {list(wavelet.shape)}."
+        )
+    if nt is None and wavelet.shape[-1] < 1:
+        raise _DeepwaveValueError(
+            "wavelet must contain at least 1 sample when nt is omitted."
         )
     n_points = locations.shape[0]
+    if n_shots is not None and (
+        isinstance(n_shots, bool) or not isinstance(n_shots, int)
+    ):
+        raise _DeepwaveTypeError(f"n_shots must be an int or None, got {n_shots!r}.")
     if wavelet.dim() == 2:
         if n_shots is not None and n_shots != wavelet.shape[0]:
             raise _DeepwaveValueError(
                 f"n_shots={n_shots} disagrees with the wavelet's leading "
                 f"dimension, {list(wavelet.shape)}. Omit n_shots to take it "
                 f"from the wavelet, or pass a 1-D wavelet to repeat one "
-                f"wavelet over {n_shots} shots.",
+                f"wavelet over {n_shots} shots."
             )
         n_shots_out = wavelet.shape[0]
     else:
@@ -768,35 +929,46 @@ def element_source(
     base = _resample_wavelet(wavelet, nt)
     if delays is None:
         amplitudes = base.unsqueeze(-2).expand(
-            *base.shape[:-1],
-            n_points,
-            base.shape[-1],
+            *base.shape[:-1], n_points, base.shape[-1]
         )
     else:
         if dt is None:
             raise _DeepwaveValueError(
                 f"dt is required when delays is given, but dt is None (delays "
                 f"has shape {list(delays.shape)}). delays and dt must be in "
-                f"the same unit of time.",
+                f"the same unit of time."
             )
+        dt = _check_strict_float(dt, "dt", positive=True)
+        if wavelet.dtype not in (torch.float32, torch.float64):
+            raise _DeepwaveTypeError(
+                "wavelet must be float32 or float64 when delays is given, "
+                f"got {wavelet.dtype}."
+            )
+        if not isinstance(delays, torch.Tensor) or (
+            delays.dtype is torch.bool or delays.is_complex()
+        ):
+            raise _DeepwaveTypeError("delays must be a real numeric torch.Tensor.")
         if delays.dim() != 1 or delays.shape[0] != n_points:
             raise _DeepwaveValueError(
                 f"delays must have shape [n] matching the {n_points} element "
                 f"points, got {list(delays.shape)} with locations "
-                f"{list(locations.shape)}.",
+                f"{list(locations.shape)}."
             )
-        # [nt] -> [n, nt]; [n_shots, nt] -> [n_shots, n, nt].
-        amplitudes = _fft_delay_shift(base, delays, dt)
-    amplitudes = amplitudes * weights.to(amplitudes.dtype).unsqueeze(-1)
+        if not torch.isfinite(delays).all():
+            raise _DeepwaveValueError("delays must be finite.")
+        amplitudes = _fft_delay_shift(
+            base, delays.to(device=base.device, dtype=base.dtype), dt
+        )
+    amplitudes = amplitudes * weights.to(
+        device=amplitudes.device, dtype=amplitudes.dtype
+    ).unsqueeze(-1)
     if amplitudes.dim() == 2:
         amplitudes = amplitudes.unsqueeze(0).expand(n_shots_out, -1, -1)
-    source_locations = locations.unsqueeze(0).expand(n_shots_out, -1, -1)
-    return amplitudes, source_locations
+    return amplitudes, locations.unsqueeze(0).expand(n_shots_out, -1, -1)
 
 
 def element_receiver_trace(
-    receiver_amplitudes: torch.Tensor,
-    weights: torch.Tensor,
+    receiver_amplitudes: torch.Tensor, weights: torch.Tensor
 ) -> torch.Tensor:
     """Collapse an element's per-point receiver traces into one trace.
 
@@ -815,11 +987,26 @@ def element_receiver_trace(
         The weighted-sum element trace, shape ``[..., nt]``.
 
     """
+    if not isinstance(weights, torch.Tensor) or (
+        weights.dtype is torch.bool or weights.is_complex()
+    ):
+        raise _DeepwaveTypeError("weights must be a real numeric torch.Tensor.")
+    if not isinstance(receiver_amplitudes, torch.Tensor) or (
+        not receiver_amplitudes.is_floating_point()
+    ):
+        raise _DeepwaveTypeError(
+            "receiver_amplitudes must be a floating-point torch.Tensor."
+        )
     if weights.dim() != 1:
         raise _DeepwaveValueError("weights must be 1-D of shape [n].")
+    if receiver_amplitudes.dim() < 2:
+        raise _DeepwaveValueError(
+            "receiver_amplitudes must have at least 2 dimensions [..., n, nt], "
+            f"got shape {list(receiver_amplitudes.shape)}."
+        )
     if receiver_amplitudes.shape[-2] != weights.shape[0]:
         raise _DeepwaveValueError(
-            "receiver_amplitudes.shape[-2] must equal the number of weights.",
+            "receiver_amplitudes.shape[-2] must equal the number of weights."
         )
-    w = weights.to(receiver_amplitudes.dtype)
+    w = weights.to(device=receiver_amplitudes.device, dtype=receiver_amplitudes.dtype)
     return (receiver_amplitudes * w.unsqueeze(-1)).sum(dim=-2)

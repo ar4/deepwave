@@ -33,6 +33,7 @@ import warnings
 
 import pytest
 import torch
+from helpers import primary_receiver
 from test_adjoint_dot_product import _grid, _media, _survey
 
 import deepwave
@@ -61,6 +62,8 @@ def _positional(prop: str, m: dict) -> tuple:
         return (m["c11"], m["c13"], m["c33"], m["buoyancy"])
     if prop in ("elastic_vti",):
         return (m["c11"], m["c13"], m["c33"], m["c55"], m["buoyancy"])
+    if prop == "viscoelastic":
+        return (m["lamb"], m["mu"], m["buoyancy"], m["q"], m["q"])
     raise AssertionError(prop)
 
 
@@ -111,7 +114,7 @@ def _kwargs(prop: str, ndim: int) -> dict:
     elif prop == "elastic_vti" and ndim == 3:
         # c66 is required in 3-D only, and must stay None in 2-D.
         kwargs["c66"] = torch.full((n,) * ndim, 2.0e9, dtype=DTYPE)
-    if prop in ("viscoacoustic",):
+    if prop in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = 25.0
     return kwargs
 
@@ -161,7 +164,7 @@ def test_every_propagator_and_dimensionality_has_a_row() -> None:
     old set of rows.
     """
     assert {name for name, _ in _ROWS} == set(PROPAGATOR_NAMES)
-    assert len(PROPAGATOR_NAMES) == 9
+    assert len(PROPAGATOR_NAMES) == 10
     for name in PROPAGATOR_NAMES:
         ndims = tuple(sorted(ndim for prop, ndim in _ROWS if prop == name))
         assert ndims == tuple(sorted(deepwave.spec(name).ndims)), name
@@ -246,12 +249,14 @@ def test_gradient_names_are_the_model_names(name: str) -> None:
 
     media = _media(ndim, _grid(ndim)["n"])
     models = tuple(t.clone().requires_grad_(True) for t in _positional(name, media))
+    kw = _kwargs(name, ndim)
+    for k in ("dv", "drho", "dlamb", "dmu", "dbuoyancy", "c66"):
+        if k in kw and isinstance(kw[k], torch.Tensor):
+            kw[k] = kw[k].clone().requires_grad_(True)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        out = getattr(deepwave, name)(
-            *models, **_kwargs(name, ndim), backward_callback=callback
-        )
-        out[-1].sum().backward()
+        out = getattr(deepwave, name)(*models, **kw, backward_callback=callback)
+        primary_receiver(out).sum().backward()
     assert seen.get("gradients") == sorted(row.models), name
 
 
@@ -332,6 +337,7 @@ def test_attenuating_rows_name_their_mechanism_count() -> None:
     """
     attenuating = {
         "viscoacoustic",
+        "viscoelastic",
     }
     for row in _ROWS.values():
         if row.name in attenuating:
@@ -346,6 +352,7 @@ def test_attenuating_rows_name_their_mechanism_count() -> None:
     "name",
     [
         "viscoacoustic",
+        "viscoelastic",
     ],
 )
 def test_a_second_mechanism_adds_the_documented_memory_names(name: str) -> None:
@@ -401,9 +408,9 @@ def test_the_docs_page_includes_the_generated_table_and_is_in_the_toctree() -> N
     page = docs / "callback_names.rst"
     if not page.is_file():  # pragma: no cover - source checkout only
         pytest.skip("docs/callback_names.rst is not present in this checkout")
-    text = page.read_text()
+    text = page.read_text(encoding="utf-8")
     assert ".. include:: _generated/callback_names_table.rst" in text
-    assert "callback_names" in (docs / "index.rst").read_text()
-    conf = (docs / "conf.py").read_text()
+    assert "callback_names" in (docs / "index.rst").read_text(encoding="utf-8")
+    conf = (docs / "conf.py").read_text(encoding="utf-8")
     assert "callback_names_table.rst" in conf
     assert "_write_callback_names_table" in conf

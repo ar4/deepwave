@@ -1,6 +1,6 @@
 """Runtime location validation across an outer torch.compile graph break."""
 
-from typing import Optional
+import warnings
 
 import pytest
 import torch
@@ -11,9 +11,11 @@ from deepwave._exceptions import DeepwaveRuntimeError
 
 @pytest.mark.parametrize("solver", ["scalar", "acoustic"])
 @pytest.mark.parametrize("compiler_backend", ["eager", None])
-@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "device_name", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
+)
 def test_compiled_call_rechecks_sources_and_adjoint_receivers(
-    solver: str, compiler_backend: Optional[str], device_name: str
+    solver: str, compiler_backend: str | None, device_name: str
 ) -> None:
     """A reused compiled callable must inspect changed location values."""
     if device_name == "cuda" and not torch.cuda.is_available():
@@ -33,7 +35,7 @@ def test_compiled_call_rechecks_sources_and_adjoint_receivers(
     )
 
     def run(sources: torch.Tensor, receivers: torch.Tensor) -> torch.Tensor:
-        shared = {"pml_width": 4, "pml_freq": 1.0, "max_vel": 1.0}
+        shared = {"pml_width": 4, "pml_freq": 0.1, "max_vel": 1.0}
         if solver == "scalar":
             return deepwave.scalar(
                 model,
@@ -70,13 +72,19 @@ def test_compiled_call_rechecks_sources_and_adjoint_receivers(
         DeepwaveRuntimeError, match="locations must be unique within each shot"
     ):
         run(unique, repeated)
-    compiled(unique, unique)
-    compiled(sentinel, sentinel)
-    with pytest.raises(
-        DeepwaveRuntimeError, match="locations must be unique within each shot"
-    ):
-        compiled(repeated, unique)
-    with pytest.raises(
-        DeepwaveRuntimeError, match="locations must be unique within each shot"
-    ):
-        compiled(unique, repeated)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*skipfiles_inline_module_allowlist.*",
+            category=UserWarning,
+        )
+        compiled(unique, unique)
+        compiled(sentinel, sentinel)
+        with pytest.raises(
+            DeepwaveRuntimeError, match="locations must be unique within each shot"
+        ):
+            compiled(repeated, unique)
+        with pytest.raises(
+            DeepwaveRuntimeError, match="locations must be unique within each shot"
+        ):
+            compiled(unique, repeated)

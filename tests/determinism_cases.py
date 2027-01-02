@@ -1,6 +1,6 @@
 """Uniform propagator cases for the determinism tests.
 
-One builder drives all nine propagators from their specs, so the
+One builder drives all ten propagators from their specs, so the
 determinism tests cannot quietly stop covering a propagator: the case list
 is ``PROPAGATOR_NAMES`` itself.
 
@@ -18,11 +18,11 @@ import inspect
 from typing import Any, NamedTuple
 
 import torch
-from helpers import output_tensors
+from helpers import c_backend_available, output_tensors
 
 import deepwave
 
-#: The nine propagators.
+#: The ten propagators.
 PROPAGATORS: tuple[str, ...] = deepwave._engine.PROPAGATOR_NAMES
 
 #: The shared grid: 64 cells square, with a 10-cell PML on every face.
@@ -57,10 +57,16 @@ def _models(name: str, dtype: torch.dtype, device: torch.device) -> list[torch.T
     c55 = rho * vs**2
     c13 = c33 - 2.0 * c55
     tilt = 0.1 + 0.0 * field
+    # Born perturbations: a small, smooth interior scatterer (zero on the
+    # outermost 1-cell border so edge-extension does not emit MigrationWarning).
+    interior_mask = torch.zeros_like(v)
+    interior_mask[1:-1, 1:-1] = 1.0
     per_name: dict[str, torch.Tensor] = {
         "v": v,
         "rho": rho,
         "q": q,
+        "q_k": q,
+        "q_s": q,
         "qp": q,
         "qs": q,
         "lamb": lamb,
@@ -71,12 +77,11 @@ def _models(name: str, dtype: torch.dtype, device: torch.device) -> list[torch.T
         "c33": c33,
         "c55": c55,
         "tilt": tilt,
-        # Born perturbations: a small, smooth scatterer.
-        "dv": 0.01 * v,
-        "drho": 0.01 * rho,
-        "dlamb": 0.01 * lamb,
-        "dmu": 0.01 * mu,
-        "dbuoyancy": 0.01 * buoyancy,
+        "dv": 0.01 * v * interior_mask,
+        "drho": 0.01 * rho * interior_mask,
+        "dlamb": 0.01 * lamb * interior_mask,
+        "dmu": 0.01 * mu * interior_mask,
+        "dbuoyancy": 0.01 * buoyancy * interior_mask,
     }
     spec = deepwave.spec(name)
     return [per_name[model].clone() for model in spec.model_names(2)]
@@ -89,7 +94,21 @@ def _wavefield_scale(field: str) -> float:
     not, so one scale for both would lose the smaller field to float32
     rounding and the test would stop exercising its gradient.
     """
-    if field.startswith(("sigma", "r_mech", "rp_", "rs_")):
+    if field.startswith(
+        (
+            "sigma",
+            "r_mech",
+            "r_k_",
+            "r_yy_",
+            "r_xx_",
+            "r_zz_",
+            "r_zy_",
+            "r_zx_",
+            "r_yx_",
+            "rp_",
+            "rs_",
+        )
+    ):
         return 1.0e3
     if field.startswith(("pressure", "wavefield")):
         return 1.0e3
@@ -122,7 +141,7 @@ def build_case(
     leaf_names: list[str] = []
     positional: list[torch.Tensor] = []
     keyword_models: dict[str, torch.Tensor] = {}
-    for model, model_name in zip(models, spec.model_names(2)):
+    for model, model_name in zip(models, spec.model_names(2), strict=True):
         model.requires_grad_(True)
         leaves.append(model)
         leaf_names.append(f"model:{model_name}")
@@ -135,11 +154,12 @@ def build_case(
     kwargs: dict[str, Any] = {
         "pml_width": PML_WIDTH,
         "pml_freq": FREQ,
+        "origin": [0, 0],
         "backend": backend,
         "max_vel": 3000.0,
     }
     kwargs.update(keyword_models)
-    if name in ("viscoacoustic",):
+    if name in ("viscoacoustic", "viscoelastic"):
         kwargs["q_freq"] = FREQ
 
     wavelet = deepwave.wavelets.ricker(FREQ, nt, DT, 1.5 / FREQ).to(dtype)
@@ -149,7 +169,7 @@ def build_case(
     )
     # One cell per channel: two sources of different channels may share a
     # cell, but two of the same channel may not, and giving every channel
-    # its own cell keeps one rule for all nine.
+    # its own cell keeps one rule for all ten.
     for index, channel in enumerate(spec.source_channels(2)):
         locations = torch.tensor(
             [[[N // 2 + index, N // 2 + 4 * shot]] for shot in range(N_SHOTS)],
@@ -167,13 +187,16 @@ def build_case(
         for channel in spec.bg_receiver_channels(2):
             kwargs[spec.bg_receiver_locations_kwarg(channel)] = receiver_locations
 
+    padded_n = N + 2 * PML_WIDTH
     for field in spec.wavefield_names(2):
         # ``auxiliary_state`` is passed back as a whole through
         # ``initial_state``, and the attenuation memory variables have no
         # initial-value keyword.
         if field == "auxiliary_state" or field not in parameters:
             continue
-        values = torch.randn((N_SHOTS, N, N), generator=generator, dtype=dtype)
+        values = torch.randn(
+            (N_SHOTS, padded_n, padded_n), generator=generator, dtype=dtype
+        )
         values = (values.to(device) * _wavefield_scale(field)).detach()
         values.requires_grad_(True)
         kwargs[field] = values
@@ -222,24 +245,20 @@ def compare(first: Result, second: Result) -> list[str]:
     """The names of the quantities that are not bitwise equal."""
     differing = [
         f"forward:{index}"
-        for index, (a, b) in enumerate(zip(first.outputs, second.outputs))
+        for index, (a, b) in enumerate(zip(first.outputs, second.outputs, strict=True))
         if not torch.equal(a, b)
     ]
     differing += [
         name
-        for name, a, b in zip(first.names, first.grads, second.grads)
+        for name, a, b in zip(first.names, first.grads, second.grads, strict=True)
         if not torch.equal(a, b)
     ]
     return differing
 
 
 def has_compiled_backend(name: str, device: torch.device) -> bool:
-    """Whether ``name`` has a compiled backend for this test's case.
+    """Whether ``name`` has a compiled backend for this test's device.
 
-    All nine retained propagators have compiled and eager backends.
+    All ten propagators have compiled and eager backends on CPU and CUDA.
     """
-    try:
-        run_case(name, device, backend="compiled", nt=4)
-    except deepwave.DeepwaveNotImplementedError:
-        return False
-    return True
+    return c_backend_available(name, device=device)
